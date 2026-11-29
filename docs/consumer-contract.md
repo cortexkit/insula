@@ -1184,18 +1184,28 @@ no headroom* and let the provider's own error prove refusal.
 #### `usedPercent` can be lower than what the provider reported
 
 Codex grants banked quota-reset credits (`savedResets`), and when
-`codex.auto_use_resets` is configured this module may spend one. It spends one
+`codex.auto_use_resets` is above zero this module may spend one. It spends one
 in exactly two cases:
 
 - **the account is at its wall**: the upstream itself reports the limit as
   reached. A `usedPercent` near 100 is not the wall, and a response that does
   not say whether the limit is reached is treated as not at the wall. Even then
-  the credit is kept while any other account of the provider may have room: one
+  by default the credit is kept while any other account of the provider may have room: one
   whose fresh reading does not report its limit reached, or one not read
   recently. At most one account redeems at a time; among several walled
   accounts it is the one whose own reset is furthest away;
 - **a credit is about to expire**, within the configured window, whether or not
   the account is at its wall, because an expired credit is lost either way.
+
+With [`codex.redeem_on_account_wall_min_reset_secs`](installing.md#configuration)
+above zero, the wall trigger can also apply despite a sibling with room or an
+unknown reading. The walled account must report a saved reset, and the latest
+`resetsAt` among its windows at their limit must be at least that many seconds
+away. If any such window lacks a reset time, the exception does not apply.
+Among accounts that qualify for the exception, the one with the latest such
+reset redeems first. The exception does not arm redemption, change the expiry
+trigger, or bypass the spending limits. Redemption restarts the window at the
+time of redemption instead of keeping the account's original reset schedule.
 
 While an account holds an unspent credit and is clear of its wall by a margin
 (the upstream affirms the limit is not reached and every window is below 99%),
@@ -1219,6 +1229,7 @@ automatically, and Claude windows are never relaxed.
 `real_codex_account_spends_its_reset_only_once_its_limit_is_reported`,
 `an_absent_limit_reached_is_not_the_wall`,
 `a_walled_account_withholds_when_sibling_is_stale_or_unaffirmed`,
+`account_wall_policy_live_reload_posts_once_with_a_roomy_sibling`,
 `the_expiry_trigger_still_spends_on_an_account_not_at_its_wall`,
 `redemption_journal_reuses_pending_id_after_restart`.
 
@@ -2636,7 +2647,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | the `ck-quota.jsonc` settings in force now, which the module re-reads while it runs: `codexAutoUseResetsSecs` (number), `codexResetsArmed` (boolean), `loadedAt` (RFC 3339 time the config was last taken from the file or from the file's absence, `null` if never) and `lastError` (the latest stat, read or parse failure seen on the file, `null` once a usable file or the file's absence has been applied). While `lastError` is set, automatic saved resets are disabled and other settings keep their last good values. |
+| `quotaConfig` | object or `null` | the `ck-quota.jsonc` settings in force now, which the module re-reads while it runs: `codexAutoUseResetsSecs` (number), `codexResetsArmed` (boolean), `loadedAt` (RFC 3339 time the config was last taken from the file or from the file's absence, `null` if never) and `lastError` (the latest file load or field validation error, `null` when there is no error). A stat, read or parse failure disables automatic saved resets and keeps other settings at their last good values. An invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |

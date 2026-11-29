@@ -49,8 +49,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::codex_resets::{
-    normalize_credits, response_now, CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport,
-    ResetCoordinator, ResetRequest, ResetTickInput, ResetTickLogger, ResetTransport, UsageFacts,
+    account_wall_redemption_lift, normalize_credits, response_now, CreditsHttpResponse,
+    CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetRequest, ResetTickInput,
+    ResetTickLogger, ResetTransport, UsageFacts,
 };
 use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
@@ -1213,6 +1214,13 @@ impl CodexProvider {
             }
         };
         let facts = UsageFacts::from_usage(&usage_snapshot.usage, usage_snapshot.limit_reached);
+        let account_wall_redemption_lift =
+            credits_snapshot.as_ref().ok().and_then(|(credits, _)| {
+                account_wall_redemption_lift(
+                    &usage_snapshot.usage,
+                    credits.reported_available_count,
+                )
+            });
         // HERE, BEFORE ANY ELIGIBILITY CHECK. An account holding no banked credit
         // returns below without ever reaching the coordinator, and that is exactly
         // the account whose headroom should stop a walled sibling spending one.
@@ -1233,6 +1241,7 @@ impl CodexProvider {
                 account_id,
                 &facts,
                 redeemable_credit,
+                account_wall_redemption_lift,
                 std::time::Instant::now(),
             );
         }
@@ -1322,6 +1331,8 @@ impl CodexProvider {
                     now,
                     earliest_expiry: Some(earliest_expiry),
                     auto_use_resets_secs: reset_config.auto_use_resets,
+                    account_wall_min_reset_secs: reset_config.account_wall_min_reset_secs(),
+                    account_wall_redemption_lift,
                     facts: facts.clone(),
                     elapsed_since_attempt_start: attempt_started.elapsed(),
                 },
@@ -2570,6 +2581,7 @@ mod tests {
     fn banked_resets_require_enabled_oauth_with_account_id() {
         let enabled = CodexConfig {
             auto_use_resets: 60,
+            ..CodexConfig::default()
         };
         let oauth = CodexCredentials {
             bearer: "oauth".to_string(),
@@ -2599,7 +2611,8 @@ mod tests {
         assert_eq!(credentials.account_id.as_deref(), Some("   "));
         assert!(!reset_credentials_eligible(
             &CodexConfig {
-                auto_use_resets: 60
+                auto_use_resets: 60,
+                ..CodexConfig::default()
             },
             &credentials
         ));

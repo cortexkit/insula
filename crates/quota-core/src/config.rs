@@ -54,13 +54,40 @@ pub struct CodexConfig {
     /// Zero disables both mutation and relaxed reporting.
     #[serde(default, deserialize_with = "deserialize_auto_use_resets")]
     pub auto_use_resets: u64,
+    /// Minimum time before a walled account's natural reset for it to redeem
+    /// despite a sibling with room. Zero disables this exception.
+    pub redeem_on_account_wall_min_reset_secs: AccountWallMinResetSecs,
 }
 
 impl CodexConfig {
     pub fn is_enabled(&self) -> bool {
         self.auto_use_resets > 0
     }
+
+    pub fn account_wall_min_reset_secs(&self) -> u64 {
+        self.redeem_on_account_wall_min_reset_secs.0.unwrap_or(0)
+    }
 }
+
+/// Keeps an invalid field distinguishable from an explicit zero for reload
+/// diagnostics. Both are off; neither can authorize a redemption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountWallMinResetSecs(Option<u64>);
+
+impl Default for AccountWallMinResetSecs {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountWallMinResetSecs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(value.as_u64()))
+    }
+}
+
+const ACCOUNT_WALL_SETTING: &str = "codex.redeem_on_account_wall_min_reset_secs";
 
 fn deserialize_auto_use_resets<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
@@ -94,8 +121,8 @@ pub struct LiveConfigStatus {
     /// absence (the defaults). `None` until that has happened once: a handle
     /// built in code, or a file that could not be used at startup.
     pub loaded_at: Option<DateTime<Utc>>,
-    /// Why the latest look at the file could not be used, while that is still
-    /// so. `config` is then the last good config with automatic resets disabled.
+    /// Why the latest file or a field in it could not be used. If the file
+    /// itself could not be used, automatic resets are disabled.
     pub last_error: Option<String>,
 }
 
@@ -162,17 +189,17 @@ impl LiveQuotaConfig {
     }
 
     /// Put `config` in force as loaded at `at`, returning the config it replaces.
-    fn apply(&self, config: QuotaConfig, at: DateTime<Utc>) -> QuotaConfig {
+    fn apply(&self, config: QuotaConfig, at: DateTime<Utc>, error: Option<String>) -> QuotaConfig {
         let mut status = self.write();
         status.loaded_at = Some(at);
-        status.last_error = None;
+        status.last_error = error;
         std::mem::replace(&mut status.config, config)
     }
 
     /// An unreadable file cannot authorize spending. Keep unrelated settings.
     fn record_error(&self, reason: &str) {
         let mut status = self.write();
-        status.config.codex.auto_use_resets = 0;
+        status.config.codex = CodexConfig::default();
         status.last_error = Some(reason.to_string());
     }
 }
@@ -298,11 +325,27 @@ impl ConfigReloader {
 
     fn adopt(&mut self, config: QuotaConfig, first: bool, missing: bool) -> Option<String> {
         let next = config.codex.clone();
-        let previous = self.live.apply(config, Utc::now()).codex;
+        let error = next
+            .redeem_on_account_wall_min_reset_secs
+            .0
+            .is_none()
+            .then(|| {
+                format!("{ACCOUNT_WALL_SETTING} must be a nonnegative integer; using 0 (off)")
+            });
+        let previous = self.live.apply(config, Utc::now(), error.clone()).codex;
         let recovered = std::mem::take(&mut self.reported_failure);
         let path = self.path.display();
+        if let Some(error) = error {
+            return Some(format!("{LOG_TAG} warning: config {path}: {error}"));
+        }
+        let wall_min = next.account_wall_min_reset_secs();
+        let wall_value = if wall_min > 0 {
+            format!("; {ACCOUNT_WALL_SETTING} {wall_min}s")
+        } else {
+            String::new()
+        };
         let value = format!(
-            "codex.auto_use_resets {}s ({})",
+            "codex.auto_use_resets {}s ({}){wall_value}",
             next.auto_use_resets,
             armed_word(&next)
         );
@@ -318,13 +361,19 @@ impl ConfigReloader {
             ));
         }
         if previous != next && !recovered {
+            let previous_wall_min = previous.account_wall_min_reset_secs();
+            let wall_change = if previous_wall_min != wall_min {
+                format!("; {ACCOUNT_WALL_SETTING} {previous_wall_min} -> {wall_min}")
+            } else {
+                String::new()
+            };
             let removed = if missing {
                 format!(" ({path} removed; defaults apply)")
             } else {
                 String::new()
             };
             return Some(format!(
-                "{LOG_TAG} config reloaded: codex.auto_use_resets {} -> {} ({}){removed}",
+                "{LOG_TAG} config reloaded: codex.auto_use_resets {} -> {} ({}){wall_change}{removed}",
                 previous.auto_use_resets,
                 next.auto_use_resets,
                 armed_word(&next)
@@ -448,6 +497,91 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ARMED_3600: &str = r#"{"codex":{"auto_use_resets":3600}}"#;
+    const ARMED_ACCOUNT_WALL: &str =
+        r#"{"codex":{"auto_use_resets":3600,"redeem_on_account_wall_min_reset_secs":86400}}"#;
+
+    #[test]
+    fn account_wall_policy_defaults_to_zero_without_capping_valid_values() {
+        for text in [
+            "{}",
+            ARMED_3600,
+            r#"{"codex":{"redeem_on_account_wall_min_reset_secs":0}}"#,
+        ] {
+            assert_eq!(parse(text).codex.account_wall_min_reset_secs(), 0);
+        }
+        let text = r#"{"codex":{"redeem_on_account_wall_min_reset_secs":18446744073709551615}}"#;
+        assert_eq!(parse(text).codex.account_wall_min_reset_secs(), u64::MAX);
+    }
+
+    #[test]
+    fn account_wall_policy_reports_invalid_values_without_disarming_automation() {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-quota-config", "invalid-wall-min");
+        let path = temp.path().join("ck-quota.jsonc");
+        std::fs::write(&path, ARMED_ACCOUNT_WALL).unwrap();
+        let (mut reloader, _) = counting_reloader(&path);
+        reloader.check();
+        assert_eq!(
+            reloader.live().codex().account_wall_min_reset_secs(),
+            86_400
+        );
+
+        for invalid in ["1.5", "-1"] {
+            std::fs::write(&path, ARMED_ACCOUNT_WALL.replace("86400", invalid)).unwrap();
+            let line = reloader.check().expect("invalid threshold must be logged");
+            assert!(line.contains(ACCOUNT_WALL_SETTING), "{line}");
+            let status = reloader.live().status();
+            assert_eq!(
+                status.config.codex.account_wall_min_reset_secs(),
+                0,
+                "{invalid}"
+            );
+            assert_eq!(status.config.codex.auto_use_resets, 3600, "{invalid}");
+            assert!(status
+                .last_error
+                .unwrap()
+                .contains("must be a nonnegative integer"));
+        }
+        std::fs::write(&path, ARMED_ACCOUNT_WALL).unwrap();
+        reloader.check();
+        assert_eq!(reloader.live().status().last_error, None);
+        assert_eq!(
+            reloader.live().codex().account_wall_min_reset_secs(),
+            86_400
+        );
+    }
+
+    #[test]
+    fn account_wall_policy_disarms_on_unreadable_or_malformed_config() {
+        for unreadable in [false, true] {
+            let temp =
+                crate::tests::ResetTempDir::with_prefix("ck-quota-config", "unusable-wall-min");
+            let path = temp.path().join("ck-quota.jsonc");
+            std::fs::write(&path, ARMED_ACCOUNT_WALL).unwrap();
+            let (mut reloader, _) = counting_reloader(&path);
+            reloader.check();
+            assert_eq!(
+                reloader.live().codex().account_wall_min_reset_secs(),
+                86_400
+            );
+            assert_eq!(reloader.live().codex().auto_use_resets, 3600);
+
+            if unreadable {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "{").unwrap();
+            }
+            reloader.check();
+            let status = reloader.live().status();
+            assert_eq!(status.config.codex.account_wall_min_reset_secs(), 0);
+            assert_eq!(status.config.codex.auto_use_resets, 0);
+            assert!(status.last_error.unwrap().contains(if unreadable {
+                "read failed"
+            } else {
+                "parse failed"
+            }));
+        }
+    }
 
     /// A reloader over `path` whose parser counts its calls, so a test can tell
     /// a file that was parsed again from one that was left alone.

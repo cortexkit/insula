@@ -5403,7 +5403,10 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
     )));
     let coordinator = Arc::new(ResetCoordinator::new(temp.journal()).unwrap());
     let provider = crate::codex::CodexProvider::new_for_test(
-        crate::config::CodexConfig { auto_use_resets: 0 },
+        crate::config::CodexConfig {
+            auto_use_resets: 0,
+            ..crate::config::CodexConfig::default()
+        },
         Some(source),
         transport.clone(),
         coordinator,
@@ -5557,6 +5560,8 @@ fn reset_tick_input(now: chrono::DateTime<Utc>, facts: UsageFacts) -> ResetTickI
         now,
         earliest_expiry: Some(now + chrono::Duration::minutes(5)),
         auto_use_resets_secs: 10 * 60,
+        account_wall_min_reset_secs: 0,
+        account_wall_redemption_lift: None,
         facts,
         elapsed_since_attempt_start: Duration::from_secs(1),
     }
@@ -5979,6 +5984,7 @@ async fn an_account_with_no_credits_left_publishes_its_real_usage() {
         // declining for want of configuration.
         crate::config::CodexConfig {
             auto_use_resets: 172_800,
+            ..crate::config::CodexConfig::default()
         },
         None,
         reset_transport,
@@ -6086,6 +6092,7 @@ async fn i9_real_codex_provider_two_units_same_account_send_one_consume_post() {
     let provider = crate::codex::CodexProvider::new_for_test(
         crate::config::CodexConfig {
             auto_use_resets: 172_800,
+            ..crate::config::CodexConfig::default()
         },
         Some(credential_source),
         reset_transport,
@@ -6227,6 +6234,7 @@ async fn real_codex_zero_credit_sibling_headroom_prevents_exhaustion_consume() {
         let provider = crate::codex::CodexProvider::new_for_test(
             crate::config::CodexConfig {
                 auto_use_resets: 172_800,
+                ..crate::config::CodexConfig::default()
             },
             Some(source.clone()),
             reset_transport,
@@ -6374,6 +6382,7 @@ async fn a_walled_account_keeps_its_banked_reset_while_a_sibling_has_room() {
         "roomy-account",
         &reset_facts(44.0, false),
         false,
+        None,
         Instant::now(),
     );
 
@@ -6408,6 +6417,7 @@ async fn a_walled_account_withholds_when_sibling_is_stale_or_unaffirmed() {
             "walled-account",
             &reset_facts(100.0, true),
             true,
+            None,
             Instant::now(),
         );
         let mut facts = reset_facts(40.0, false);
@@ -6417,7 +6427,7 @@ async fn a_walled_account_withholds_when_sibling_is_stale_or_unaffirmed() {
         } else {
             Instant::now()
         };
-        coordinator.observe_handle(&handles[1], "other-account", &facts, false, at);
+        coordinator.observe_handle(&handles[1], "other-account", &facts, false, None, at);
         reset_test_tick(&coordinator, &transport, "walled-account", false).await;
         assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
     }
@@ -6430,12 +6440,18 @@ fn an_account_is_never_its_own_sibling() {
     let temp = ResetTempDir::new("own-sibling");
     let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
     let now = Instant::now();
-    coordinator.observe_headroom("walled-account", &reset_facts(44.0, false), false, now);
+    coordinator.observe_headroom(
+        "walled-account",
+        &reset_facts(44.0, false),
+        false,
+        None,
+        now,
+    );
     assert_eq!(
         coordinator.sibling_with_headroom("walled-account", now),
         None
     );
-    coordinator.observe_headroom("other-account", &reset_facts(44.0, false), false, now);
+    coordinator.observe_headroom("other-account", &reset_facts(44.0, false), false, None, now);
     assert_eq!(
         coordinator
             .sibling_with_headroom("walled-account", now)
@@ -6489,7 +6505,7 @@ fn observe_walled(
     account_id: &str,
     lifts: Option<chrono::DateTime<Utc>>,
 ) {
-    coordinator.observe_headroom(account_id, &walled_until(lifts), true, Instant::now());
+    coordinator.observe_headroom(account_id, &walled_until(lifts), true, None, Instant::now());
 }
 
 async fn tick_account(
@@ -6501,6 +6517,288 @@ async fn tick_account(
     coordinator
         .process_tick(account_id, input, transport, &request_for(account_id))
         .await
+}
+
+#[tokio::test]
+async fn account_wall_policy_tests_only_the_latest_limited_window() {
+    use crate::codex_resets::account_wall_redemption_lift;
+
+    let now = reset_now();
+    let day = 86_400_u64;
+    for (case, first, second_percent, second, credit, min, expected) in [
+        ("off", Some(2 * day), 50, Some(3 * day), 1, 0, false),
+        ("long wall", Some(2 * day), 50, Some(3 * day), 1, day, true),
+        (
+            "at the threshold",
+            Some(day),
+            50,
+            Some(3 * day),
+            1,
+            day,
+            true,
+        ),
+        (
+            "last limited window",
+            Some(day / 2),
+            100,
+            Some(2 * day),
+            1,
+            day,
+            true,
+        ),
+        (
+            "roomy window cannot extend wall",
+            Some(day - 1),
+            50,
+            Some(3 * day),
+            1,
+            day,
+            false,
+        ),
+        (
+            "unknown limited reset",
+            None,
+            100,
+            Some(2 * day),
+            1,
+            day,
+            false,
+        ),
+        ("unknown roomy reset", Some(2 * day), 50, None, 1, day, true),
+        (
+            "no reported reset credit",
+            Some(2 * day),
+            50,
+            None,
+            0,
+            day,
+            false,
+        ),
+        ("huge minimum", Some(2 * day), 50, None, 1, u64::MAX, false),
+    ] {
+        let reset = |secs: Option<u64>| secs.map(|secs| now.timestamp() + secs as i64);
+        let body = serde_json::json!({"rate_limit": {
+            "limit_reached": true,
+            "primary_window": {"used_percent": 100, "reset_at": reset(first)},
+            "secondary_window": {"used_percent": second_percent, "reset_at": reset(second)}
+        }});
+        let snapshot = crate::codex::normalize_usage_snapshot(body.to_string().as_bytes()).unwrap();
+        let temp = ResetTempDir::new("wall-policy-conditions");
+        let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        coordinator.observe_headroom(
+            ACCOUNT_B,
+            &reset_facts(44.0, false),
+            false,
+            None,
+            Instant::now(),
+        );
+        let result = tick_account(
+            &coordinator,
+            &transport,
+            ACCOUNT_A,
+            ResetTickInput {
+                facts: UsageFacts::from_usage(&snapshot.usage, snapshot.limit_reached),
+                account_wall_redemption_lift: account_wall_redemption_lift(&snapshot.usage, credit),
+                account_wall_min_reset_secs: min,
+                ..walled_tick_far_from_expiry(now)
+            },
+        )
+        .await;
+        assert!(!result.trigger.expiry_trigger, "{case}");
+        assert_eq!(result.trigger.exhaustion_trigger, expected, "{case}");
+        assert_eq!(
+            transport.posts.load(Ordering::SeqCst),
+            usize::from(expected),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn account_wall_policy_preserves_the_trigger_spending_guards() {
+    let qualified = TriggerInput {
+        armed: true,
+        now: reset_now(),
+        earliest_expiry: Some(reset_now() + chrono::Duration::days(20)),
+        auto_use_resets_secs: 3600,
+        any_used_floor: true,
+        at_wall: true,
+        pending: false,
+        spend_bound_allows: true,
+        before_post_cutoff: true,
+        sibling_has_headroom: true,
+        account_wall_redemption_allowed: true,
+        exhaustion_deferred: false,
+    };
+    assert!(evaluate_trigger(&qualified).fire);
+    for (guard, input) in [
+        (
+            "not armed",
+            TriggerInput {
+                armed: false,
+                auto_use_resets_secs: 0,
+                ..qualified.clone()
+            },
+        ),
+        (
+            "wall not affirmed",
+            TriggerInput {
+                at_wall: false,
+                ..qualified.clone()
+            },
+        ),
+        (
+            "pending",
+            TriggerInput {
+                pending: true,
+                ..qualified.clone()
+            },
+        ),
+        (
+            "spend bound",
+            TriggerInput {
+                spend_bound_allows: false,
+                ..qualified.clone()
+            },
+        ),
+        (
+            "pre-POST cutoff",
+            TriggerInput {
+                before_post_cutoff: false,
+                ..qualified.clone()
+            },
+        ),
+        (
+            "exhaustion deferred",
+            TriggerInput {
+                exhaustion_deferred: true,
+                ..qualified
+            },
+        ),
+    ] {
+        assert!(!evaluate_trigger(&input).fire, "{guard}");
+    }
+}
+
+fn account_wall_policy_tick(legacy_days: i64, strict_days: Option<i64>) -> ResetTickInput {
+    ResetTickInput {
+        account_wall_min_reset_secs: 86_400,
+        account_wall_redemption_lift: strict_days.and_then(lifts_in_days),
+        ..exhaustion_tick(lifts_in_days(legacy_days))
+    }
+}
+
+#[tokio::test]
+async fn account_wall_policy_orders_only_qualified_accounts_when_bypassing_siblings() {
+    for (strict_a, expected) in [
+        (Some(3), ACCOUNT_A),
+        (Some(1), ACCOUNT_B),
+        (None, ACCOUNT_B),
+    ] {
+        let temp = ResetTempDir::new("wall-policy-ranking");
+        let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+        let handles = reset_test_handles(&coordinator, 3);
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        let a = account_wall_policy_tick(7, strict_a);
+        let b = account_wall_policy_tick(2, Some(2));
+        for (handle, id, input) in [(&handles[0], ACCOUNT_A, &a), (&handles[1], ACCOUNT_B, &b)] {
+            coordinator.observe_handle(
+                handle,
+                id,
+                &input.facts,
+                true,
+                input.account_wall_redemption_lift,
+                Instant::now(),
+            );
+        }
+        // The third handle is still unread. The late-reset exception may spend
+        // without it, but only after checking the other known walled candidate.
+        let order = if expected == ACCOUNT_A {
+            [(ACCOUNT_B, b), (ACCOUNT_A, a)]
+        } else {
+            [(ACCOUNT_A, a), (ACCOUNT_B, b)]
+        };
+        for (id, input) in order {
+            tick_account(&coordinator, &transport, id, input).await;
+        }
+        assert_eq!(*transport.consume_accounts.lock().unwrap(), vec![expected]);
+    }
+}
+
+#[tokio::test]
+async fn account_wall_policy_and_legacy_exhaustion_share_one_candidate() {
+    let temp = ResetTempDir::new("wall-policy-two-paths");
+    let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+    let handles = reset_test_handles(&coordinator, 2);
+    let a = account_wall_policy_tick(7, Some(2));
+    let b = account_wall_policy_tick(3, Some(3));
+    for (handle, id, input) in [(&handles[0], ACCOUNT_A, &a), (&handles[1], ACCOUNT_B, &b)] {
+        coordinator.observe_handle(
+            handle,
+            id,
+            &input.facts,
+            true,
+            input.account_wall_redemption_lift,
+            Instant::now(),
+        );
+    }
+    // Both readings qualify for the opt-in, but it must not nominate a second
+    // candidate when the legacy all-walled path already has one.
+    let strict_winner = tick_account(&coordinator, &transport, ACCOUNT_B, b).await;
+    assert!(!strict_winner.trigger.fire);
+    tick_account(&coordinator, &transport, ACCOUNT_A, a).await;
+    assert_eq!(*transport.consume_accounts.lock().unwrap(), vec![ACCOUNT_A]);
+}
+
+#[tokio::test]
+async fn account_wall_policy_preserves_the_provider_floor_and_recent_redemption_hold() {
+    for read_after_redemption in [false, true] {
+        let temp = ResetTempDir::new("wall-policy-provider-fences");
+        // A post-redemption read releases the cross-account hold, but not the
+        // provider floor. With no such read and an older spend, only the hold remains.
+        let redeemed_at =
+            Utc::now() - chrono::Duration::minutes(if read_after_redemption { 2 } else { 11 });
+        let journal = temp.journal().with_resolution_time(redeemed_at);
+        journal
+            .reserve_manual(ACCOUNT_B, "earlier-request", redeemed_at)
+            .unwrap();
+        journal
+            .resolve(ACCOUNT_B, "earlier-request", ConsumeOutcome::Reset)
+            .unwrap();
+        let coordinator = ResetCoordinator::new(journal).unwrap();
+        let handles = reset_test_handles(&coordinator, 2);
+        if read_after_redemption {
+            coordinator.observe_handle(
+                &handles[1],
+                ACCOUNT_B,
+                &reset_facts(44.0, false),
+                false,
+                None,
+                Instant::now(),
+            );
+        }
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        let result = tick_account(
+            &coordinator,
+            &transport,
+            ACCOUNT_A,
+            account_wall_policy_tick(2, Some(2)),
+        )
+        .await;
+        assert_eq!(result.trigger.fire, read_after_redemption);
+        assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+        let reason = if read_after_redemption {
+            "at most one redemption"
+        } else {
+            "has not been read"
+        };
+        assert!(result.withheld.unwrap().contains(reason));
+    }
 }
 
 /// Move every journal record `seconds` into the past, which is how these tests
@@ -6831,6 +7129,7 @@ async fn an_account_without_a_usable_credit_is_never_the_chosen_candidate() {
         ACCOUNT_A,
         &walled_until(lifts_in_days(5)),
         false,
+        None,
         Instant::now(),
     );
     observe_walled(&coordinator, ACCOUNT_B, lifts_in_days(2));
@@ -6899,7 +7198,13 @@ async fn one_walled_account_and_one_with_room_redeem_nothing() {
     let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
     let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
     observe_walled(&coordinator, ACCOUNT_A, lifts_in_days(2));
-    coordinator.observe_headroom(ACCOUNT_B, &reset_facts(67.0, false), true, Instant::now());
+    coordinator.observe_headroom(
+        ACCOUNT_B,
+        &reset_facts(67.0, false),
+        true,
+        None,
+        Instant::now(),
+    );
     tick_account(
         &coordinator,
         &transport,
@@ -7132,6 +7437,7 @@ fn codex_reset_trigger_truth_table_is_fully_fenced() {
         spend_bound_allows: true,
         before_post_cutoff: true,
         sibling_has_headroom: false,
+        account_wall_redemption_allowed: false,
         exhaustion_deferred: false,
     };
     let mut cases = Vec::new();
@@ -8378,6 +8684,7 @@ fn f3_trigger_uses_earliest_credit_outside_the_safety_margin() {
         spend_bound_allows: true,
         before_post_cutoff: true,
         sibling_has_headroom: false,
+        account_wall_redemption_allowed: false,
         exhaustion_deferred: false,
     });
     assert!(!mixed_trigger.expiry_trigger);
@@ -8404,6 +8711,7 @@ fn f3_trigger_uses_earliest_credit_outside_the_safety_margin() {
             spend_bound_allows: true,
             before_post_cutoff: true,
             sibling_has_headroom: false,
+            account_wall_redemption_allowed: false,
             exhaustion_deferred: false,
         })
         .fire
@@ -11925,6 +12233,7 @@ async fn restart_unknown_sibling_then_roomy_sibling_never_consumes() {
         "a",
         &reset_facts(100.0, true),
         true,
+        None,
         Instant::now(),
     );
     let withheld = reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -11939,6 +12248,7 @@ async fn restart_unknown_sibling_then_roomy_sibling_never_consumes() {
         "b",
         &reset_facts(76.0, false),
         true,
+        None,
         Instant::now(),
     );
     reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -11953,12 +12263,12 @@ async fn all_siblings_read_at_wall_consumes_only_latest_wall_lift() {
     let handles = reset_test_handles(&coordinator, 2);
     let mut a = reset_facts(100.0, true);
     a.wall_lifts_at = Some(reset_now() + chrono::Duration::hours(1));
-    coordinator.observe_handle(&handles[0], "a", &a, true, Instant::now());
+    coordinator.observe_handle(&handles[0], "a", &a, true, None, Instant::now());
     reset_test_tick(&coordinator, &transport, "a", false).await;
     assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
     let mut b = a.clone();
     b.wall_lifts_at = Some(reset_now() + chrono::Duration::hours(8));
-    coordinator.observe_handle(&handles[1], "b", &b, true, Instant::now());
+    coordinator.observe_handle(&handles[1], "b", &b, true, None, Instant::now());
     let request_a = ResetRequest {
         account_id: "a".into(),
         ..walled_account_request()
@@ -12009,6 +12319,7 @@ async fn failing_sibling_without_fresh_reading_withholds_exhaustion() {
             "a",
             &reset_facts(100.0, true),
             true,
+            None,
             Instant::now(),
         );
         if stale {
@@ -12017,6 +12328,7 @@ async fn failing_sibling_without_fresh_reading_withholds_exhaustion() {
                 "b",
                 &reset_facts(100.0, true),
                 false,
+                None,
                 Instant::now()
                     - crate::codex_resets::SIBLING_HEADROOM_HORIZON
                     - Duration::from_secs(1),
@@ -12042,6 +12354,7 @@ async fn expiry_consumes_even_while_sibling_is_unknown() {
         "a",
         &reset_facts(100.0, true),
         true,
+        None,
         Instant::now(),
     );
     let result = reset_test_tick(&coordinator, &transport, "a", true).await;
@@ -12069,6 +12382,7 @@ async fn duplicate_account_handles_share_freshness_but_never_cover_unread_identi
             "a",
             &reset_facts(100.0, true),
             true,
+            None,
             Instant::now(),
         );
         for lane in [1, 2] {
@@ -12077,6 +12391,7 @@ async fn duplicate_account_handles_share_freshness_but_never_cover_unread_identi
                 "b",
                 &reset_facts(100.0, true),
                 false,
+                None,
                 Instant::now()
                     - crate::codex_resets::SIBLING_HEADROOM_HORIZON
                     - Duration::from_secs(1),
@@ -12087,6 +12402,7 @@ async fn duplicate_account_handles_share_freshness_but_never_cover_unread_identi
             "b",
             &reset_facts(100.0, true),
             false,
+            None,
             Instant::now(),
         );
         reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -12116,6 +12432,7 @@ async fn removed_handle_no_longer_withholds_exhaustion() {
         "a",
         &reset_facts(100.0, true),
         true,
+        None,
         Instant::now(),
     );
     reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -12125,6 +12442,7 @@ async fn removed_handle_no_longer_withholds_exhaustion() {
         "b",
         &reset_facts(40.0, false),
         false,
+        None,
         Instant::now(),
     );
     reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -12136,6 +12454,7 @@ async fn removed_handle_no_longer_withholds_exhaustion() {
         "b",
         &reset_facts(40.0, false),
         false,
+        None,
         Instant::now(),
     );
     reset_test_tick(&coordinator, &transport, "a", false).await;
@@ -12156,6 +12475,7 @@ async fn changed_handle_identity_cannot_reuse_previous_accounts_wall_reading() {
                 "a",
                 &reset_facts(100.0, true),
                 true,
+                None,
                 Instant::now(),
             );
         }
@@ -12268,6 +12588,7 @@ async fn real_codex_restart_waits_for_delayed_sibling_then_consumes_latest_wall_
     let provider = crate::codex::CodexProvider::new_for_test(
         crate::config::CodexConfig {
             auto_use_resets: 3600,
+            ..crate::config::CodexConfig::default()
         },
         Some(source.clone()),
         transport.clone(),
@@ -12403,9 +12724,10 @@ fn walled_beside_sibling(coordinator: &ResetCoordinator, sibling: &UsageFacts) {
         "walled",
         &weekly_facts(100.0, Some(true)),
         true,
+        None,
         Instant::now(),
     );
-    coordinator.observe_handle(&handles[1], "sibling", sibling, false, Instant::now());
+    coordinator.observe_handle(&handles[1], "sibling", sibling, false, None, Instant::now());
 }
 
 #[tokio::test]
@@ -12561,10 +12883,11 @@ async fn the_expiry_trigger_still_spends_on_an_account_not_at_its_wall() {
             "sibling",
             &weekly_facts(40.0, Some(false)),
             false,
+            None,
             Instant::now(),
         );
         let facts = weekly_facts(99.0, limit_reached);
-        coordinator.observe_handle(&handles[0], "expiring", &facts, true, Instant::now());
+        coordinator.observe_handle(&handles[0], "expiring", &facts, true, None, Instant::now());
         // `reset_tick_input` sets `auto_use_resets` to ten minutes and the
         // credit's expiry five minutes out, so the expiry trigger fires.
         let result = tick_account(
@@ -12670,6 +12993,7 @@ async fn real_codex_account_spends_its_reset_only_once_its_limit_is_reported() {
             // so the expiry trigger cannot fire and only the wall can spend it.
             crate::config::CodexConfig {
                 auto_use_resets: 3600,
+                ..crate::config::CodexConfig::default()
             },
             None,
             reset_transport,
@@ -13119,6 +13443,132 @@ fn live_config_codex_home(
         .as_bytes(),
     );
     codex_home
+}
+
+#[tokio::test]
+async fn account_wall_policy_live_reload_posts_once_with_a_roomy_sibling() {
+    use crate::codex_resets::{CONSUME_PATH, CREDITS_PATH};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = ResetTempDir::new("wall-policy-real-provider");
+    let config_path = temp.dir.join("ck-quota.jsonc");
+    let (mut reloader, live) = live_config_reloader(&config_path);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let consumed = Arc::new(Mutex::new(Vec::new()));
+    let server_consumed = Arc::clone(&consumed);
+    let http_server = tokio::spawn(async move {
+        let lift = (Utc::now() + chrono::Duration::days(3)).timestamp();
+        let credits = serde_json::json!({
+            "available_count": 1,
+            "credits": [{"id":"saved-credit", "status":"available", "expires_at": (Utc::now() + chrono::Duration::days(20)).to_rfc3339()}]
+        });
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let method = request.split_whitespace().next().unwrap();
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .strip_prefix("/backend-api")
+                .unwrap();
+            let mut account = String::new();
+            let mut body_len = 0;
+            loop {
+                let mut header = String::new();
+                if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("chatgpt-account-id") {
+                        account = value.trim().to_string();
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        body_len = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            stream.read_exact(&mut vec![0; body_len]).await.unwrap();
+            let walled = match account.as_str() {
+                "live-config-account" => true,
+                "roomy-account" => false,
+                _ => panic!("unexpected account: {account}"),
+            };
+            let response = match (method, path) {
+                ("GET", "/wham/usage") => serde_json::json!({"rate_limit": {
+                    "limit_reached": walled,
+                    "primary_window": {"used_percent": if walled { 100 } else { 44 }, "reset_at": lift}
+                }}),
+                ("GET", CREDITS_PATH) => credits.clone(),
+                ("POST", CONSUME_PATH) => {
+                    server_consumed.lock().unwrap().push(account);
+                    serde_json::json!({"code": "reset"})
+                }
+                _ => panic!("unexpected request: {request}"),
+            }.to_string();
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len());
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let coordinator = Arc::new(ResetCoordinator::new(temp.journal()).unwrap());
+    let loader = VaultHandleLoader::default();
+    loader.install_rows_for_test(&[("chatgpt:openai", "oauth")]);
+    let provider = crate::codex::CodexProvider::new_for_test(
+        live,
+        Some(Arc::new(SameAccountVaultSource {
+            gets: AtomicUsize::new(0),
+            account_id: "roomy-account",
+            token: b"roomy-token",
+        })),
+        Arc::new(ReqwestResetTransport::new(reqwest::Client::new())),
+        Arc::clone(&coordinator),
+        loader,
+        live_config_codex_home(&temp, address),
+    )
+    .with_vault_base_for_test(format!("http://{address}/backend-api"));
+    let registry = Registry::new(vec![Box::new(provider)]);
+    for (label, config, expected) in [
+        (
+            "threshold absent",
+            r#"{"codex":{"auto_use_resets":3600}}"#,
+            &[][..],
+        ),
+        (
+            "not armed",
+            r#"{"codex":{"auto_use_resets":0,"redeem_on_account_wall_min_reset_secs":86400}}"#,
+            &[][..],
+        ),
+        (
+            "armed with threshold",
+            r#"{"codex":{"auto_use_resets":3600,"redeem_on_account_wall_min_reset_secs":86400}}"#,
+            &["live-config-account"][..],
+        ),
+    ] {
+        std::fs::write(&config_path, config).unwrap();
+        reloader.check().expect("this edit must take effect");
+        force_due(&registry, "codex");
+        tokio::time::timeout(Duration::from_secs(15), tick(&registry))
+            .await
+            .unwrap();
+        assert_eq!(
+            coordinator
+                .sibling_with_headroom("live-config-account", Instant::now())
+                .as_deref(),
+            Some("roomy-account"),
+            "{label}"
+        );
+        assert_eq!(*consumed.lock().unwrap(), expected, "{label}");
+    }
+    http_server.abort();
+    assert!(http_server.await.unwrap_err().is_cancelled());
 }
 
 /// Editing `auto_use_resets` disarms and re-arms redemption on the next tick,
