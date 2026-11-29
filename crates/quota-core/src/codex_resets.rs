@@ -316,6 +316,37 @@ impl UsageFacts {
     }
 }
 
+/// Only limited windows hold up a natural reset. If one has no usable reset
+/// time, a later reset on another window cannot prove how long the wall lasts.
+pub(crate) fn account_wall_redemption_lift(
+    usage: &Usage,
+    reported_saved_resets: u64,
+) -> Option<DateTime<Utc>> {
+    if reported_saved_resets == 0 {
+        return None;
+    }
+    let mut latest = None;
+    for window in crate::model::windows(usage).filter(|window| window.used_percent >= 100.0) {
+        let reset = DateTime::parse_from_rfc3339(window.resets_at.as_deref()?)
+            .ok()?
+            .with_timezone(&Utc);
+        latest = latest.max(Some(reset));
+    }
+    latest
+}
+
+fn qualifying_account_wall_lift(
+    lift: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    min_reset_secs: u64,
+) -> Option<DateTime<Utc>> {
+    lift.filter(|lift| {
+        min_reset_secs > 0
+            && u64::try_from(lift.signed_duration_since(now).num_seconds())
+                .is_ok_and(|secs| secs >= min_reset_secs)
+    })
+}
+
 /// Inputs to the pure reset-trigger truth table.
 #[derive(Debug, Clone)]
 pub struct TriggerInput {
@@ -328,10 +359,11 @@ pub struct TriggerInput {
     pub pending: bool,
     pub spend_bound_allows: bool,
     pub before_post_cutoff: bool,
-    /// Another codex account may have room right now: a fresh reading in which
-    /// the upstream did not report its limit reached, whatever its percent.
-    /// Suppresses the exhaustion trigger only -- see `evaluate_trigger`.
+    /// A sibling has room or lacks a fresh reading proving it is walled.
     pub sibling_has_headroom: bool,
+    /// The opt-in policy allows this account to redeem even if a sibling may
+    /// have room: it reports a saved reset and its own wall lasts long enough.
+    pub account_wall_redemption_allowed: bool,
     /// Another walled account redeems instead: either it is the chosen
     /// candidate (its wall lifts later), or it redeemed recently and has not
     /// been read since. Suppresses the exhaustion trigger only.
@@ -363,23 +395,22 @@ pub fn evaluate_trigger(input: &TriggerInput) -> TriggerDecision {
     // lost whether or not anyone needs capacity, so use-it-or-lose-it stands on
     // its own.
     //
-    // Exhaustion requires fresh usage readings showing every enumerated sibling
+    // By default exhaustion requires fresh usage readings showing every enumerated sibling
     // at its quota limit, by the same definition as this account's own wall:
     // the upstream reports the limit reached. A sibling at 99% that is not
     // reported as reached still has room, and so does one whose reading says
-    // nothing either way. Unknown siblings may have room, so the coordinator
-    // defers exhaustion. The waiting account regains capacity at its natural
-    // quota reset without spending a credit. Expiry remains ungated: even if a
-    // sibling credential lane cannot be read, a credit within auto_use_resets
-    // of expiring can still be used, so waiting cannot cost a lost credit.
+    // nothing either way. An unreadable sibling may have room too. The opt-in
+    // account-wall policy lets a host that needs capacity on every account
+    // spend instead of waiting for an account's own distant reset.
     //
     // ONE ACCOUNT AT A TIME, AND THE RIGHT ONE. When several accounts are walled
     // together, `exhaustion_deferred` holds back all but the account whose wall
     // lifts latest, and holds everyone back for a while after any account
     // redeems -- see `ResetCoordinator::process_tick_with_timeout`. The expiry
     // trigger ignores that too, for the same use-it-or-lose-it reason.
-    let exhaustion_trigger =
-        input.at_wall && !input.sibling_has_headroom && !input.exhaustion_deferred;
+    let exhaustion_trigger = input.at_wall
+        && (!input.sibling_has_headroom || input.account_wall_redemption_allowed)
+        && !input.exhaustion_deferred;
     let fire = input.armed
         && (expiry_trigger || exhaustion_trigger)
         && !input.pending
@@ -1778,6 +1809,10 @@ pub struct ResetTickInput {
     pub now: DateTime<Utc>,
     pub earliest_expiry: Option<DateTime<Utc>>,
     pub auto_use_resets_secs: u64,
+    pub account_wall_min_reset_secs: u64,
+    /// Strict lift time for a reading with a saved reset, separate from the
+    /// legacy ranking estimate in `facts`.
+    pub account_wall_redemption_lift: Option<DateTime<Utc>>,
     pub facts: UsageFacts,
     pub elapsed_since_attempt_start: Duration,
 }
@@ -1817,6 +1852,7 @@ impl ResetTickResult {
                 spend_bound_allows: false,
                 before_post_cutoff: false,
                 sibling_has_headroom: false,
+                account_wall_redemption_allowed: false,
                 exhaustion_deferred: false,
             }),
             withheld: None,
@@ -1837,6 +1873,7 @@ struct HeadroomReading {
     /// fresh reading without it is a sibling with room.
     at_wall: bool,
     wall_lifts_at: Option<DateTime<Utc>>,
+    account_wall_redemption_lift: Option<DateTime<Utc>>,
     redeemable_credit: bool,
     observed: Instant,
     /// The same moment on the wall clock, comparable with journal timestamps.
@@ -1978,6 +2015,7 @@ impl ResetCoordinator {
         account_id: &str,
         facts: &UsageFacts,
         redeemable_credit: bool,
+        account_wall_redemption_lift: Option<DateTime<Utc>>,
         at: Instant,
     ) {
         let age = chrono::Duration::from_std(Instant::now().saturating_duration_since(at))
@@ -1990,6 +2028,7 @@ impl ResetCoordinator {
                 HeadroomReading {
                     at_wall: facts.at_wall,
                     wall_lifts_at: facts.wall_lifts_at,
+                    account_wall_redemption_lift,
                     redeemable_credit,
                     observed: at,
                     observed_utc: Utc::now() - age,
@@ -2047,6 +2086,7 @@ impl ResetCoordinator {
         account_id: &str,
         facts: &UsageFacts,
         redeemable_credit: bool,
+        account_wall_redemption_lift: Option<DateTime<Utc>>,
         at: Instant,
     ) {
         self.observe_handle_identity(handle, Some(account_id));
@@ -2055,7 +2095,13 @@ impl ResetCoordinator {
         let Some(state) = handles.get_mut(handle) else {
             return;
         };
-        self.observe_headroom(account_id, facts, redeemable_credit, at);
+        self.observe_headroom(
+            account_id,
+            facts,
+            redeemable_credit,
+            account_wall_redemption_lift,
+            at,
+        );
         state.account_id = Some(account_id.to_string());
         state.reading = self
             .headroom
@@ -2167,6 +2213,18 @@ impl ResetCoordinator {
         own_lift: Option<DateTime<Utc>>,
         now: Instant,
     ) -> Option<ChosenCandidate> {
+        self.choose_exhaustion_candidate(account_id, own_lift, now, |reading| {
+            Some(reading.wall_lifts_at)
+        })
+    }
+
+    fn choose_exhaustion_candidate(
+        &self,
+        account_id: &str,
+        own_lift: Option<DateTime<Utc>>,
+        now: Instant,
+        eligible_lift: impl Fn(&HeadroomReading) -> Option<Option<DateTime<Utc>>>,
+    ) -> Option<ChosenCandidate> {
         let table = self
             .headroom
             .lock()
@@ -2179,7 +2237,7 @@ impl ResetCoordinator {
                     && reading.redeemable_credit
                     && now.saturating_duration_since(reading.observed) <= SIBLING_HEADROOM_HORIZON
             })
-            .map(|(other, reading)| (other.as_str(), reading.wall_lifts_at))
+            .filter_map(|(other, reading)| Some((other.as_str(), eligible_lift(reading)?)))
             .chain(std::iter::once((account_id, own_lift)))
             .min_by(|left, right| redeems_first(*left, *right))?;
         (chosen.0 != account_id).then(|| ChosenCandidate {
@@ -2475,6 +2533,12 @@ impl ResetCoordinator {
         let coordinator_started = Instant::now();
         let sibling = self.sibling_with_headroom(account_id, coordinator_started);
         let unknown_sibling = self.unknown_sibling(account_id, coordinator_started);
+        let sibling_may_have_headroom = sibling.is_some() || unknown_sibling.is_some();
+        let account_wall_lift = qualifying_account_wall_lift(
+            input.account_wall_redemption_lift,
+            input.now,
+            input.account_wall_min_reset_secs,
+        );
         // ONE EXHAUSTION REDEMPTION ACROSS ALL ACCOUNTS, BY THE RIGHT ACCOUNT.
         // The sibling rule holds an account at its quota limit back until every
         // other served account has a fresh reading showing the same. Once true each
@@ -2497,8 +2561,28 @@ impl ResetCoordinator {
         // Neither rule touches the expiry trigger: a credit about to lapse is
         // lost whether or not anyone needs capacity. Both kinds of redemption
         // are still spaced by `PROVIDER_REDEMPTION_FLOOR_SECS` in the journal.
-        let chosen_instead =
-            self.chosen_instead_of(account_id, input.facts.wall_lifts_at, coordinator_started);
+        // Use the legacy ordering when every account is known to be walled.
+        // Otherwise only accounts that qualify for the exception can win; an
+        // account that could not redeem would leave the others waiting for nothing.
+        let chosen_instead = if sibling_may_have_headroom {
+            account_wall_lift.and_then(|own_lift| {
+                self.choose_exhaustion_candidate(
+                    account_id,
+                    Some(own_lift),
+                    coordinator_started,
+                    |reading| {
+                        qualifying_account_wall_lift(
+                            reading.account_wall_redemption_lift,
+                            input.now,
+                            input.account_wall_min_reset_secs,
+                        )
+                        .map(Some)
+                    },
+                )
+            })
+        } else {
+            self.chosen_instead_of(account_id, input.facts.wall_lifts_at, coordinator_started)
+        };
         let account = self.account_mutation(account_id);
         let (request_id, trigger, no_post_result) = {
             let mut account_state = account
@@ -2539,8 +2623,9 @@ impl ResetCoordinator {
                     pending: true,
                     spend_bound_allows: false,
                     before_post_cutoff: input.elapsed_since_attempt_start < PRE_POST_CUTOFF,
-                    sibling_has_headroom: sibling.is_some(),
-                    exhaustion_deferred: chosen_instead.is_some() || unknown_sibling.is_some(),
+                    sibling_has_headroom: sibling_may_have_headroom,
+                    account_wall_redemption_allowed: account_wall_lift.is_some(),
+                    exhaustion_deferred: chosen_instead.is_some(),
                 });
                 return ResetTickResult {
                     armed: true,
@@ -2587,22 +2672,23 @@ impl ResetCoordinator {
                 pending: journal_state.pending_id.is_some(),
                 spend_bound_allows: journal_state.spend_bound_allows,
                 before_post_cutoff,
-                sibling_has_headroom: sibling.is_some(),
-                exhaustion_deferred: chosen_instead.is_some()
-                    || redeemed_elsewhere.is_some()
-                    || unknown_sibling.is_some(),
+                sibling_has_headroom: sibling_may_have_headroom,
+                account_wall_redemption_allowed: account_wall_lift.is_some(),
+                exhaustion_deferred: chosen_instead.is_some() || redeemed_elsewhere.is_some(),
             });
             // Only an exhaustion redemption is held back by these, so a walled
             // account whose credit is expiring anyway is not reported withheld.
             let mut withheld = if !input.facts.at_wall || trigger.expiry_trigger {
                 None
-            } else if let Some(sibling) = sibling.as_deref() {
-                Some(format!(
-                    "codex reset withheld for account_id={account_id}: at its wall, \
-                     but account_id={sibling} has room, so the banked reset is kept"
-                ))
-            } else if let Some(unknown) = unknown_sibling.as_deref() {
-                Some(format!("codex reset withheld for account_id={account_id}: sibling unknown ({unknown}), so the banked reset is kept"))
+            } else if sibling_may_have_headroom && account_wall_lift.is_none() {
+                if let Some(sibling) = sibling.as_deref() {
+                    Some(format!(
+                        "codex reset withheld for account_id={account_id}: at its wall, \
+                         but account_id={sibling} has room, so the banked reset is kept"
+                    ))
+                } else {
+                    unknown_sibling.as_deref().map(|unknown| format!("codex reset withheld for account_id={account_id}: sibling unknown ({unknown}), so the banked reset is kept"))
+                }
             } else if let Some(redeemed) = redeemed_elsewhere {
                 Some(format!(
                     "codex reset withheld for account_id={account_id}: at its wall, but \
@@ -2617,7 +2703,11 @@ impl ResetCoordinator {
                         "codex reset withheld for account_id={account_id}: at its wall \
                          until {}, but account_id={} is walled until {}, later, so only \
                          that account redeems and this banked reset is kept",
-                        describe_lift(input.facts.wall_lifts_at),
+                        describe_lift(if sibling_may_have_headroom {
+                            account_wall_lift
+                        } else {
+                            input.facts.wall_lifts_at
+                        }),
                         chosen.account_id,
                         describe_lift(chosen.wall_lifts_at)
                     )

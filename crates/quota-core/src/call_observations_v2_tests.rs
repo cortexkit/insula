@@ -317,7 +317,10 @@ async fn codex_cadence_exception_tracks_live_config() {
     };
     assert_eq!(due(), 0);
     let armed = crate::config::QuotaConfig {
-        codex: crate::config::CodexConfig { auto_use_resets: 1 },
+        codex: crate::config::CodexConfig {
+            auto_use_resets: 1,
+            ..crate::config::CodexConfig::default()
+        },
         ..Default::default()
     };
     let temp = crate::tests::ResetTempDir::with_prefix("usage-observe", "live-config");

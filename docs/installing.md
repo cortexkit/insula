@@ -79,12 +79,12 @@ at start and checks it again every 5 seconds, so an edit takes effect without
 a restart: once a check applies it, setting `auto_use_resets` to 0 stops every
 later redemption decision, and setting it back arms them again. Each applied change is logged once, for example
 `[insula] config reloaded: codex.auto_use_resets 3600 -> 0 (disarmed)`, and
-`health.check` reports the value in force and when it was loaded under
+`health.check` reports `auto_use_resets` and when the config was loaded under
 `quotaConfig`. A missing file, or one deleted while the module runs, means the
 defaults. A file that cannot be read or parsed disarms automatic saved resets
 until a valid file loads. Other settings keep their last good values (at start,
 the defaults). The warning names the file and the reason once per failure.
-Today the file has one setting:
+Example Codex configuration:
 
 ```jsonc
 {
@@ -92,10 +92,23 @@ Today the file has one setting:
     // Seconds before a banked Codex reset credit expires at which insula may
     // redeem it. 0 (the default) never redeems and never relaxes usedPercent.
     // Clamped to 30 days.
-    "auto_use_resets": 86400
+    "auto_use_resets": 86400,
+    // Optional: let a walled account spend a saved reset rather than wait
+    // at least one day for its own reset, even if another account has room.
+    "redeem_on_account_wall_min_reset_secs": 86400
   }
 }
 ```
+
+`redeem_on_account_wall_min_reset_secs` is off when absent or set to `0`, and
+does not arm redemption on its own: `auto_use_resets` must also be above `0`.
+With `86400` as shown, an account with a saved reset can redeem when its wall
+won't lift for at least one day. The wall lifts when the last window at its limit
+resets. If any of those windows has no reset time, the exception does not apply.
+Redemption restarts the window at the time you redeem, giving up the account's
+original scheduled reset. An invalid value (anything other than a nonnegative
+integer) disables the exception and is reported as a config error without
+changing `auto_use_resets`.
 
 Redemption spends real Codex credit; see [`SECURITY.md`](../SECURITY.md) and
 [`consumer-contract.md`](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).

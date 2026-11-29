@@ -95,7 +95,10 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     let credential = "chatgpt:openai:synthetic";
     loader.install_rows_for_test(&[(credential, "oauth")]);
     let provider = CodexProvider::new_for_test(
-        CodexConfig { auto_use_resets: 1 },
+        CodexConfig {
+            auto_use_resets: 1,
+            ..CodexConfig::default()
+        },
         Some(Arc::new(Source(Arc::clone(&reports)))),
         transport.clone(),
         Arc::clone(&coordinator),
@@ -106,6 +109,7 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     let mut registry = crate::Registry::new(vec![Box::new(provider)]);
     registry.live_config = Some(crate::config::LiveQuotaConfig::from(CodexConfig {
         auto_use_resets: 1,
+        ..CodexConfig::default()
     }));
     registry.refresh_tick(&CancellationToken::new()).await;
     assert_eq!(polls.load(Ordering::SeqCst), 1);

@@ -250,6 +250,7 @@ async fn saved_reset_ignores_sibling_headroom_and_provider_floor() {
             wall_lifts_at: None,
         },
         true,
+        None,
         Instant::now(),
     );
     let server = Server::new(200, r#"{"code":"reset"}"#).await;
@@ -423,6 +424,8 @@ async fn external_audit_a_stale_pending_retry_respects_a_newer_redemptions_spend
                 now,
                 earliest_expiry: None,
                 auto_use_resets_secs: 3600,
+                account_wall_min_reset_secs: 0,
+                account_wall_redemption_lift: None,
                 facts: UsageFacts {
                     raw_percents: vec![5.0],
                     any_used_floor: true,
