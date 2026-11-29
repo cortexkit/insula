@@ -13264,3 +13264,24 @@ async fn an_unreadable_config_file_never_arms_redemption() {
         .expect("one usage read")
         .unwrap();
 }
+
+/// insula reads other programs' SQLite stores (OpenCode's `opencode.db`,
+/// Cursor's `state.vscdb`) with the bundled library. SQLite 3.7.0 through 3.51.2
+/// can lose part of a committed WAL transaction when two connections write or
+/// checkpoint at the same moment (sqlite.org/wal.html, section 11), so the
+/// bundled copy must be 3.51.3 or newer.
+#[test]
+fn bundled_sqlite_has_the_wal_reset_fix() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let version: String = connection
+        .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+        .unwrap();
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert!(
+        parts.as_slice() >= [3, 51, 3].as_slice(),
+        "bundled SQLite {version} predates the WAL-reset fix in 3.51.3"
+    );
+}
