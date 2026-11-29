@@ -810,10 +810,12 @@ fn f1_module_process_cannot_inherit_real_reset_config_or_state() {
         rig.join("home").to_str(),
         "the probe must see the rig home, not the caller's"
     );
-    // macOS adds `__CF_USER_TEXT_ENCODING` (the user's id and text encoding)
-    // to every new process's environment even when the parent passed none, so
-    // it arrives whatever the isolation does. It names no file and no secret.
-    let added_by_os = ["__CF_USER_TEXT_ENCODING"];
+    // Some systems add variables to every new process's environment even when
+    // the parent passed none, so they arrive whatever the isolation does. None
+    // names a file or a secret:
+    // - macOS adds `__CF_USER_TEXT_ENCODING` (the user's id and text encoding).
+    // - Windows on ARM64 adds `PROCESSOR_ARCHITECTURE` (the CPU type).
+    let added_by_os = ["__CF_USER_TEXT_ENCODING", "PROCESSOR_ARCHITECTURE"];
     for name in received.keys() {
         assert!(
             allowed.contains(name) || *name == ENV_PROBE_MARKER || added_by_os.contains(name),
