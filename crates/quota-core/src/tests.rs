@@ -4425,6 +4425,125 @@ fn scripted(name: &'static str, script: Vec<Result<(), FetchError>>) -> Registry
     })])
 }
 
+#[tokio::test(start_paused = true)]
+async fn slot_failure_run_logs_changes_and_recovery_without_repeating() {
+    const CHILD: &str = "INSULA_TEST_SLOT_FAILURE_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let long_detail = "x".repeat(200);
+        let network_error = || FetchError::Upstream(format!("DNS\n   unavailable {long_detail}"));
+        let registry = scripted(
+            "test-lane",
+            vec![
+                Ok(()),
+                Err(network_error()),
+                Err(network_error()),
+                Err(FetchError::Upstream("connection refused".into())),
+                Ok(()),
+            ],
+        );
+        tick(&registry).await;
+        for delay in [60, 60, 120, 240] {
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            tick(&registry).await;
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::slot_failure_run_logs_changes_and_recovery_without_repeating",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<_> = stderr.lines().collect();
+    let [start, change, recovery] = lines.as_slice() else {
+        panic!("expected exactly three stderr lines, got {stderr:?}");
+    };
+    assert!(start.starts_with(concat!(
+        "[insula] test-lane account=\"<unattributed>\" slot failure started: ",
+        "class=upstream_failed retry_count=1 next_attempt_in_secs=60 message=upstream error: DNS unavailable "
+    )));
+    let (_, message) = start.split_once("message=").unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "upstream error: DNS unavailable {}… [72 more bytes]",
+            "x".repeat(128)
+        )
+    );
+    assert_eq!(
+        *change,
+        concat!(
+            "[insula] test-lane account=\"<unattributed>\" slot failure changed: ",
+            "class=upstream_failed retry_count=3 next_attempt_in_secs=240 ",
+            "message=upstream error: connection refused"
+        )
+    );
+    assert_eq!(
+        *recovery,
+        concat!(
+            "[insula] test-lane account=\"<unattributed>\" slot recovered: ",
+            "class=upstream_failed retry_count=3 next_attempt_in_secs=60 ",
+            "failing_for_secs=420 message=upstream error: connection refused"
+        )
+    );
+}
+
+#[test]
+fn stale_slots_bound_cold_transient_failures_and_identify_vault_credentials() {
+    let registry = scripted("test-lane", vec![]);
+    let now = scheduler_now();
+    let handles: Vec<_> = (0..34)
+        .map(|index| CredentialHandle::scoped(format!("oauth:test-lane:test-{index:02}"), "oauth"))
+        .collect();
+    {
+        let mut store = registry.store.lock().unwrap();
+        store.reconcile("test-lane", &handles, now);
+        for (index, handle) in handles.iter().enumerate() {
+            let error = if index == 0 {
+                FetchError::NoSession("not configured".into())
+            } else {
+                FetchError::Upstream("DNS unavailable".into())
+            };
+            let key = SlotKey::new("test-lane", handle.clone());
+            let prev = store.get(&key).unwrap();
+            let next = next_slot_after_attempt(
+                prev,
+                "test-lane",
+                FetchAttempt::failure(None, None, error),
+                now,
+                now,
+            );
+            assert!(store.publish_if_current(&key, next.incarnation, next.attempt_sequence, next));
+        }
+    }
+
+    let snapshot = registry.health();
+    assert_eq!(snapshot.stale_slots.len(), 32);
+    assert!(snapshot.stale_slots_truncated);
+    assert_eq!(
+        snapshot.stale_slots[0].account.as_deref(),
+        Some("oauth:test-lane:test-01")
+    );
+    assert_eq!(
+        snapshot.stale_slots[31].account.as_deref(),
+        Some("oauth:test-lane:test-32")
+    );
+
+    registry
+        .store
+        .lock()
+        .unwrap()
+        .reconcile("test-lane", &handles[..33], now);
+    let snapshot = registry.health();
+    assert_eq!(snapshot.stale_slots.len(), 32);
+    assert!(!snapshot.stale_slots_truncated);
+}
+
 /// A slot that fails transiently while holding a healthy entry increments the
 /// stale-episode counter by exactly one.
 #[tokio::test]
@@ -10424,6 +10543,161 @@ fn scoped_registry(
     registry.attach_vault_handle_loader(loader);
     registry.attach_credential_source(source);
     registry
+}
+
+const TIMEOUT_TEST_CREDENTIAL: &str = "oauth:anthropic";
+
+fn timeout_test_listing(version: u64) -> ScopedSnapshot {
+    scoped_snapshot(
+        1,
+        vec![scoped_row(
+            TIMEOUT_TEST_CREDENTIAL,
+            "oauth",
+            version,
+            "active",
+        )],
+    )
+}
+
+async fn timeout_after_listing(
+    handle: CredentialHandle,
+    observed_version: Option<u64>,
+    next_listing: Result<ScopedSnapshot, VaultGetError>,
+) -> crate::UsageSnapshot {
+    struct Lane {
+        handle: CredentialHandle,
+        observed_version: Option<u64>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UsageProvider for Lane {
+        fn name(&self) -> &str {
+            "claude"
+        }
+
+        fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+            Ok(vec![self.handle.clone()])
+        }
+
+        async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                FetchAttempt::success(
+                    Some(AccountObservation::new(
+                        Some("test-account".into()),
+                        self.observed_version,
+                    )),
+                    "test",
+                    Usage::default(),
+                )
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    let registry = scoped_registry(
+        vec![Box::new(Lane {
+            handle,
+            observed_version,
+            calls: AtomicUsize::new(0),
+        })],
+        Arc::new(VaultHandleLoader::default()),
+        Arc::new(ScriptedScopedSource::new(vec![
+            Ok(timeout_test_listing(1)),
+            next_listing,
+        ])),
+    );
+    tick(&registry).await;
+    let before = registry.usage_snapshot(None).await;
+    assert_eq!(accounts_of(&before), vec![Some("test-account")]);
+    assert_eq!(complete_set(&before), vec!["claude"]);
+
+    tokio::time::advance(Duration::from_secs(180)).await;
+    registry
+        .refresh_tick_with_deadline(&CancellationToken::new(), Duration::from_secs(1))
+        .await;
+    let after = registry.usage_snapshot(None).await;
+    assert_eq!(after.entries.len(), 1);
+    after
+}
+
+fn assert_timeout_withholds_label(after: &crate::UsageSnapshot) {
+    let entry = &after.entries[0];
+    assert!(
+        entry.account.is_none(),
+        "timeout could not verify the account"
+    );
+    assert!(entry.usage.is_none());
+    assert_eq!(
+        entry.error.as_deref(),
+        Some("upstream error: fetch exceeded 1000ms deadline")
+    );
+    assert_eq!(entry.error_class.as_deref(), Some("upstream_failed"));
+    assert!(complete_set(after).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn vault_timeout_with_matching_listed_version_keeps_label_and_completeness() {
+    let after = timeout_after_listing(
+        CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
+        Some(1),
+        Ok(timeout_test_listing(1)),
+    )
+    .await;
+    let entry = &after.entries[0];
+    assert_eq!(entry.account.as_deref(), Some("test-account"));
+    assert!(entry.usage.is_some());
+    assert!(entry.error.is_none());
+    assert_eq!(
+        entry
+            .stale
+            .as_ref()
+            .and_then(|stale| stale.class.as_deref()),
+        Some("upstream_failed")
+    );
+    assert_eq!(complete_set(&after), vec!["claude"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn vault_timeout_with_newer_listed_version_withholds_label() {
+    let after = timeout_after_listing(
+        CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
+        Some(1),
+        Ok(timeout_test_listing(2)),
+    )
+    .await;
+    assert_timeout_withholds_label(&after);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_without_vault_version_evidence_withholds_label() {
+    let vault = CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth");
+    for (handle, observed_version, listing) in [
+        (vault.clone(), None, timeout_test_listing(1)),
+        (vault, Some(1), scoped_snapshot(1, vec![])),
+        // A named local handle may have the same spelling as a vault id.
+        (
+            CredentialHandle::new(TIMEOUT_TEST_CREDENTIAL),
+            Some(1),
+            timeout_test_listing(1),
+        ),
+        (CredentialHandle::implicit(), None, timeout_test_listing(1)),
+    ] {
+        let after = timeout_after_listing(handle, observed_version, Ok(listing)).await;
+        assert_timeout_withholds_label(&after);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vault_timeout_with_retained_listing_withholds_label() {
+    let after = timeout_after_listing(
+        CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
+        Some(1),
+        Err(VaultGetError::Transient),
+    )
+    .await;
+    assert_timeout_withholds_label(&after);
 }
 
 fn defer_provider_slots(registry: &Registry, provider: &str, delay: Duration) {

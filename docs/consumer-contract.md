@@ -597,7 +597,7 @@ many seconds after the failed attempt completed, but never sooner than the
 a day counts as absent. The last good reading keeps serving through the wait with `stale`
 set and `class: "upstream_failed"`, as for any transient failure. Only Claude
 429s are scheduled this way. Other providers' 429s keep the generic transient
-backoff (60 s doubling to 900 s), and every other failure keeps its usual
+backoff (60, 120, 240, then 300 s), and every other failure keeps its usual
 transient or non-transient delay.
 
 When a 429 carries `retry-after` or any `anthropic-ratelimit-*` response
@@ -687,23 +687,38 @@ and no `usage`. Which failures degrade is decided by `classify` in
 | no quota reported | non-transient | degrades |
 | decode failure | non-transient | degrades |
 | a contained panic in a provider fetch | non-transient | degrades |
-| HTTP 429, any 5xx, network error, fetch deadline | transient | keeps serving the last window, marked `stale` |
+| HTTP 429, any 5xx, network error | transient | keeps serving the last window, marked `stale`, if identity is unchanged |
+| fetch deadline | transient | keeps serving the last window, marked `stale`, if identity can still be attributed (see below) |
 | a local source (editor, app) not reachable | transient | keeps serving the last window, marked `stale` |
 
 A transient failure on a slot that has **never** succeeded has nothing to
 serve, so it degrades like any other: a provider whose first fetch times out
 publishes a degraded entry carrying a timeout error.
 
+A fetch that exceeds the scheduler's deadline returns no credential
+observation. A labelled vault slot keeps its prior account and window if the
+current authoritative vault listing shows the same record version the slot
+last observed. It serves that window with `stale.class: "upstream_failed"` and
+the timeout does not by itself remove the provider from `completeProviders`.
+Without a matching observed and listed version, or if the listing was only
+retained after an enumeration failure, a previously attributed slot withholds
+its old account and window and publishes an unlabelled error instead. Local
+handles cannot use the vault version check.
+
 A non-transient failure is retried after a fixed 300 s
 (`NON_TRANSIENT_BACKOFF`); a transient one after an exponential backoff from
-60 s capped at 900 s (`MAX_TRANSIENT_BACKOFF`).
+60 s capped at 300 s (`MAX_TRANSIENT_BACKOFF`).
 
 **Proven by:** `classify_splits_transient_from_non_transient`,
 `a_transient_failure_with_no_prior_success_degrades`,
 `non_transient_failure_replaces_a_prior_healthy_entry`,
 `transient_failure_keeps_a_prior_healthy_entry`,
 `non_transient_backoff_is_fixed`, `transient_backoff_is_exponential_and_capped`,
-`a_deadline_overrun_is_attributed_to_the_upstream_and_stays_transient`.
+`a_deadline_overrun_is_attributed_to_the_upstream_and_stays_transient`,
+`vault_timeout_with_matching_listed_version_keeps_label_and_completeness`,
+`vault_timeout_with_newer_listed_version_withholds_label`,
+`timeout_without_vault_version_evidence_withholds_label`,
+`vault_timeout_with_retained_listing_withholds_label`.
 
 <a id="not-every-degraded-entry-is-a-problem"></a>
 
@@ -2664,6 +2679,8 @@ not happened, never zero.
 | `staleEpisodesByProvider` | object | `staleEpisodes` per provider |
 | `fetchAttemptsByProvider` | object | upstream fetches dispatched per provider since process start, regardless of outcome; excludes `usage.observe` call readings |
 | `lastStaleEpisode` | string or null | the most recent episode |
+| `staleSlots` | array | up to 32 slots currently stale-serving or degraded after a transient failure |
+| `staleSlotsTruncated` | bool | more transient-failing slots matched than fit in `staleSlots` |
 | `quotaDropsByProvider` | object | drops recorded per provider |
 | `quotaDropsObservedContinuously` | object | of those, the ones observed across a continuous interval |
 | `quotaComparisonsNoDrop` | number | paired readings that were compared and showed no drop |
@@ -2722,6 +2739,21 @@ with a single lane: `antigravity`'s local editor probe is
 `local_source_unavailable` (transient) whenever the editor is closed, while
 its cloud lane keeps serving. Episodes beside a healthy served entry are a
 fallback working; episodes beside a degraded entry are a lane in trouble.
+
+**Current transient failures.** `staleSlots` reports slots individually, even
+when a healthy sibling keeps the provider out of the `stale` or `degraded`
+bucket. Each row has `provider`, `account` (the resolved account, otherwise
+the vault credential id, otherwise `null`), `class` (the `errorClass`
+vocabulary), `message` (the current bounded one-line failure text),
+`retryCount`, `failingForSecs` (time since the first failure in the run), and
+`nextAttemptInSecs` (time until the next scheduled poll is due, or zero if
+already due). A slot drops out on recovery or a change to a non-transient
+failure. Neither metric participates in the provider conservation identity.
+
+Stderr reports the start of a slot's failure run, changes to its message or
+class, and recovery with the time the run lasted. Identical retries do not
+repeat the line. Cold non-transient failures are quiet unless a transient
+failure has already brought the run into the log.
 
 <a id="quotadropsbyprovider-and-quotadropsobservedcontinuously"></a>
 <a id="quotacomparisonsnodrop-and-quotanotcomparable"></a>

@@ -41,7 +41,7 @@ use crate::provider::{
 /// correct, and only works if someone tells them. Say so in the same commit.
 pub const BASE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How much of a failure's own words a stale-serving episode keeps.
+/// How much of a failure's own words slot diagnostics keep.
 ///
 /// Shorter than the wire's 1 KiB cap because this rides a health metric read at
 /// a glance. Enough for an HTTP status and the first clause of an upstream's
@@ -111,7 +111,9 @@ pub const STALL_HORIZON: Duration = Duration::from_secs(300);
 /// Fixed re-probe delay for a non-transient failure.
 pub const NON_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
 /// Ceiling on the exponential transient backoff.
-pub const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(900);
+/// Consumers drop readings older than 15 minutes, so leave time for several
+/// retries within that window after a network outage ends.
+pub const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
 
 /// First delay after a Claude usage-endpoint 429 that carried no usable
 /// `retry-after`, doubling per consecutive failure up to
@@ -183,10 +185,9 @@ pub const FETCH_DEADLINE: Duration = Duration::from_secs(35);
 ///
 /// DERIVED, NOT PICKED. The longest a single healthy-then-failing lane may
 /// legitimately go between successes is `MAX_TRANSIENT_BACKOFF + FETCH_DEADLINE`
-/// (935s), since a transient failure retries on that ladder and each attempt may
-/// run to the deadline. This horizon is comfortably above that so an ordinary
-/// provider outage never trips it, and it is fenced against those two constants
-/// by test rather than by comment.
+/// for the generic transient ladder, since each attempt may run to the deadline.
+/// This horizon is comfortably above that ordinary retry gap, and it is fenced
+/// against those two constants by test rather than by comment.
 pub const FETCH_BLACKOUT_HORIZON: Duration = Duration::from_secs(1800);
 /// Maximum idle sleep, which also bounds discovery of newly added handles.
 ///
@@ -300,12 +301,8 @@ pub struct ProviderSlot {
     /// separate "nobody configured this provider" from "it is configured and
     /// broken" has only the text to go on.
     ///
-    /// Read in exactly one place today: the health snapshot consults it only for
-    /// providers whose every slot is degraded, to decide which cookie logins have
-    /// gone stale. So the value carried on a slot that is serving a window is
-    /// currently unobservable, and mutating it changes no test. It is still kept
-    /// accurate on every path -- a field that is only right where someone happens
-    /// to look becomes wrong the moment a second reader arrives.
+    /// The slot keeps the current failure class even when it serves a prior
+    /// healthy entry that has no error of its own.
     pub error_class: Option<&'static str>,
     /// What the failing attempt SAID, bounded, beside the class that categorises
     /// it.
@@ -320,6 +317,9 @@ pub struct ProviderSlot {
     /// Already redacted, because `FetchError`'s Display is what produced it:
     /// transport URLs stripped, credential paths omitted, length capped.
     pub last_failure_message: Option<String>,
+    /// Last reported failure in the current run. Attribution can suppress an
+    /// intervening reading without resolving the failure or ending the run.
+    pub(crate) reported_failure: Option<ReportedFailure>,
     pub next_due_at: Instant,
     pub retry_count: u32,
     /// Class of the most recent completed fetch, when it failed.
@@ -335,6 +335,13 @@ pub struct ProviderSlot {
     pub last_status_poll_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReportedFailure {
+    pub(crate) since: Instant,
+    pub(crate) class: &'static str,
+    pub(crate) message: String,
+}
+
 impl ProviderSlot {
     /// A brand-new active fetch unit, due immediately.
     pub fn due_now(now: Instant, incarnation: Incarnation) -> Self {
@@ -346,6 +353,7 @@ impl ProviderSlot {
             entry: None,
             error_class: None,
             last_failure_message: None,
+            reported_failure: None,
             observation: None,
             last_accelerated_listed_version: None,
             label_in_flux: false,
@@ -635,9 +643,10 @@ pub fn next_slot_after_attempt(
     )
 }
 
-/// Fail closed when the scheduler terminates an attempt before the provider can
-/// return its credential observation. A previously labeled slot cannot safely
-/// stale-serve because the credential may have changed during the lost attempt.
+/// Fail closed when a fetch ends without a credential observation and the
+/// scheduler cannot verify that the credential is unchanged. A timeout on a
+/// vault handle can use the ordinary transient path instead when the current
+/// authoritative listing confirms the previously observed record version.
 pub fn next_slot_after_unverified_failure(
     prev: &ProviderSlot,
     provider_name: &str,
@@ -715,6 +724,7 @@ fn next_slot_after_attempt_inner(
             // Suppressed rather than failed: there is no failure to classify.
             error_class: None,
             last_failure_message: None,
+            reported_failure: None,
             observation: prev.observation.clone(),
             last_accelerated_listed_version: prev.last_accelerated_listed_version,
             label_in_flux: true,
@@ -838,6 +848,7 @@ fn next_slot_after_attempt_inner(
             attempt_sequence: prev.attempt_sequence,
             error_class: None,
             last_failure_message: None,
+            reported_failure: None,
             poll_window_used_percent: [usage.primary.as_ref(), usage.secondary.as_ref()]
                 .map(|window| window.map(|window| window.used_percent)),
             entry: Some(healthy_entry(
@@ -973,6 +984,7 @@ fn next_slot_after_attempt_inner(
                     &crate::text::collapse_whitespace(&error.to_string()),
                     STALE_MESSAGE_CHARS,
                 )),
+                reported_failure: None,
                 observation,
                 label_in_flux,
                 relax_eligible: false,
@@ -1489,9 +1501,9 @@ mod tests {
         assert_eq!(backoff(FetchClass::Transient, 1), Duration::from_secs(60));
         assert_eq!(backoff(FetchClass::Transient, 2), Duration::from_secs(120));
         assert_eq!(backoff(FetchClass::Transient, 3), Duration::from_secs(240));
-        assert_eq!(backoff(FetchClass::Transient, 4), Duration::from_secs(480));
-        assert_eq!(backoff(FetchClass::Transient, 7), MAX_TRANSIENT_BACKOFF);
-        assert_eq!(backoff(FetchClass::Transient, 50), MAX_TRANSIENT_BACKOFF);
+        assert_eq!(backoff(FetchClass::Transient, 4), Duration::from_secs(300));
+        assert_eq!(backoff(FetchClass::Transient, 7), Duration::from_secs(300));
+        assert_eq!(backoff(FetchClass::Transient, 50), Duration::from_secs(300));
     }
 
     #[test]

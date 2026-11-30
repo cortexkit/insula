@@ -1654,6 +1654,15 @@ impl Registry {
                         .map(|handles| (provider.name.as_str(), handles))
                 },
             ));
+        let vault_listing = self
+            .vault_handle_loader
+            .as_ref()
+            .and_then(|loader| loader.snapshot());
+        let listed_rows: HashMap<_, _> = vault_listing
+            .iter()
+            .flat_map(|listing| &listing.rows)
+            .map(|row| (row.credential_id.as_str(), row))
+            .collect();
         {
             let mut store = self
                 .store
@@ -1664,23 +1673,11 @@ impl Registry {
                 store.insert_known(provider, handles, turn_start);
             }
             if authoritative_vault_install {
-                let rows: HashMap<_, _> = self
-                    .vault_handle_loader
-                    .as_ref()
-                    .and_then(|loader| loader.snapshot())
-                    .map(|snapshot| {
-                        snapshot
-                            .rows
-                            .into_iter()
-                            .map(|row| (row.credential_id.clone(), row))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 for (key, mut slot) in store.snapshot() {
                     let CredentialHandle::Vault { credential_id, .. } = &key.handle else {
                         continue;
                     };
-                    let Some(row) = rows.get(credential_id) else {
+                    let Some(row) = listed_rows.get(credential_id.as_str()) else {
                         continue;
                     };
                     let observed_version = slot
@@ -1742,19 +1739,12 @@ impl Registry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             store.snapshot()
         };
-        let latched_ids: HashSet<String> = self
-            .vault_handle_loader
-            .as_ref()
-            .and_then(|loader| loader.snapshot())
-            .map(|snapshot| {
-                snapshot
-                    .rows
-                    .into_iter()
-                    .filter(|row| row.state == "needs_reauth")
-                    .map(|row| row.credential_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let latched_ids: HashSet<String> = vault_listing
+            .iter()
+            .flat_map(|listing| &listing.rows)
+            .filter(|row| row.state == "needs_reauth")
+            .map(|row| row.credential_id.clone())
+            .collect();
         // A credential that cannot be fetched must not take a slot from the batch.
         snapshot.retain(|(key, _)| {
             !key.handle
@@ -1856,16 +1846,39 @@ impl Registry {
                     attempt_start,
                     completed_at,
                 ),
-                FetchOutcome::TimedOut => next_slot_after_unverified_failure(
-                    &prev,
-                    &unit.key.provider,
-                    provider::FetchError::Upstream(format!(
+                FetchOutcome::TimedOut => {
+                    let error = provider::FetchError::Upstream(format!(
                         "fetch exceeded {}ms deadline",
                         fetch_deadline.as_millis()
-                    )),
-                    attempt_start,
-                    completed_at,
-                ),
+                    ));
+                    // A matching record version in a successful listing is
+                    // evidence the vault handle still points at the same account.
+                    let observed_version = prev.observation.as_ref().and_then(|o| o.record_version);
+                    let identity_verified = authoritative_vault_install
+                        && unit
+                            .key
+                            .handle
+                            .vault_credential_id()
+                            .and_then(|id| listed_rows.get(id))
+                            .is_some_and(|row| observed_version == Some(row.record_version));
+                    if identity_verified {
+                        next_slot_after_attempt(
+                            &prev,
+                            &unit.key.provider,
+                            FetchAttempt::failure(None, None, error),
+                            attempt_start,
+                            completed_at,
+                        )
+                    } else {
+                        next_slot_after_unverified_failure(
+                            &prev,
+                            &unit.key.provider,
+                            error,
+                            attempt_start,
+                            completed_at,
+                        )
+                    }
+                }
                 // A panic in our own fetch code, reported as ours: calling it a
                 // decode failure would tell consumers the upstream sent a
                 // malformed payload and send anyone investigating to the
@@ -1890,9 +1903,10 @@ impl Registry {
         store: &mut SlotStore,
         key: &SlotKey,
         prev: &ProviderSlot,
-        next: ProviderSlot,
+        mut next: ProviderSlot,
         completed_at: Instant,
     ) {
+        next.reported_failure = self.report_slot_failure(key, prev, &next, completed_at);
         // Whether this reading made the slot ENTER stale-serving; a slot already
         // stale is a continuation, not a new episode. The class and identity come
         // from the attempt that caused the transition, not from what the slot
@@ -1944,6 +1958,76 @@ impl Registry {
             }
         }
         store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next);
+    }
+
+    fn report_slot_failure(
+        &self,
+        key: &SlotKey,
+        prev: &ProviderSlot,
+        next: &ProviderSlot,
+        now: Instant,
+    ) -> Option<refresh::ReportedFailure> {
+        let provider = &key.provider;
+        let next_attempt = || {
+            next.poll_due_at(provider, now, self.codex_resets_armed())
+                .saturating_duration_since(now)
+                .as_secs()
+        };
+        if let (Some(since), Some(kind), Some(class), Some(message)) = (
+            next.failing_since,
+            next.last_failure_class,
+            next.error_class,
+            next.last_failure_message.as_deref(),
+        ) {
+            let prior = prev.reported_failure.as_ref().filter(|_| {
+                !refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
+            });
+            // Missing configuration is normal on a cold lane, but a cold
+            // transient failure can be the first sign of an outage.
+            if prior.is_none()
+                && prev.last_success_at.is_none()
+                && kind != refresh::FetchClass::Transient
+            {
+                return None;
+            }
+            if prior.is_some_and(|prior| prior.class == class && prior.message == message) {
+                return prior.cloned();
+            }
+            let account = key.diagnostic_account(next).unwrap_or("<unattributed>");
+            let event = if prior.is_some() {
+                "changed"
+            } else {
+                "started"
+            };
+            eprintln!(
+                "{LOG_TAG} {provider} account={account:?} slot failure {event}: class={class} \
+                 retry_count={} next_attempt_in_secs={} message={message}",
+                next.retry_count,
+                next_attempt(),
+            );
+            Some(refresh::ReportedFailure {
+                since: prior.map_or(since, |prior| prior.since),
+                class,
+                message: message.to_owned(),
+            })
+        } else if next.status == SlotStatus::Fresh && next.failing_since.is_none() {
+            if let Some(prior) = &prev.reported_failure {
+                let account = key.diagnostic_account(prev).unwrap_or("<unattributed>");
+                eprintln!(
+                    "{LOG_TAG} {provider} account={account:?} slot recovered: class={} retry_count={} \
+                     next_attempt_in_secs={} failing_for_secs={} message={}",
+                    prior.class,
+                    prev.retry_count,
+                    next_attempt(),
+                    now.saturating_duration_since(prior.since).as_secs(),
+                    prior.message,
+                );
+            }
+            None
+        } else {
+            // A discarded reading doesn't mean the slot recovered.
+            prev.reported_failure.clone()
+        }
     }
 
     /// Drive bounded scheduler turns until cancellation.
@@ -2051,6 +2135,8 @@ impl Registry {
             Err(_) => return HealthSnapshot::poisoned(providers_total, cookie_cohort_total),
         };
         let now = scheduler_now();
+        let (stale_slots, stale_slots_truncated) =
+            health::stale_slots(&snapshot, now, self.codex_resets_armed());
         let mut fresh = 0;
         let mut stale = 0;
         let mut pending = 0;
@@ -2212,6 +2298,8 @@ impl Registry {
             stale_episodes_by_provider,
             fetch_attempts_by_provider,
             last_stale_episode,
+            stale_slots,
+            stale_slots_truncated,
             quota_drops_by_provider,
             quota_drops_observed_continuously,
             quota_comparisons_no_drop,

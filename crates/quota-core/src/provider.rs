@@ -727,9 +727,7 @@ impl std::fmt::Display for FetchError {
     /// here, at the single point where any variant becomes wire text, rather
     /// than at each of the sites that construct one.
     ///
-    /// Errors are not logged to stderr anywhere in this module, so this string
-    /// is the only account of a failure -- truncation keeps the front, where
-    /// the classification and the start of the detail are.
+    /// Slot diagnostics shorten this text further for health and stderr.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let detail = |m: &String| crate::text::truncate_for_wire(m, MAX_ERROR_DETAIL_BYTES);
         match self {

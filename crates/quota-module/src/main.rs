@@ -1051,6 +1051,16 @@ fn health_report(
                 quota_core::rfc3339_canonical(episode.at)
             )
         }),
+        "staleSlots": snapshot.stale_slots.iter().map(|slot| json!({
+            "provider": slot.provider,
+            "account": slot.account,
+            "class": slot.class,
+            "message": slot.message,
+            "retryCount": slot.retry_count,
+            "failingForSecs": slot.failing_for.as_secs(),
+            "nextAttemptInSecs": slot.next_attempt_in.as_secs(),
+        })).collect::<Vec<_>>(),
+        "staleSlotsTruncated": snapshot.stale_slots_truncated,
         // How many times an account's used percent went DOWN, per provider.
         //
         // NAMED FOR THE OBSERVATION, NOT THE INFERENCE. A window rollover, a
@@ -3105,6 +3115,8 @@ mod tests {
             stale_episodes_by_provider: std::collections::BTreeMap::new(),
             fetch_attempts_by_provider: std::collections::BTreeMap::new(),
             last_stale_episode: None,
+            stale_slots: Vec::new(),
+            stale_slots_truncated: false,
             quota_drops_by_provider: std::collections::BTreeMap::new(),
             quota_drops_observed_continuously: 0,
             quota_comparisons_no_drop: 0,
@@ -3127,6 +3139,81 @@ mod tests {
             fetch_blackout: false,
             cache_poisoned: false,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_slots_health_names_current_failure_and_clears_on_recovery() {
+        use quota_core::provider::{
+            AccountObservation, CredentialHandle, FetchAttempt, FetchError, UsageProvider,
+        };
+
+        struct Lane(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl UsageProvider for Lane {
+            fn name(&self) -> &str {
+                "test-lane"
+            }
+
+            async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+                let observed = Some(AccountObservation::new(Some("test-account".into()), None));
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 | 3 => FetchAttempt::success(observed, "test", Default::default()),
+                    1 => FetchAttempt::failure(
+                        observed,
+                        None,
+                        FetchError::Upstream("DNS unavailable".into()),
+                    ),
+                    2 => FetchAttempt::failure(
+                        observed,
+                        None,
+                        FetchError::Upstream("connection\n refused".into()),
+                    ),
+                    _ => panic!("unexpected attempt"),
+                }
+            }
+        }
+
+        let registry = Registry::new(vec![Box::new(Lane(Default::default()))]);
+        let cancel = CancellationToken::new();
+        let metrics = || {
+            let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+                &registry.health(),
+                &test_vault(),
+                &ServeCounters::default(),
+                &Default::default(),
+                None,
+            ) else {
+                panic!("health_report must produce a HealthCheck response");
+            };
+            metrics.expect("health report carries metrics")
+        };
+        registry.refresh_tick(&cancel).await;
+        assert_eq!(metrics()["staleSlots"], json!([]));
+        for delay in [60, 60] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            registry.refresh_tick(&cancel).await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(17)).await;
+        let failing = metrics();
+        assert_eq!(failing["staleSlotsTruncated"], false);
+        assert_eq!(
+            failing["staleSlots"],
+            json!([{
+                "provider": "test-lane",
+                "account": "test-account",
+                "class": "upstream_failed",
+                "message": "upstream error: connection refused",
+                "retryCount": 2,
+                "failingForSecs": 77,
+                "nextAttemptInSecs": 103,
+            }])
+        );
+        tokio::time::advance(std::time::Duration::from_secs(103)).await;
+        registry.refresh_tick(&cancel).await;
+        let recovered = metrics();
+        assert_eq!(recovered["staleSlots"], json!([]));
+        assert!(!recovered["lastStaleEpisode"].is_null());
     }
 
     /// The health check must not republish a credential an upstream echoed back.
@@ -3719,6 +3806,8 @@ mod tests {
             "staleEpisodesByProvider",
             "fetchAttemptsByProvider",
             "lastStaleEpisode",
+            "staleSlots",
+            "staleSlotsTruncated",
             "quotaDropsByProvider",
             "quotaDropsObservedContinuously",
             "quotaComparisonsNoDrop",
