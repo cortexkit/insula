@@ -131,7 +131,7 @@ admission, so calls stopping restores the ordinary cadence within one interval,
 and cold accounts remain due. A failed slot
 waits out a backoff instead: `NON_TRANSIENT_BACKOFF` (300 s) for a failure
 retrying cannot fix, or an exponential backoff capped at
-`MAX_TRANSIENT_BACKOFF` (900 s) for a transient one. A vault row that comes
+`MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. A vault row that comes
 back at a higher `record_version`, or is reactivated, makes its slot due
 immediately; a row in `needs_reauth` is not fetched at all.
 

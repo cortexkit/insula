@@ -103,6 +103,11 @@ impl SlotKey {
             handle,
         }
     }
+
+    pub(crate) fn diagnostic_account<'a>(&'a self, slot: &'a ProviderSlot) -> Option<&'a str> {
+        slot.account_id()
+            .or_else(|| self.handle.vault_credential_id())
+    }
 }
 
 /// Successful handle enumerations indexed before acquiring the store mutex.
@@ -144,8 +149,8 @@ pub struct StaleEpisode {
     pub class: Option<&'static str>,
     /// What the failure SAID, bounded and already redacted. The class is coarse
     /// on purpose -- `upstream_failed` is a 429, a 5xx and a transport error
-    /// alike -- and a stale-serving entry publishes no error of its own, so this
-    /// is the only place the difference survives.
+    /// alike -- and a stale-serving entry publishes no error of its own. Keep
+    /// the message here so the cause is still visible after the slot recovers.
     pub message: Option<String>,
     pub at: DateTime<Utc>,
 }

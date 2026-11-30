@@ -18,7 +18,80 @@
 //!
 //! This snapshot is wire-agnostic: quota-core knows nothing about subc.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::refresh::{FetchClass, ProviderSlot, SlotStatus};
+use crate::store::SlotKey;
+
+/// A slot serving through a transient failure, including its retry schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSlot {
+    pub provider: String,
+    pub account: Option<String>,
+    pub class: &'static str,
+    pub message: String,
+    pub retry_count: u32,
+    pub failing_for: Duration,
+    pub next_attempt_in: Duration,
+}
+
+const MAX_STALE_SLOTS: usize = 32;
+
+pub(crate) fn stale_slots(
+    snapshot: &[(SlotKey, ProviderSlot)],
+    now: Instant,
+    codex_resets_armed: bool,
+) -> (Vec<StaleSlot>, bool) {
+    let mut failing: Vec<_> = snapshot
+        .iter()
+        .filter_map(|(key, slot)| {
+            if slot.last_failure_class != Some(FetchClass::Transient)
+                || !matches!(
+                    slot.status,
+                    SlotStatus::StaleTransient | SlotStatus::Degraded
+                )
+                || slot.entry.is_none()
+            {
+                return None;
+            }
+            Some((
+                key,
+                slot,
+                slot.failing_since?,
+                slot.error_class?,
+                slot.last_failure_message.as_deref()?,
+            ))
+        })
+        .collect();
+    // Keep the cutoff stable even though the store's iteration order is arbitrary.
+    failing.sort_unstable_by(|(a, ..), (b, ..)| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| a.handle.sort_cmp(&b.handle))
+            .then_with(|| {
+                a.handle
+                    .vault_credential_type()
+                    .cmp(&b.handle.vault_credential_type())
+            })
+    });
+    let truncated = failing.len() > MAX_STALE_SLOTS;
+    let slots = failing
+        .into_iter()
+        .take(MAX_STALE_SLOTS)
+        .map(|(key, slot, since, class, message)| StaleSlot {
+            provider: key.provider.clone(),
+            account: key.diagnostic_account(slot).map(str::to_owned),
+            class,
+            message: message.to_owned(),
+            retry_count: slot.retry_count,
+            failing_for: now.saturating_duration_since(since),
+            next_attempt_in: slot
+                .poll_due_at(&key.provider, now, codex_resets_armed)
+                .saturating_duration_since(now),
+        })
+        .collect();
+    (slots, truncated)
+}
 
 /// A cheap snapshot of the registry's serving health, derived from the slots.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +155,10 @@ pub struct HealthSnapshot {
     /// The most recent stale-serving episode, carrying the class and account
     /// the counters cannot. Absent until one occurs.
     pub last_stale_episode: Option<crate::store::StaleEpisode>,
+    /// Current transient failures, even when a sibling slot serves normally.
+    pub stale_slots: Vec<StaleSlot>,
+    /// More slots matched than fit in `stale_slots`.
+    pub stale_slots_truncated: bool,
 
     /// Observed used-percent decreases per provider, since boot.
     ///
@@ -258,6 +335,8 @@ impl HealthSnapshot {
             stale_episodes_by_provider: std::collections::BTreeMap::new(),
             fetch_attempts_by_provider: std::collections::BTreeMap::new(),
             last_stale_episode: None,
+            stale_slots: Vec::new(),
+            stale_slots_truncated: false,
             quota_drops_by_provider: std::collections::BTreeMap::new(),
             quota_drops_observed_continuously: 0,
             quota_comparisons_no_drop: 0,
