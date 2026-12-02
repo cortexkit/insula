@@ -240,6 +240,9 @@ pub struct UsageFacts {
     /// The upstream affirmed the limit is NOT reached (`limit_reached: false`).
     /// Distinct from `!at_wall`, which also covers a response that said nothing.
     pub wall_clear: bool,
+    /// A limited window has no parseable reset time. For diagnostics only;
+    /// trigger evaluation and account selection use their existing lift inputs.
+    pub limit_window_without_reset: bool,
     /// When the account's wall lifts on its own: the latest stated reset among
     /// its windows. `None` when the account is not at its wall or no window
     /// states a reset, which callers must treat as "unknown", not "soon".
@@ -284,19 +287,30 @@ impl UsageFacts {
         // it would mean guessing its vocabulary.
         //
         // A reset that does not parse is treated as unstated rather than guessed.
+        let mut limit_window_without_reset = false;
         let wall_lifts_at = crate::model::windows(usage)
             .filter(|_| at_wall)
-            .filter_map(|window| window.resets_at.as_deref())
-            .filter_map(|resets_at| DateTime::parse_from_rfc3339(resets_at).ok())
-            .map(|resets_at| resets_at.with_timezone(&Utc))
+            .filter_map(|window| {
+                let reset = window
+                    .resets_at
+                    .as_deref()
+                    .and_then(|resets_at| DateTime::parse_from_rfc3339(resets_at).ok());
+                limit_window_without_reset |= window.used_percent >= 100.0 && reset.is_none();
+                reset.map(|resets_at| resets_at.with_timezone(&Utc))
+            })
             .max();
         Self {
             any_used_floor: raw_percents.iter().any(|percent| *percent >= 1.0),
             at_wall,
             wall_clear: limit_reached == Some(false),
+            limit_window_without_reset,
             raw_percents,
             wall_lifts_at,
         }
+    }
+
+    pub(crate) fn at_wall_or_full(&self) -> bool {
+        self.at_wall || self.raw_percents.iter().any(|percent| *percent >= 100.0)
     }
 
     /// Clear of the wall by a margin: the upstream affirmed the limit is not
@@ -1817,6 +1831,20 @@ pub struct ResetTickInput {
     pub elapsed_since_attempt_start: Duration,
 }
 
+impl ResetTickInput {
+    fn should_announce_withholding(&self) -> bool {
+        self.armed && self.earliest_expiry.is_some() && self.facts.at_wall_or_full()
+    }
+}
+
+pub(crate) fn withheld_line(
+    account_id: &str,
+    reason: &str,
+    detail: impl std::fmt::Display,
+) -> String {
+    format!("codex reset withheld for account_id={account_id} reason={reason}: {detail}")
+}
+
 #[derive(Debug, Clone)]
 pub struct ResetTickResult {
     pub armed: bool,
@@ -2281,7 +2309,7 @@ impl ResetCoordinator {
     /// for that account, and forget it when `reason` is `None`. Returns whether
     /// it logged. A walled account stays walled for days, so a line every tick
     /// would bury the one transition that matters.
-    fn announce_withheld(&self, account_id: &str, reason: Option<&str>) -> bool {
+    pub(crate) fn announce_withheld(&self, account_id: &str, reason: Option<&str>) -> bool {
         let mut announced = self
             .announced
             .lock()
@@ -2527,6 +2555,7 @@ impl ResetCoordinator {
         consume_timeout: Duration,
     ) -> ResetTickResult {
         if !input.armed {
+            self.announce_withheld(account_id, None);
             return ResetTickResult::disarmed(&input);
         }
 
@@ -2627,6 +2656,14 @@ impl ResetCoordinator {
                     account_wall_redemption_allowed: account_wall_lift.is_some(),
                     exhaustion_deferred: chosen_instead.is_some(),
                 });
+                let withheld = input.should_announce_withholding().then(|| {
+                    withheld_line(
+                        account_id,
+                        "pending",
+                        "an earlier banked reset is still pending",
+                    )
+                });
+                self.announce_withheld(account_id, withheld.as_deref());
                 return ResetTickResult {
                     armed: true,
                     relax_eligible: false,
@@ -2635,7 +2672,7 @@ impl ResetCoordinator {
                     journal_ok: true,
                     outcome: None,
                     trigger,
-                    withheld: None,
+                    withheld,
                 };
             }
 
@@ -2676,43 +2713,6 @@ impl ResetCoordinator {
                 account_wall_redemption_allowed: account_wall_lift.is_some(),
                 exhaustion_deferred: chosen_instead.is_some() || redeemed_elsewhere.is_some(),
             });
-            // Only an exhaustion redemption is held back by these, so a walled
-            // account whose credit is expiring anyway is not reported withheld.
-            let mut withheld = if !input.facts.at_wall || trigger.expiry_trigger {
-                None
-            } else if sibling_may_have_headroom && account_wall_lift.is_none() {
-                if let Some(sibling) = sibling.as_deref() {
-                    Some(format!(
-                        "codex reset withheld for account_id={account_id}: at its wall, \
-                         but account_id={sibling} has room, so the banked reset is kept"
-                    ))
-                } else {
-                    unknown_sibling.as_deref().map(|unknown| format!("codex reset withheld for account_id={account_id}: sibling unknown ({unknown}), so the banked reset is kept"))
-                }
-            } else if let Some(redeemed) = redeemed_elsewhere {
-                Some(format!(
-                    "codex reset withheld for account_id={account_id}: at its wall, but \
-                     account_id={} redeemed a banked reset at {} and has not been read \
-                     since, so only one account redeems at a time",
-                    redeemed.account_id,
-                    crate::rfc3339_canonical(redeemed.at)
-                ))
-            } else {
-                chosen_instead.as_ref().map(|chosen| {
-                    format!(
-                        "codex reset withheld for account_id={account_id}: at its wall \
-                         until {}, but account_id={} is walled until {}, later, so only \
-                         that account redeems and this banked reset is kept",
-                        describe_lift(if sibling_may_have_headroom {
-                            account_wall_lift
-                        } else {
-                            input.facts.wall_lifts_at
-                        }),
-                        chosen.account_id,
-                        describe_lift(chosen.wall_lifts_at)
-                    )
-                })
-            };
             // A pending id represents an already-triggered logical redemption. Retry
             // that same id even if the current usage no longer triggers, so a crash
             // after a landed POST can promptly resolve as `already_redeemed` instead
@@ -2749,18 +2749,6 @@ impl ResetCoordinator {
                     return ResetTickResult::disarmed(&input);
                 }
             };
-            if let Reservation::ProviderFloor(last) = &reservation {
-                withheld = Some(format!(
-                    "codex reset refused for account_id={account_id}: account_id={} redeemed \
-                     a banked reset at {}, and at most one redemption per {}s is allowed \
-                     across all codex accounts",
-                    last.account_id,
-                    crate::rfc3339_canonical(last.at),
-                    PROVIDER_REDEMPTION_FLOOR_SECS
-                ));
-            }
-            self.announce_withheld(account_id, withheld.as_deref());
-
             let reservation_is_pending = matches!(
                 &reservation,
                 Reservation::New(_) | Reservation::ExistingPending(_)
@@ -2769,15 +2757,107 @@ impl ResetCoordinator {
                 .elapsed_since_attempt_start
                 .saturating_add(coordinator_started.elapsed())
                 < PRE_POST_CUTOFF;
-            let request_id = match reservation {
-                Reservation::New(id) if should_reserve && still_before_post_cutoff => Some(id),
+            let (request_id, blocked) = match reservation {
+                Reservation::New(id) if should_reserve && still_before_post_cutoff => {
+                    (Some(id), None)
+                }
                 Reservation::ExistingPending(id)
                     if may_retry_pending && still_before_post_cutoff =>
                 {
-                    Some(id)
+                    (Some(id), None)
                 }
-                _ => None,
+                blocked => (None, Some(blocked)),
             };
+            let withheld = blocked.and_then(|blocked| {
+                let diagnose = input.should_announce_withholding();
+                if let Reservation::ProviderFloor(last) = blocked {
+                    let detail = format!(
+                        "account_id={} redeemed a banked reset at {}, and at most one \
+                         redemption per {}s is allowed across all codex accounts",
+                        last.account_id,
+                        crate::rfc3339_canonical(last.at),
+                        PROVIDER_REDEMPTION_FLOOR_SECS
+                    );
+                    // Keep the existing expiry-only refusal when no window is full.
+                    return Some(if diagnose {
+                        withheld_line(account_id, "provider_floor", detail)
+                    } else {
+                        format!("codex reset refused for account_id={account_id}: {detail}")
+                    });
+                }
+                if !diagnose {
+                    return None;
+                }
+
+                // A first cutoff can prevent a reservation; a second can stop a
+                // reserved request after journal I/O. Use both actual decisions.
+                let cutoff = match blocked {
+                    Reservation::New(_) => !still_before_post_cutoff,
+                    Reservation::ExistingPending(_) => {
+                        !still_before_post_cutoff
+                            && journal_state.pending_id.is_some()
+                            && pending_retry_interval_elapsed
+                    }
+                    Reservation::NoAction => {
+                        !before_post_cutoff && (trigger.expiry_trigger || trigger.exhaustion_trigger)
+                    }
+                    _ => false,
+                };
+                let line = |reason, detail| withheld_line(account_id, reason, detail);
+                if cutoff {
+                    return Some(line("cutoff", "the pre-POST cutoff passed"));
+                }
+                if matches!(blocked, Reservation::ExistingPending(_)) {
+                    return Some(line("pending", "an earlier banked reset is still pending"));
+                }
+                if matches!(blocked, Reservation::SpendBound) {
+                    return Some(line("spend_bound", "the account's redemption cooldown is active"));
+                }
+                if !input.facts.at_wall {
+                    return Some(line("limit_not_reported", "a window is full, but the provider has not reported its limit reached"));
+                }
+                if sibling_may_have_headroom && account_wall_lift.is_none() {
+                    if input.account_wall_min_reset_secs > 0 {
+                        if input.facts.limit_window_without_reset {
+                            return Some(line("limit_window_without_reset", "a window at its limit has no usable reset time"));
+                        }
+                        if sibling.is_some() && input.account_wall_redemption_lift.is_some() {
+                            return Some(line("reset_sooner_than_threshold", "the account resets sooner than the configured threshold and a sibling has room"));
+                        }
+                    }
+                    return if let Some(sibling) = sibling.as_deref() {
+                        Some(withheld_line(account_id, "sibling_has_room", format_args!(
+                            "at its wall, but account_id={sibling} has room, so the banked reset is kept"
+                        )))
+                    } else {
+                        unknown_sibling.as_deref().map(|unknown| withheld_line(account_id, "sibling_unknown", format_args!(
+                            "sibling unknown ({unknown}), so the banked reset is kept"
+                        )))
+                    };
+                }
+                if let Some(redeemed) = redeemed_elsewhere {
+                    return Some(withheld_line(account_id, "deferred", format_args!(
+                        "at its wall, but account_id={} redeemed a banked reset at {} and has not \
+                         been read since, so only one account redeems at a time",
+                        redeemed.account_id,
+                        crate::rfc3339_canonical(redeemed.at)
+                    )));
+                }
+                chosen_instead.as_ref().map(|chosen| {
+                    withheld_line(account_id, "deferred", format_args!(
+                        "at its wall until {}, but account_id={} is walled until {}, later, so only \
+                         that account redeems and this banked reset is kept",
+                        describe_lift(if sibling_may_have_headroom {
+                            account_wall_lift
+                        } else {
+                            input.facts.wall_lifts_at
+                        }),
+                        chosen.account_id,
+                        describe_lift(chosen.wall_lifts_at)
+                    ))
+                })
+            });
+            self.announce_withheld(account_id, withheld.as_deref());
             let no_post_result = request_id.is_none().then(|| {
                 let pending = reservation_is_pending || journal_state.pending_id.is_some();
                 ResetTickResult {
@@ -2788,7 +2868,7 @@ impl ResetCoordinator {
                     journal_ok: true,
                     outcome: None,
                     trigger,
-                    withheld: withheld.clone(),
+                    withheld,
                 }
             });
             if let Some(request_id) = request_id.as_deref() {
@@ -2981,6 +3061,7 @@ mod tests {
             any_used_floor: true,
             at_wall: false,
             wall_clear: true,
+            limit_window_without_reset: false,
             wall_lifts_at: None,
         }
     }
