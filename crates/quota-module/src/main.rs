@@ -1238,6 +1238,7 @@ fn health_report(
         let status = live.status();
         json!({
             "codexAutoUseResetsSecs": status.config.codex.auto_use_resets,
+            "codexRedeemOnAccountWallMinResetSecs": status.config.codex.account_wall_min_reset_secs(),
             "codexResetsArmed": status.config.codex.is_enabled(),
             "loadedAt": status.loaded_at.map(quota_core::rfc3339_canonical),
             "lastError": status.last_error,
@@ -3709,7 +3710,11 @@ mod tests {
     #[test]
     fn health_reports_the_live_quota_config_and_when_it_loaded() {
         let path = temp_config_path("health-live");
-        std::fs::write(&path, "{ \"codex\": { \"auto_use_resets\": 3600 } }").unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "codex": { "auto_use_resets": 3600, "redeem_on_account_wall_min_reset_secs": 86400 } }"#,
+        )
+        .unwrap();
         let (live, mut reloader) = load_quota_config_file(&path);
         let registry = Registry::with_defaults(live, None);
         let quota_config = |registry: &Registry| {
@@ -3726,8 +3731,15 @@ mod tests {
         };
         let armed = quota_config(&registry);
         assert_eq!(armed["codexAutoUseResetsSecs"], 3600);
+        assert_eq!(armed["codexRedeemOnAccountWallMinResetSecs"], 86400);
         assert_eq!(armed["codexResetsArmed"], true);
         assert!(armed["loadedAt"].is_string(), "{armed}");
+
+        std::fs::write(&path, "{ \"codex\": { \"auto_use_resets\": 3600 } }").unwrap();
+        assert!(reloader.check().is_some());
+        let unset = quota_config(&registry);
+        assert_eq!(unset["codexRedeemOnAccountWallMinResetSecs"], 0);
+        assert_eq!(unset["codexResetsArmed"], true);
 
         // JSONC with a comment, and a different length so the edit is seen
         // whatever the timestamp resolution.
@@ -3735,6 +3747,7 @@ mod tests {
         assert!(reloader.check().is_some());
         let disarmed = quota_config(&registry);
         assert_eq!(disarmed["codexAutoUseResetsSecs"], 0);
+        assert_eq!(disarmed["codexRedeemOnAccountWallMinResetSecs"], 0);
         assert_eq!(disarmed["codexResetsArmed"], false);
         assert_eq!(disarmed["lastError"], serde_json::Value::Null);
 

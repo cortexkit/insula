@@ -5669,6 +5669,7 @@ fn reset_facts(percent: f64, at_wall: bool) -> UsageFacts {
         any_used_floor: percent >= 1.0,
         at_wall,
         wall_clear: !at_wall,
+        limit_window_without_reset: false,
         wall_lifts_at: None,
     }
 }
@@ -5684,6 +5685,17 @@ fn reset_tick_input(now: chrono::DateTime<Utc>, facts: UsageFacts) -> ResetTickI
         facts,
         elapsed_since_attempt_start: Duration::from_secs(1),
     }
+}
+
+fn reset_test_stderr(test: &str, child_marker: &str) -> String {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("tests::{test}"), "--nocapture"])
+        .env(child_marker, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    stderr
 }
 
 #[derive(Clone, Copy)]
@@ -7833,6 +7845,15 @@ fn spend_bound_survives_a_journal_restart() {
 
 #[tokio::test]
 async fn pre_post_cutoff_prevents_reservation_and_mutation() {
+    const CHILD: &str = "INSULA_TEST_RESET_CUTOFF_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let stderr = reset_test_stderr("pre_post_cutoff_prevents_reservation_and_mutation", CHILD);
+        assert!(
+            stderr.contains("codex reset withheld for account_id=acct-reset reason=cutoff:"),
+            "{stderr}"
+        );
+        return;
+    }
     let temp = ResetTempDir::new("pre-post-cutoff");
     let journal = temp.journal();
     let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
@@ -12989,6 +13010,35 @@ fn exhaustion_only_tick(facts: UsageFacts) -> ResetTickInput {
     }
 }
 
+#[tokio::test]
+async fn full_window_without_reported_limit_logs_withheld_once() {
+    const CHILD: &str = "INSULA_TEST_RESET_UNREPORTED_LIMIT_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let stderr = reset_test_stderr(
+            "full_window_without_reported_limit_logs_withheld_once",
+            CHILD,
+        );
+        assert_eq!(
+            stderr
+                .matches("codex reset withheld for account_id=full reason=limit_not_reported:")
+                .count(),
+            1,
+            "{stderr}"
+        );
+        return;
+    }
+
+    let temp = ResetTempDir::new("unreported-limit-withheld");
+    let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+    let input = exhaustion_only_tick(weekly_facts(100.0, None));
+    for _ in 0..2 {
+        let result = tick_account(&coordinator, &transport, "full", input.clone()).await;
+        assert!(!result.consume_attempted);
+    }
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+}
+
 /// A walled account (reported limit reached, holding a credit) and one sibling
 /// with `sibling` as its fresh reading, both on served lanes.
 fn walled_beside_sibling(coordinator: &ResetCoordinator, sibling: &UsageFacts) {
@@ -13087,6 +13137,7 @@ async fn a_sibling_near_its_limit_without_a_reported_limit_still_has_room() {
             withheld.contains("account_id=sibling has room"),
             "withheld because the sibling has room, not as an unknown: {withheld}"
         );
+        assert!(withheld.contains("reason=sibling_has_room:"), "{withheld}");
     }
 }
 
@@ -13717,6 +13768,70 @@ fn live_config_codex_home(
         .as_bytes(),
     );
     codex_home
+}
+
+#[tokio::test]
+async fn held_but_unusable_reset_logs_each_reason_once() {
+    const CHILD: &str = "INSULA_TEST_RESET_NOT_REDEEMABLE_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let stderr = reset_test_stderr("held_but_unusable_reset_logs_each_reason_once", CHILD);
+        let reasons: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| {
+                line.split_once("codex reset withheld for account_id=live-config-account reason=not_redeemable_yet: ")
+                    .map(|(_, reason)| reason)
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "no usable expiry was reported",
+                "no available credit has an id",
+                "the credit is inside the expiry safety margin",
+            ],
+            "{stderr}"
+        );
+        return;
+    }
+
+    let temp = ResetTempDir::new("held-reset-not-redeemable");
+    let coordinator = Arc::new(ResetCoordinator::new(temp.journal()).unwrap());
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let codex_home = live_config_codex_home(&temp, listener.local_addr().unwrap());
+    let server = spawn_walled_usage_server(listener, 6);
+    let now = Utc::now();
+    let far = (now + chrono::Duration::days(1)).to_rfc3339();
+    let soon = (now + chrono::Duration::seconds(10)).to_rfc3339();
+    for credit in [
+        serde_json::json!({"id": "credit", "status": "available"}),
+        serde_json::json!({"status": "available", "expires_at": far}),
+        serde_json::json!({"id": "credit", "status": "available", "expires_at": soon}),
+    ] {
+        let credits = serde_json::json!({"available_count": 1, "credits": [credit]});
+        let transport = Arc::new(
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset))
+                .with_account_credits("live-config-account", credits.to_string().into_bytes()),
+        );
+        let provider = crate::codex::CodexProvider::new_for_test(
+            crate::config::CodexConfig {
+                auto_use_resets: 3600,
+                ..crate::config::CodexConfig::default()
+            },
+            None,
+            transport.clone(),
+            coordinator.clone(),
+            VaultHandleLoader::default(),
+            codex_home.clone(),
+        );
+        for _ in 0..2 {
+            provider.fetch_handle(&CredentialHandle::implicit()).await;
+        }
+        assert_eq!(transport.gets.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+    }
+    server.await.unwrap();
 }
 
 #[tokio::test]

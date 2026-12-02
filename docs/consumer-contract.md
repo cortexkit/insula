@@ -2662,7 +2662,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | the `ck-quota.jsonc` settings in force now, which the module re-reads while it runs: `codexAutoUseResetsSecs` (number), `codexResetsArmed` (boolean), `loadedAt` (RFC 3339 time the config was last taken from the file or from the file's absence, `null` if never) and `lastError` (the latest file load or field validation error, `null` when there is no error). A stat, read or parse failure disables automatic saved resets and keeps other settings at their last good values. An invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
+| `quotaConfig` | object or `null` | the `ck-quota.jsonc` settings in force now, which the module re-reads while it runs: `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when the setting is off), `codexResetsArmed` (boolean), `loadedAt` (RFC 3339 time the config was last taken from the file or from the file's absence, `null` if never) and `lastError` (the latest file load or field validation error, `null` when there is no error). A stat, read or parse failure disables automatic saved resets and keeps other settings at their last good values. An invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |

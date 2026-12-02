@@ -49,9 +49,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::codex_resets::{
-    account_wall_redemption_lift, normalize_credits, response_now, CreditsHttpResponse,
-    CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetRequest, ResetTickInput,
-    ResetTickLogger, ResetTransport, UsageFacts,
+    account_wall_redemption_lift, normalize_credits, response_now, withheld_line,
+    CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetRequest,
+    ResetTickInput, ResetTickLogger, ResetTransport, UsageFacts,
 };
 use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
@@ -1267,6 +1267,23 @@ impl CodexProvider {
         let saved_resets = Some(credits.saved_resets());
         let account_info = context.account_info(usage_snapshot.plan_type.clone());
         let Some(earliest_expiry) = reset_trigger_expiry(&credits, now) else {
+            if let Some(coordinator) = self.coordinator() {
+                let withheld = (reset_eligible
+                    && self.reset_config.codex().is_enabled()
+                    && credits.reported_available_count > 0
+                    && facts.at_wall_or_full())
+                .then(|| {
+                    let detail = if credits.available_expiries.is_empty() {
+                        "no usable expiry was reported"
+                    } else if credits.available.is_empty() {
+                        "no available credit has an id"
+                    } else {
+                        "the credit is inside the expiry safety margin"
+                    };
+                    withheld_line(account_id, "not_redeemable_yet", detail)
+                });
+                coordinator.announce_withheld(account_id, withheld.as_deref());
+            }
             self.reset_tick_logger.emit(
                 Some(account_id),
                 Some(&facts),
