@@ -1948,6 +1948,9 @@ fn launch_nonce_source_wire(
 
 /// `launch_nonce_source` is where this process read its launch nonce from, or
 /// `None` when it has none; it is published in the manifest provenance.
+/// The plain name the apps show for this module.
+const DISPLAY_NAME: &str = "Usage Limits";
+
 fn manifest(
     module_id: &str,
     launch_nonce_source: Option<subc_os::LaunchNonceSource>,
@@ -1996,6 +1999,10 @@ fn manifest(
         // here indefinitely -- no consumer branches on it, so no consumer notices --
         // and why the fix is to make each one true rather than to make both absent.
         .trust_tier(Some(TrustTier::FirstParty))
+        // The name people see in the apps and `ck` listings, from the fleet's
+        // agreed list of plain module names; the module id stays `insula`.
+        .display_name(Some(DISPLAY_NAME.to_string()))
+        .expect("the constant display name passes the protocol's validator")
     .provides(
         vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -2391,6 +2398,13 @@ mod tests {
                 "{unary} must stay unary"
             );
         }
+    }
+
+    /// The apps show this name instead of the module id.
+    #[test]
+    fn manifest_declares_the_apps_display_name() {
+        let manifest = manifest(DEFAULT_MODULE_ID, None);
+        assert_eq!(manifest.display_name.as_deref(), Some("Usage Limits"));
     }
 
     #[test]
