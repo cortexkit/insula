@@ -315,6 +315,8 @@ async fn start_vault_stub_with_credentials(
             protocol_ver: PROTOCOL_VERSION,
             control_ops: None,
             launch_nonce: None,
+            module_capabilities: None,
+            resume_token: None,
         })
         .unwrap(),
     )

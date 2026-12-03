@@ -117,13 +117,17 @@ fn armed_word(codex: &CodexConfig) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfigStatus {
     pub config: QuotaConfig,
-    /// When `config` was last taken from the config file, or from the file's
-    /// absence (the defaults). `None` until that has happened once: a handle
-    /// built in code, or a file that could not be used at startup.
+    pub source: ConfigSource,
+    /// When a usable view or file (including a missing file) last applied.
     pub loaded_at: Option<DateTime<Utc>>,
-    /// Why the latest file or a field in it could not be used. If the file
-    /// itself could not be used, automatic resets are disabled.
+    /// Why the latest view, file or field could not be used.
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSource {
+    File,
+    Daemon,
 }
 
 /// The one shared copy of the configuration in force.
@@ -139,12 +143,37 @@ pub struct LiveQuotaConfig {
 
 impl LiveQuotaConfig {
     pub fn new(config: QuotaConfig) -> Self {
+        Self::with_source(config, ConfigSource::File)
+    }
+
+    /// Managed settings start disarmed until the daemon supplies a usable view.
+    pub fn daemon_managed() -> Self {
+        Self::with_source(QuotaConfig::default(), ConfigSource::Daemon)
+    }
+
+    fn with_source(config: QuotaConfig, source: ConfigSource) -> Self {
         Self {
             inner: Arc::new(RwLock::new(LiveConfigStatus {
                 config,
+                source,
                 loaded_at: None,
                 last_error: None,
             })),
+        }
+    }
+
+    /// Replace the managed settings and status together. A refused view is not
+    /// authority to spend; serve defaults until another usable view arrives.
+    pub fn apply_managed(&self, result: Result<QuotaConfig, String>) {
+        match result {
+            Ok(config) => {
+                self.apply(config, Utc::now(), None);
+            }
+            Err(reason) => {
+                let mut status = self.write();
+                status.config = QuotaConfig::default();
+                status.last_error = Some(reason);
+            }
         }
     }
 

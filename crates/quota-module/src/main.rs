@@ -38,7 +38,7 @@ use std::{
 };
 
 use quota_core::{
-    config::{ConfigReloader, LiveQuotaConfig, QuotaConfig},
+    config::{ConfigReloader, ConfigSource, LiveQuotaConfig, QuotaConfig},
     credential_source::CredentialSource,
     Registry, LOG_TAG,
 };
@@ -46,6 +46,7 @@ use serde::Deserialize;
 use serde_json::json;
 use subc_os::registration_channel::{take_registration_channel, RegistrationChannel};
 use subc_protocol::{
+    config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP},
     manifest::{
         CapabilityDeclarations, Concurrency, ConsumerRole, ManagementOperation,
         ManagementOperationKind, ModuleManifest, ProviderRole, SelfSignalDeclaration,
@@ -80,23 +81,12 @@ const USAGE_DROPS_OP: &str = "usage.drops";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 
+mod managed_settings;
+mod settings_file;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod usage_watch_tests;
-/// The `ck-quota` name is a literal, deliberately not derived from the binary or
-/// module name — both of which have since been renamed, so beside a binary called
-/// `ck-insula` this reads like a leftover. It is the live config file.
-///
-/// It is read at startup and then checked every [`CONFIG_RELOAD_INTERVAL`], so
-/// an edit takes effect without a restart (see `ConfigReloader`). Renaming it,
-/// or deleting it, applies the defaults and leaves the codex banked-resets
-/// feature OFF while the module stays entirely healthy. The startup and reload
-/// log lines name the file and the value in force, and `health.check` reports
-/// the live value under `quotaConfig`. On the wire the feature shows only by its
-/// effect: while it is armed, a codex entry's windows carry `usedPercent` 0
-/// with the provider's actual figure moved into `rawUsedPercent`. An unarmed
-/// module publishes the real figure in `usedPercent` and omits
-/// `rawUsedPercent` entirely.
-const QUOTA_CONFIG_RELATIVE_PATH: &str = "cortexkit/ck-quota.jsonc";
 
 /// How often the config file is checked for an edit. Each check reads the small
 /// file; it is parsed again only when its bytes changed.
@@ -175,8 +165,7 @@ async fn main() -> Result<(), ModuleError> {
         ModuleError::Message(format!("launch nonce: {error}"))
     })?;
     let config = ModuleConfig::from_env(launch_nonce)?;
-    let (live_config, config_reloader) = load_quota_config();
-    run(config, registration, live_config, config_reloader).await
+    run(config, registration).await
 }
 
 struct ModuleConfig {
@@ -202,8 +191,8 @@ impl ModuleConfig {
     }
 }
 
-fn quota_config_path() -> Option<PathBuf> {
-    quota_config_path_from(|key| std::env::var_os(key), cfg!(windows))
+fn quota_config_path(module_id: &str) -> Option<PathBuf> {
+    quota_config_path_from(|key| std::env::var_os(key), cfg!(windows), module_id)
 }
 
 /// Resolve the config path over an arbitrary environment.
@@ -250,27 +239,33 @@ fn quota_config_path() -> Option<PathBuf> {
 fn quota_config_path_from(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     windows: bool,
+    module_id: &str,
 ) -> Option<PathBuf> {
+    let filename = format!("{module_id}.jsonc");
+    if module_id.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let relative_path = std::path::Path::new("cortexkit").join(filename);
     if let Some(config_home) = lookup("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(config_home).join(QUOTA_CONFIG_RELATIVE_PATH));
+        return Some(PathBuf::from(config_home).join(&relative_path));
     }
     if windows {
         if let Some(app_data) = lookup("APPDATA").filter(|value| !value.is_empty()) {
-            return Some(PathBuf::from(app_data).join(QUOTA_CONFIG_RELATIVE_PATH));
+            return Some(PathBuf::from(app_data).join(&relative_path));
         }
         if let Some(profile) = lookup("USERPROFILE").filter(|value| !value.is_empty()) {
             return Some(
                 PathBuf::from(profile)
                     .join("AppData")
                     .join("Roaming")
-                    .join(QUOTA_CONFIG_RELATIVE_PATH),
+                    .join(&relative_path),
             );
         }
     }
     lookup("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .map(|home| home.join(".config").join(QUOTA_CONFIG_RELATIVE_PATH))
+        .map(|home| home.join(".config").join(&relative_path))
 }
 
 fn parse_quota_config(contents: &str) -> Result<QuotaConfig, String> {
@@ -284,30 +279,58 @@ fn parse_quota_config(contents: &str) -> Result<QuotaConfig, String> {
 /// The first check runs here, before any provider exists, so the first
 /// refresher turn already decides with what the file says. An absent,
 /// unreadable or malformed file leaves the defaults, which disarm resets.
+#[cfg(test)]
 fn load_quota_config_file(path: &std::path::Path) -> (LiveQuotaConfig, ConfigReloader) {
     let live = LiveQuotaConfig::new(QuotaConfig::default());
-    let mut reloader = ConfigReloader::new(
-        path.to_path_buf(),
-        Box::new(parse_quota_config),
-        live.clone(),
-    );
-    if let Some(line) = reloader.check() {
-        eprintln!("{line}");
-    }
+    let reloader = start_file_config(path, live.clone());
     (live, reloader)
 }
 
-fn load_quota_config() -> (LiveQuotaConfig, Option<ConfigReloader>) {
-    // Read here so the bypass's warning appears at startup, not at first bind.
-    dev_local_saved_resets();
-    let Some(path) = quota_config_path() else {
-        eprintln!(
-            "{LOG_TAG} warning: cannot resolve the quota config path; codex banked resets default OFF"
-        );
-        return (LiveQuotaConfig::new(QuotaConfig::default()), None);
-    };
-    let (live, reloader) = load_quota_config_file(&path);
-    (live, Some(reloader))
+fn start_file_config(path: &std::path::Path, live: LiveQuotaConfig) -> ConfigReloader {
+    let mut reloader = ConfigReloader::new(path.to_path_buf(), Box::new(parse_quota_config), live);
+    if let Some(line) = reloader.check() {
+        eprintln!("{line}");
+    }
+    reloader
+}
+
+async fn start_quota_settings(
+    ack: &ModuleHelloAckBody,
+    module: &str,
+    path: Option<&std::path::Path>,
+    writer: &mpsc::Sender<Frame>,
+) -> Result<
+    (
+        LiveQuotaConfig,
+        Option<ConfigReloader>,
+        Option<managed_settings::Delivery>,
+    ),
+    ModuleError,
+> {
+    const NO_PATH: &str = "cannot resolve the quota config path; codex banked resets default OFF";
+    if ack
+        .subc_capabilities
+        .iter()
+        .any(|capability| capability == CONFIG_GATE_CAPABILITY)
+    {
+        let live = LiveQuotaConfig::daemon_managed();
+        let Some(user_file) = path.and_then(std::path::Path::to_str) else {
+            live.apply_managed(Err(NO_PATH.to_owned()));
+            eprintln!("{LOG_TAG} warning: {NO_PATH}");
+            return Ok((live, None, None));
+        };
+        let mut delivery =
+            managed_settings::Delivery::new(module, live.clone(), ack.negotiated_ver);
+        delivery.declare(user_file, writer).await?;
+        Ok((live, None, Some(delivery)))
+    } else {
+        let live = LiveQuotaConfig::new(QuotaConfig::default());
+        if path.is_none() {
+            eprintln!("{LOG_TAG} warning: {NO_PATH}");
+        }
+        let reloader = path.map(|path| start_file_config(path, live.clone()));
+        Ok((live, reloader, None))
+    }
 }
 
 /// Check the config file every [`CONFIG_RELOAD_INTERVAL`] until `cancel`.
@@ -359,13 +382,34 @@ fn spawn_config_reloader(
 async fn run(
     config: ModuleConfig,
     registration: Option<RegistrationChannel>,
-    quota_config: LiveQuotaConfig,
-    config_reloader: Option<ConfigReloader>,
 ) -> Result<(), ModuleError> {
+    dev_local_saved_resets();
+    let path = quota_config_path(&config.module_id);
+    if let Some(path) = &path {
+        if let Err(error) = settings_file::migrate(path) {
+            eprintln!("{LOG_TAG} warning: could not migrate legacy quota settings: {error}");
+        }
+    }
     let channel_registration = registration.is_some();
-    let stream = connect_to_subc(&config.connection_file_path, registration).await?;
+    let mut stream = connect_to_subc(&config.connection_file_path, registration).await?;
+    let nonce = config
+        .launch_nonce
+        .as_ref()
+        .map(|nonce| (nonce.value(), nonce.source()));
+    let hello = hello_frame(&config.module_id, nonce, channel_registration)?;
+    write_frame(&mut stream, &hello)
+        .await
+        .map_err(|error| ModuleError::Message(error.to_string()))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| ModuleError::Message(error.to_string()))?;
+    let ack = expect_hello_ack(&mut stream).await?;
+
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
+    let (quota_config, config_reloader, delivery) =
+        start_quota_settings(&ack, &config.module_id, path.as_deref(), &tx).await?;
     let claims = channel_registration.then(|| ClaimMinter::new(&tx));
 
     // Held concretely as well as behind the trait: the health path reads this
@@ -393,18 +437,6 @@ async fn run(
         samples: Arc::clone(&samples),
         ..Default::default()
     });
-    // No consumer can ask to mint until the daemon has accepted our HELLO.
-    let nonce = config
-        .launch_nonce
-        .as_ref()
-        .map(|nonce| (nonce.value(), nonce.source()));
-    send(
-        &tx,
-        hello_frame(&config.module_id, nonce, channel_registration)?,
-    )
-    .await?;
-    expect_hello_ack(&mut read_half).await?;
-
     // The background refresher owns all provider fetching: the serving path
     // (usage.get) only ever reads the slot store, so route reads never block on
     // the network. Cancelled when the frame loop ends so the task never leaks.
@@ -432,6 +464,7 @@ async fn run(
         Arc::clone(&registry),
         Arc::clone(&vault),
         Arc::clone(&serve),
+        delivery,
     )
     .await;
     if let Some(claims) = claims {
@@ -513,18 +546,45 @@ async fn module_loop<R>(
     registry: Arc<Registry>,
     vault: Arc<VaultClient>,
     serve: Arc<ServeCounters>,
+    mut delivery: Option<managed_settings::Delivery>,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
 {
     let result = async {
         loop {
-            let Some(frame) = read_frame(read_half)
-                .await
-                .map_err(|e| ModuleError::Message(e.to_string()))?
-            else {
+            // A timeout must not cancel an in-progress read: its header or
+            // some of its body may already have been consumed from the stream.
+            let frame = {
+                let read = std::pin::pin!(read_frame(read_half));
+                let mut read = read;
+                loop {
+                    if let Some(deadline) = delivery
+                        .as_ref()
+                        .and_then(managed_settings::Delivery::deadline)
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(deadline) => {
+                                if let Some(delivery) = &mut delivery {
+                                    delivery.expire(&writer).await?;
+                                }
+                            }
+                            frame = &mut read => break frame,
+                        }
+                    } else {
+                        break read.await;
+                    }
+                }
+            };
+            let Some(frame) = frame.map_err(|e| ModuleError::Message(e.to_string()))? else {
                 return Ok(()); // clean EOF: subc closed the connection.
             };
+            if let Some(delivery) = &mut delivery {
+                if delivery.handle(&frame, &writer).await? {
+                    continue;
+                }
+            }
             if let Some(claims) = claims {
                 if frame.header.channel == 0
                     && frame.header.epoch == 0
@@ -596,7 +656,10 @@ fn hello_frame(
         // Advertise health.check so the daemon actively probes us (capability-
         // gated: unadvertised = health "unknown", never probed). We answer L2
         // through the same frame path and report L3 domain health from the sweep.
-        control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
+        control_ops: Some(vec![
+            MODULE_CONTROL_OP_HEALTH_CHECK.to_string(),
+            CONFIG_REVIEW_OP.to_string(),
+        ]),
         // The adopted channel already binds this spawn. Only a legacy HELLO
         // uses the nonce read from the daemon's handoff.
         launch_nonce: if channel_registration {
@@ -604,6 +667,8 @@ fn hello_frame(
         } else {
             nonce.map(|(value, _)| value.to_string())
         },
+        module_capabilities: None,
+        resume_token: None,
     })
     .map_err(ModuleError::Json)?;
     // Channel-0 control frame: epoch is always 0.
@@ -1227,11 +1292,8 @@ fn health_report(
         .clone(),
     );
     // The quota config in force NOW, which with live reload can differ from
-    // what the file said when this process started. `loadedAt` is when it was
-    // last taken from the file (or from the file's absence), and `lastError`
-    // is the latest stat, read or parse failure the reloader saw, cleared once
-    // a usable file (or its absence) is applied: meanwhile the module keeps
-    // the last good config rather than guessing.
+    // what the file or daemon said when this process started. `loadedAt` is
+    // the last usable apply; `lastError` is cleared by the next usable apply.
     // `null` for a registry with no config handle. Inserted after the literal
     // above only because that literal is at `json!`'s recursion limit.
     let quota_config = live_config.map(|live| {
@@ -1240,6 +1302,10 @@ fn health_report(
             "codexAutoUseResetsSecs": status.config.codex.auto_use_resets,
             "codexRedeemOnAccountWallMinResetSecs": status.config.codex.account_wall_min_reset_secs(),
             "codexResetsArmed": status.config.codex.is_enabled(),
+            "source": match status.source {
+                ConfigSource::Daemon => "daemon",
+                ConfigSource::File => "file",
+            },
             "loadedAt": status.loaded_at.map(quota_core::rfc3339_canonical),
             "lastError": status.last_error,
         })
@@ -1256,6 +1322,7 @@ fn health_report(
         status,
         detail,
         metrics: Some(metrics),
+        summary: None,
     }
 }
 
@@ -2194,13 +2261,13 @@ fn manifest(
                     .to_string(),
             },
             // Config-resolved rather than constant: the arming threshold is
-            // codex.auto_use_resets in ck-quota.jsonc, which is re-read while
+            // codex.auto_use_resets in quota settings, which apply while
             // the module runs, so the effective value is the last one the
             // reloader applied (health reports it under `quotaConfig`). Naming the
             // source rather than a number keeps the declaration from
             // claiming a cadence it cannot know.
             cadence: Some(SignalCadence::Derived {
-                source: "codex.auto_use_resets in ck-quota.jsonc, reloaded live; \
+                source: "codex.auto_use_resets in quota settings, applied live; \
                          health.check quotaConfig reports the value in force"
                     .to_string(),
             }),
@@ -2928,11 +2995,9 @@ mod tests {
                 _ => None,
             },
             true,
+            DEFAULT_MODULE_ID,
         );
-        assert_eq!(
-            xdg,
-            Some(PathBuf::from("/tmp/xdg/cortexkit/ck-quota.jsonc"))
-        );
+        assert_eq!(xdg, Some(PathBuf::from("/tmp/xdg/cortexkit/insula.jsonc")));
 
         // Windows without XDG: the roaming directory, not HOME.
         let roaming = quota_config_path_from(
@@ -2941,13 +3006,14 @@ mod tests {
                 _ => None,
             },
             true,
+            DEFAULT_MODULE_ID,
         )
         .expect("APPDATA must resolve a path");
         assert!(
             roaming
                 .to_string_lossy()
                 .replace('\\', "/")
-                .ends_with("roaming/cortexkit/ck-quota.jsonc"),
+                .ends_with("roaming/cortexkit/insula.jsonc"),
             "{roaming:?}"
         );
 
@@ -2958,13 +3024,14 @@ mod tests {
                 _ => None,
             },
             true,
+            DEFAULT_MODULE_ID,
         )
         .expect("USERPROFILE must resolve a path");
         assert!(
             profile
                 .to_string_lossy()
                 .replace('\\', "/")
-                .ends_with("Users/qta/AppData/Roaming/cortexkit/ck-quota.jsonc"),
+                .ends_with("Users/qta/AppData/Roaming/cortexkit/insula.jsonc"),
             "{profile:?}"
         );
 
@@ -2975,15 +3042,19 @@ mod tests {
                 _ => None,
             },
             false,
+            DEFAULT_MODULE_ID,
         );
         assert_eq!(
             unix,
-            Some(PathBuf::from("/home/qta/.config/cortexkit/ck-quota.jsonc"))
+            Some(PathBuf::from("/home/qta/.config/cortexkit/insula.jsonc"))
         );
 
         // Nothing set at all: no path rather than a relative one, which would
         // resolve against the working directory of whoever spawned the module.
-        assert_eq!(quota_config_path_from(|_| None, false), None);
+        assert_eq!(
+            quota_config_path_from(|_| None, false, DEFAULT_MODULE_ID),
+            None
+        );
     }
 
     /// A POSIX host with a Windows variable set reads the daemon's file.
@@ -3012,19 +3083,19 @@ mod tests {
         };
 
         assert_eq!(
-            quota_config_path_from(lookup, false),
-            Some(PathBuf::from("/home/qta/.config/cortexkit/ck-quota.jsonc")),
+            quota_config_path_from(lookup, false, DEFAULT_MODULE_ID),
+            Some(PathBuf::from("/home/qta/.config/cortexkit/insula.jsonc")),
             "a POSIX host must ignore Windows variables, or it reads a file the \
              daemon never writes and banked resets stay silently off"
         );
         // The same environment on Windows takes the roaming arm, so this pins the
         // gate rather than the arm's removal.
         assert_eq!(
-            quota_config_path_from(lookup, true),
+            quota_config_path_from(lookup, true, DEFAULT_MODULE_ID),
             Some(
                 PathBuf::from(r"C:\roaming")
                     .join("cortexkit")
-                    .join("ck-quota.jsonc")
+                    .join("insula.jsonc")
             )
         );
     }
@@ -3042,6 +3113,7 @@ mod tests {
                 _ => None,
             },
             true,
+            DEFAULT_MODULE_ID,
         )
         .expect("a windows environment must resolve a path");
 

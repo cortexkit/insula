@@ -12,8 +12,7 @@ repository = "https://github.com/cortexkit/insula"
 # renames the CARGO_BIN_EXE_* env var the integration tests use to locate the
 # built binary, which is why those fail to compile if this changes alone.
 #
-# It does not move the quota config or redemption journal. Configuration keeps
-# its `ck-quota` path; the journal's legacy-path adoption is handled separately.
+# This name does not set the quota config or redemption journal path.
 [[bin]]
 name = "ck-insula"
 path = "src/main.rs"
@@ -27,8 +26,10 @@ dev-local-saved-resets = []
 [dependencies]
 quota-core = { path = "../quota-core" }
 subc-protocol = { workspace = true }
+subc-config = "0.1.13"
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
+tempfile = "3.27"
 # `tokio` provides the Windows registration channel's named-pipe client. Dev
 # dependencies enable it too, so only a binary-only build shows it missing.
 subc-os = { workspace = true, features = ["tokio"] }
@@ -43,7 +44,7 @@ cortexkit-bus-nats = "=0.3.0"
 cortexkit-bus-trait = "=0.3.0"
 # Only the watch decoders (`WatchNotice`, `WatchTracker`) are used; insula's
 # own vault client owns the connection, so the client's transport stays off.
-cortexkit-claustrum-client = { version = "=0.13.0", default-features = false }
+cortexkit-claustrum-client = { version = "=0.19.0", default-features = false }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "nkeys", "nuid", "ring", "server_2_10"] }
 
 # build.rs stamps a lock digest that the manifest publishes as provenance, and
@@ -59,7 +60,7 @@ quota-core = { path = "../quota-core", features = ["test-hooks"] }
 # in-process, so it also runs where no `shasum` command exists (Windows).
 sha2 = { workspace = true }
 nkeys = "=0.4.5"
-cortexkit-bus-testkit = "=0.9.4"
+cortexkit-bus-testkit = "=0.11.0"
 cortexkit-paths = "=0.1.2"
 # For the diagnostic examples only: the module itself makes no HTTP calls.
 reqwest = { workspace = true }
