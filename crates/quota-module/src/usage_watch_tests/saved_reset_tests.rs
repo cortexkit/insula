@@ -287,6 +287,11 @@ async fn saved_reset_caller_requires_phone_harness() {
     assert_eq!(posts.load(Ordering::SeqCst), 0);
     bind(&mut wire, 20, callosum(), Some("fed-phone:synthetic-fp")).await;
     assert_eq!(
+        body(&call(&mut wire, 19, Value::Null).await)["code"],
+        "forbidden",
+        "admission for the bound epoch must not authorize another epoch"
+    );
+    assert_eq!(
         body(&call(&mut wire, 20, reset_params()).await)["result"]["outcome"],
         "reset"
     );

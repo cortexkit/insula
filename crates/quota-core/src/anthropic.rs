@@ -1750,6 +1750,20 @@ mod tests {
 
     type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
 
+    #[test]
+    fn vault_usage_defaults_to_the_anthropic_origin() {
+        let (source, _) = source(Err(VaultGetError::Permanent));
+        let provider = AnthropicProvider::new_with_handle_loader(
+            Some(source),
+            Arc::new(VaultHandleLoader::default()),
+        );
+        let url = reqwest::Url::parse(&provider.usage_url).unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://api.anthropic.com"
+        );
+    }
+
     struct MockCredentialSource {
         get_result: Result<VaultCredential, VaultGetError>,
         reports: Reports,

@@ -3979,6 +3979,17 @@ mod tests {
         assert!(matches!(body, ModuleControlResponse::RouteBindAck {}));
     }
 
+    #[test]
+    fn an_operator_app_stamp_admits_only_an_unscoped_route() {
+        let stamp = serde_json::from_value(serde_json::json!({
+            "app": "alfonso-desktop",
+            "pid": 4242
+        }))
+        .unwrap();
+        assert!(operator_app_admission(Some(&stamp), false));
+        assert!(!operator_app_admission(Some(&stamp), true));
+    }
+
     /// A build without `dev-local-saved-resets` (every published release) must
     /// not read the variable, even when it is set to 1.
     #[cfg(not(feature = "dev-local-saved-resets"))]

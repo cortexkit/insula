@@ -4781,6 +4781,19 @@ mod plugin_lane_tests {
     use super::*;
     use crate::refresh::{classify, FetchClass};
 
+    #[test]
+    fn vault_quota_defaults_to_the_cloud_code_origin() {
+        let provider = AntigravityProvider::new_with_handle_loader(
+            None,
+            Arc::new(VaultHandleLoader::default()),
+        );
+        let url = reqwest::Url::parse(&provider.quota_url).unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://cloudcode-pa.googleapis.com"
+        );
+    }
+
     /// An unidentifiable credential beside a known paid account must withhold.
     ///
     /// THE DEFECT THIS PINS, found on live data rather than by reading: the tier

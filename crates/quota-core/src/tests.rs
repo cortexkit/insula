@@ -7221,6 +7221,23 @@ async fn the_cross_account_bound_survives_a_restart() {
     assert_eq!(journal_accounts(&journal), vec![ACCOUNT_A.to_string()]);
 }
 
+#[test]
+fn the_cross_account_bound_releases_at_exactly_thirty_minutes() {
+    let temp = ResetTempDir::new("cross-account-boundary");
+    let journal = temp.journal();
+    let now = reset_now();
+    assert!(matches!(
+        journal.reserve(ACCOUNT_A, now).unwrap(),
+        Reservation::New(_)
+    ));
+
+    for (seconds, released) in [(1799, false), (1800, true)] {
+        let at = now + chrono::Duration::seconds(seconds);
+        let state = journal.inspect_account(ACCOUNT_B, at).unwrap();
+        assert_eq!(state.recent_elsewhere.is_empty(), released, "{seconds}s");
+    }
+}
+
 /// The fence is not permanent: once the bound has passed, a walled B whose
 /// wall lifts later than A's redeems.
 #[tokio::test]
@@ -7566,7 +7583,7 @@ fn the_journal_refuses_a_second_accounts_reservation_inside_the_floor() {
         .unwrap();
 
     let refused = journal
-        .reserve(ACCOUNT_B, now + chrono::Duration::seconds(9 * 60))
+        .reserve(ACCOUNT_B, now + chrono::Duration::seconds(599))
         .unwrap();
     let Reservation::ProviderFloor(last) = refused else {
         panic!("expected the floor to refuse, got {refused:?}");
@@ -7676,6 +7693,10 @@ fn codex_reset_trigger_truth_table_is_fully_fenced() {
     let mut outside_expiry = base.clone();
     outside_expiry.earliest_expiry = Some(now + chrono::Duration::hours(1));
     cases.push(("outside-expiry", outside_expiry, false));
+
+    let mut expiry_at_threshold = base.clone();
+    expiry_at_threshold.earliest_expiry = Some(now + chrono::Duration::seconds(600));
+    cases.push(("expiry-at-threshold", expiry_at_threshold, true));
 
     let mut no_floor = base.clone();
     no_floor.any_used_floor = false;
@@ -7945,7 +7966,7 @@ async fn pre_post_cutoff_prevents_reservation_and_mutation() {
     let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
     let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
     let mut input = reset_tick_input(reset_now(), reset_facts(100.0, true));
-    input.elapsed_since_attempt_start = crate::codex_resets::PRE_POST_CUTOFF;
+    input.elapsed_since_attempt_start = Duration::from_secs(20);
 
     let result = coordinator
         .process_tick("acct-reset", input, &transport, &reset_request("token"))
@@ -8918,7 +8939,8 @@ fn f3_trigger_uses_earliest_credit_outside_the_safety_margin() {
 
     let near = normalize_credits(
         format!(
-            r#"{{"credits":[{}],"available_count":1}}"#,
+            r#"{{"credits":[{},{}],"available_count":2}}"#,
+            credit("healthy-far", now + chrono::Duration::days(20)),
             credit("healthy-near", now + chrono::Duration::hours(12))
         )
         .as_bytes(),
@@ -10774,6 +10796,7 @@ async fn vault_timeout_with_newer_listed_version_withholds_label() {
         Ok(timeout_test_listing(2)),
     )
     .await;
+    assert!(after.entries[0].account.is_none());
     assert_timeout_withholds_label(&after);
 }
 

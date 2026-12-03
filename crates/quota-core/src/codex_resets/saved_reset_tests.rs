@@ -331,6 +331,23 @@ async fn saved_reset_all_provider_outcomes_and_refusals_are_mapped() {
     }
 }
 
+#[tokio::test]
+async fn a_malformed_consume_success_never_publishes_the_request_bearer() {
+    let (_temp, journal) = journal();
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let server = Server::new(200, "provider echoed synthetic-token").await;
+
+    let result = redeem(&coordinator, &server, ID).await;
+
+    assert_eq!(server.count(), 1);
+    assert_eq!(
+        result.result,
+        Err(SavedResetError::ProviderRefused(
+            "provider echoed [redacted]".into()
+        ))
+    );
+}
+
 struct Hanging;
 #[async_trait]
 impl ResetTransport for Hanging {
