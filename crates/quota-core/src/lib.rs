@@ -1973,15 +1973,19 @@ impl Registry {
                 .saturating_duration_since(now)
                 .as_secs()
         };
+        // A failure run belongs to the credential that failed. When the slot now
+        // observes a different account, the earlier run is not continued by a
+        // new failure and not ended by a success: that success says nothing
+        // about the replaced credential.
+        let prior = prev.reported_failure.as_ref().filter(|_| {
+            !refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
+        });
         if let (Some(since), Some(kind), Some(class), Some(message)) = (
             next.failing_since,
             next.last_failure_class,
             next.error_class,
             next.last_failure_message.as_deref(),
         ) {
-            let prior = prev.reported_failure.as_ref().filter(|_| {
-                !refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
-            });
             // Missing configuration is normal on a cold lane, but a cold
             // transient failure can be the first sign of an outage.
             if prior.is_none()
@@ -2011,7 +2015,7 @@ impl Registry {
                 message: message.to_owned(),
             })
         } else if next.status == SlotStatus::Fresh && next.failing_since.is_none() {
-            if let Some(prior) = &prev.reported_failure {
+            if let Some(prior) = prior {
                 let account = key.diagnostic_account(prev).unwrap_or("<unattributed>");
                 eprintln!(
                     "{LOG_TAG} {provider} account={account:?} slot recovered: class={} retry_count={} \

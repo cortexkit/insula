@@ -4493,6 +4493,92 @@ async fn slot_failure_run_logs_changes_and_recovery_without_repeating() {
     );
 }
 
+/// Like [`ScriptedProvider`], but each step also names the account the fetch
+/// observed, so a test can replace the credential behind one slot.
+struct ScriptedIdentityProvider {
+    script: Mutex<VecDeque<(&'static str, Result<(), FetchError>)>>,
+}
+
+#[async_trait]
+impl UsageProvider for ScriptedIdentityProvider {
+    fn name(&self) -> &str {
+        "test-lane"
+    }
+
+    async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+        let (account, outcome) = self.script.lock().unwrap().pop_front().unwrap();
+        match outcome {
+            Ok(()) => FetchAttempt::success(observed(Some(account)), "test", Usage::default()),
+            Err(error) => FetchAttempt::failure(observed(Some(account)), None, error),
+        }
+    }
+}
+
+/// A recovery line names the account whose failure run ended. When the slot's
+/// credential is replaced and the new one succeeds, nothing checked the
+/// replaced account, so no recovery may be logged for it (insula#48). The same
+/// sequence on an unchanged account is the control: it must log the recovery.
+#[tokio::test(start_paused = true)]
+async fn slot_recovery_is_logged_only_for_the_account_that_failed() {
+    const CHILD: &str = "INSULA_TEST_SLOT_RECOVERY_IDENTITY_CHILD";
+    if let Some(second) = std::env::var_os(CHILD) {
+        let second: &'static str = if second == "replaced" {
+            "acct-new"
+        } else {
+            "acct-old"
+        };
+        let registry = Registry::new(vec![Box::new(ScriptedIdentityProvider {
+            script: Mutex::new(
+                vec![
+                    ("acct-old", Ok(())),
+                    (
+                        "acct-old",
+                        Err(FetchError::Upstream("connection refused".into())),
+                    ),
+                    (second, Ok(())),
+                ]
+                .into(),
+            ),
+        })]);
+        tick(&registry).await;
+        for delay in [60, 60] {
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            tick(&registry).await;
+        }
+        return;
+    }
+    let run = |case: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::slot_recovery_is_logged_only_for_the_account_that_failed",
+                "--nocapture",
+            ])
+            .env(CHILD, case)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+
+    let unchanged = run("unchanged");
+    assert!(
+        unchanged.contains("account=\"acct-old\" slot recovered:"),
+        "the same account succeeding again must log its recovery: {unchanged:?}"
+    );
+
+    let replaced = run("replaced");
+    assert!(
+        replaced.contains("account=\"acct-old\" slot failure started:"),
+        "the failure must still be logged: {replaced:?}"
+    );
+    assert!(
+        !replaced.contains("slot recovered"),
+        "a different account's success must not log the replaced account as recovered: {replaced:?}"
+    );
+}
+
 #[test]
 fn stale_slots_bound_cold_transient_failures_and_identify_vault_credentials() {
     let registry = scripted("test-lane", vec![]);
