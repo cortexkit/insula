@@ -1574,6 +1574,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "base64",
+ "chrono",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-bus-testkit",

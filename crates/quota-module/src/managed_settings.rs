@@ -373,6 +373,20 @@ impl Delivery {
             }
             FrameType::Push => {
                 if let Ok(hint) = serde_json::from_slice::<ConfigChanged>(&frame.body) {
+                    // Settings changes are rare, and their latency is otherwise
+                    // invisible: the daemon stamps stderr when it reads it, not when
+                    // it was written, so the line carries its own time.
+                    eprintln!(
+                        "{} settings change notice at {}: generation {}, fetch {}",
+                        quota_core::LOG_TAG,
+                        quota_core::rfc3339_canonical(chrono::Utc::now()),
+                        hint.generation,
+                        if self.in_flight.is_some() {
+                            "queued behind a call in flight"
+                        } else {
+                            "starting now"
+                        },
+                    );
                     self.refresh_needed |= hint.project_id.is_none();
                     true
                 } else {
@@ -434,7 +448,15 @@ impl Delivery {
             Call::Applied if serde_json::from_slice::<ConfigAppliedReply>(&frame.body).is_ok() => {}
             Call::Get => match serde_json::from_slice::<ConfigGetReply>(&frame.body) {
                 Ok(reply) => {
-                    if let Some(view) = reply.pending.or(reply.active) {
+                    let view = reply.pending.or(reply.active);
+                    eprintln!(
+                        "{} settings fetched at {}: generation {}",
+                        quota_core::LOG_TAG,
+                        quota_core::rfc3339_canonical(chrono::Utc::now()),
+                        view.as_ref()
+                            .map_or_else(|| "none".to_owned(), |view| view.generation.to_string()),
+                    );
+                    if let Some(view) = view {
                         self.receive_view(view, writer).await?;
                     } else {
                         self.call_failed(call, "reply did not include a settings view");

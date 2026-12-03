@@ -25,6 +25,7 @@ dev-local-saved-resets = []
 
 [dependencies]
 quota-core = { path = "../quota-core" }
+chrono = { workspace = true }
 subc-protocol = { workspace = true }
 subc-config = "0.1.13"
 subc-transport = { workspace = true }
