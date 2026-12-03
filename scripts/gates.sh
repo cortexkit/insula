@@ -299,19 +299,24 @@ fi
 # is either work someone forgot to wire or a leftover that should have been
 # deleted. Both want a human, and neither announces itself. A file another module
 # includes with `#[path = "<file>.rs"]` is reached too, so that counts as declared.
+# A crate with both a library and a binary has two roots, and a module declared by
+# either one is compiled.
 printf '\n  == orphan module check\n'
 orphans=0
 for crate_src in crates/*/src; do
-  root="$crate_src/lib.rs"
-  [ -f "$root" ] || root="$crate_src/main.rs"
-  [ -f "$root" ] || continue
+  roots=""
+  for candidate in "$crate_src/lib.rs" "$crate_src/main.rs"; do
+    [ -f "$candidate" ] && roots="$roots $candidate"
+  done
+  [ -n "$roots" ] || continue
   for f in "$crate_src"/*.rs; do
     [ -e "$f" ] || continue
     m="$(basename "$f" .rs)"
     case "$m" in lib|main) continue;; esac
-    if ! grep -q "mod $m;" "$root" \
+    # shellcheck disable=SC2086 # $roots is a space-separated list of plain paths
+    if ! grep -q "mod $m;" $roots \
       && ! grep -qF "#[path = \"$m.rs\"]" "$crate_src"/*.rs; then
-      printf '    ORPHAN: %s is declared by no mod in %s\n' "$f" "$root"
+      printf '    ORPHAN: %s is declared by no mod in%s\n' "$f" "$roots"
       orphans=$((orphans + 1))
     fi
   done
