@@ -37,6 +37,7 @@ The `ck-insula` binary.
 | File | Role |
 |---|---|
 | `src/main.rs` | startup, the module manifest, the subc frame loop, the `usage.get` / `usage.drops` / `events_get` handlers and the `health.check` report |
+| `src/managed_settings.rs`, `src/settings_file.rs` | daemon settings declaration, review and delivery; one-time adoption of the old quota file |
 | `src/bus.rs` | bounded quota sample queue and body cache, change detection, authenticated ck-bus connection, renewal and reconnect drain |
 | `src/vault_client.rs` | the client for the credential vault module; implements `CredentialSource` |
 | `src/registration.rs` | claim mint requests on the module connection and claim presentation on new consumer connections |
@@ -61,15 +62,28 @@ sends `HELLO` with its manifest but no launch nonce, and waits for `HELLO_ACK`.
 If the daemon did not supply a stream, the module dials the connection file
 and sends the nonce in `HELLO` as before.
 
-The module loads the quota config from `$XDG_CONFIG_HOME/cortexkit/ck-quota.jsonc` (default
-`~/.config/cortexkit/ck-quota.jsonc`; a missing or malformed file means the
-defaults, with banked resets off) into a live handle, builds
-`Registry::with_defaults` with that handle and the vault client as its
-credential source, and spawns `Registry::refresh_loop_observed` and a reload
-task after registration. The reload task reads the
-file every 5 seconds and parses it only when its bytes changed: an edit applies on the provider's next decision, a deleted file
-applies the defaults, and a file that cannot be read or parsed disarms automatic
-saved resets while keeping the last good values for other settings. The manifest declares one management
+The settings file is `$XDG_CONFIG_HOME/cortexkit/<module_id>.jsonc`, normally
+`~/.config/cortexkit/insula.jsonc` (on Windows, `%APPDATA%\cortexkit\insula.jsonc`).
+At startup, if only `ck-quota.jsonc` exists, insula copies its exact bytes to the
+new file and renames the old file to `ck-quota.jsonc.migrated`. It preserves even
+invalid old content for correction. If both files exist, it leaves both alone.
+
+When `HELLO_ACK` advertises `config.gate`, the module declares its schema and
+settings path on channel 0, then fetches the daemon's effective settings. It
+prefers a pending view over the active one, and acknowledges or refuses a view
+only when it carries an attempt. A `config.changed` hint triggers another fetch.
+Reviews compare proposed settings with the last approved settings, both
+supplied by the daemon. They never read the file on disk or the running
+settings. The live handle serves defaults with automatic saved resets
+off until a usable view applies, and returns to defaults on refusal. A refused
+fetch never falls back to the file.
+
+Without `config.gate`, insula loads the named file and checks it every five
+seconds, parsing only changed bytes. A deleted file applies the defaults; a
+file that cannot be read or parsed disarms automatic saved resets while keeping
+other last good values. `Registry::with_defaults` shares the live settings
+handle with the providers and uses the vault client as its credential source.
+The module starts the refresh loop after registration. The manifest declares one management
 surface with the queries `usage.get`, `usage.watch`, `usage.drops` and `events_get`
 and the writer operation `usage.observe`, and declares that the module consumes
 the credential vault and ckbus.
@@ -207,7 +221,7 @@ the serving counters into the status, detail and metrics described in
 
 All serving state is in memory and is rebuilt after a restart: slots, the drop
 ring (the newest 100 records, identified by an `epoch` that changes on
-restart), and every counter. The one file insula writes is the Codex
+restart), and every counter. Apart from one-time config migration, insula writes the Codex
 redemption journal, `$XDG_STATE_HOME/cortexkit/insula/redemptions.json`
 (default `~/.local/state/cortexkit/insula/redemptions.json`, directory
 overridable with `CK_QUOTA_STATE_DIR`). It is written to a temporary file in

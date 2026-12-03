@@ -73,17 +73,20 @@ After a deploy, run the checkers in
 
 ## Configuration
 
-The module reads `$XDG_CONFIG_HOME/cortexkit/ck-quota.jsonc` (default
-`~/.config/cortexkit/ck-quota.jsonc`; on Windows `%APPDATA%\cortexkit\ck-quota.jsonc`)
-at start and checks it again every 5 seconds, so an edit takes effect without
-a restart: once a check applies it, setting `auto_use_resets` to 0 stops every
-later redemption decision, and setting it back arms them again. Each applied change is logged once, for example
-`[insula] config reloaded: codex.auto_use_resets 3600 -> 0 (disarmed)`, and
-`health.check` reports `auto_use_resets` and when the config was loaded under
-`quotaConfig`. A missing file, or one deleted while the module runs, means the
-defaults. A file that cannot be read or parsed disarms automatic saved resets
-until a valid file loads. Other settings keep their last good values (at start,
-the defaults). The warning names the file and the reason once per failure.
+Use the **Usage Limits** page in CortexKit Settings on a daemon with managed
+settings. The user file is `$XDG_CONFIG_HOME/cortexkit/<module_id>.jsonc`, normally
+`~/.config/cortexkit/insula.jsonc` (on Windows, `%APPDATA%\cortexkit\insula.jsonc`).
+On startup, if only `ck-quota.jsonc` exists, the module copies its exact contents
+to the new file and renames the old file to `ck-quota.jsonc.migrated`. If both
+files exist, it leaves them alone and uses only the new location going forward.
+
+Settings apply without a restart. Automatic saved resets are off until a usable
+config applies; a refused managed view returns the module to defaults with
+resets off. On an older daemon, insula reads the user file every five seconds.
+A missing file applies defaults, and a file that cannot be read or parsed
+disarms automatic resets while keeping other last good values. `health.check`
+reports the effective policy, source, last successful apply, and any current
+settings error under `quotaConfig`.
 Example Codex configuration:
 
 ```jsonc

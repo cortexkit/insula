@@ -1,0 +1,479 @@
+//! Declaration, review and delivery for the quota module's user settings.
+
+use std::{collections::BTreeSet, sync::OnceLock, time::Duration};
+
+use quota_core::config::{LiveQuotaConfig, QuotaConfig};
+use serde::Serialize;
+use serde_json::{json, Value};
+use subc_config::{
+    ApplyKind, FieldChange, Layer, LayerValue, RecordedValue, Refusal, Schema, ValidationContext,
+};
+use subc_protocol::{
+    config::{
+        ConfigAppliedReply, ConfigAppliedRequest, ConfigApplyResult, ConfigChanged,
+        ConfigDeclareReply, ConfigDeclareRequest, ConfigGetReply, ConfigGetRequest,
+        ConfigReviewRefusal, ConfigReviewReply, ConfigReviewRequest, ConfigStatus, ConfigView,
+        CONFIG_REVIEW_OP,
+    },
+    ErrorBody, Frame, FrameType,
+};
+use tokio::{sync::mpsc, time::Instant};
+
+use crate::{control_flags, parse_quota_config, send, ModuleError};
+
+const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
+
+fn leaf(mut shape: Value, title: &str, description: &str) -> Value {
+    shape["title"] = json!(title);
+    shape["description"] = json!(description);
+    shape["x-ck-apply"] = json!("live");
+    shape["x-ck-layers"] = json!(["user"]);
+    if shape.get("default").is_none() {
+        shape["x-ck-required"] = json!(false);
+    }
+    shape
+}
+
+fn object(title: &str, description: &str, properties: Value) -> Value {
+    json!({
+        "type": "object", "title": title, "description": description,
+        "unevaluatedProperties": false, "properties": properties,
+    })
+}
+
+fn schema_document() -> Value {
+    let seconds = || json!({"type":"integer", "minimum":0, "default":0});
+    let string = || json!({"type":"string"});
+    let mut root = object(
+        "Usage Limits",
+        "Settings for provider usage and limits",
+        json!({
+            "codex": object("Codex", "Codex saved reset policy", json!({
+                "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
+                    "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit."),
+                "redeem_on_account_wall_min_reset_secs": leaf(seconds(), "Use a reset on a limited account",
+                    "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled."),
+            })),
+            "muse": object("Meta Muse", "Meta team selection", json!({
+                "team_id": leaf(string(), "Team ID", "Select a team only when more than one Meta team matches."),
+            })),
+            "litellm": object("LiteLLM", "LiteLLM proxy selection", json!({
+                "base_url": leaf(string(), "Proxy URL", "Base URL of the LiteLLM proxy for this host."),
+            })),
+        }),
+    );
+    root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    root
+}
+
+fn schema() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| Schema::new(schema_document()).expect("quota settings schema is valid"))
+}
+
+struct Invalid {
+    path: String,
+    reason: &'static str,
+}
+
+impl Invalid {
+    fn document(reason: &'static str) -> Self {
+        Self {
+            path: String::new(),
+            reason,
+        }
+    }
+
+    fn reason_without_input(&self) -> String {
+        // An undeclared key in a submitted document could itself be sensitive.
+        match self.path.as_str() {
+            "/codex"
+            | "/muse"
+            | "/litellm"
+            | "/codex/auto_use_resets"
+            | "/codex/redeem_on_account_wall_min_reset_secs"
+            | "/muse/team_id"
+            | "/litellm/base_url" => format!("{}: {}", self.path, self.reason),
+            _ => self.reason.to_owned(),
+        }
+    }
+}
+
+impl From<Refusal> for Invalid {
+    fn from(error: Refusal) -> Self {
+        Self {
+            path: error.path,
+            reason: "settings do not match the declared schema",
+        }
+    }
+}
+
+fn parse_effective(document: &Value) -> Result<QuotaConfig, Invalid> {
+    // Schema validation runs first: the legacy parser intentionally tolerates
+    // several bad field shapes in files read without the gate.
+    parse_quota_config(&document.to_string())
+        .map_err(|_| Invalid::document("settings could not be decoded"))
+}
+
+fn parse_view(module: &str, view: &ConfigView) -> Result<QuotaConfig, Invalid> {
+    if view.project_id.is_some()
+        || !matches!(
+            view.status,
+            ConfigStatus::Active | ConfigStatus::Pending | ConfigStatus::Unstamped
+        )
+        || view
+            .layers
+            .iter()
+            .any(|layer| layer.layer.known_layer().is_none())
+    {
+        return Err(Invalid::document("config.get returned an unusable view"));
+    }
+    schema().validate_layer(
+        Layer::User,
+        &view.effective,
+        &ValidationContext::new(module, None),
+    )?;
+    parse_effective(&view.effective)
+}
+
+fn review(module: &str, request: &ConfigReviewRequest) -> ConfigReviewReply {
+    match review_fields(module, request) {
+        Ok(fields) => ConfigReviewReply::new(fields, vec![]),
+        Err(error) => ConfigReviewReply::new(
+            vec![],
+            vec![ConfigReviewRefusal::new(
+                "value_invalid",
+                vec![error.path],
+                vec![error.reason.to_owned()],
+            )],
+        ),
+    }
+}
+
+fn review_fields(module: &str, request: &ConfigReviewRequest) -> Result<Vec<FieldChange>, Invalid> {
+    let mut layers = Vec::new();
+    for snapshot in &request.layers {
+        if snapshot.module_id != module
+            || snapshot.project_id.is_some()
+            || snapshot.workspace_id.is_some()
+            || snapshot.layer.known_layer() != Some(Layer::User)
+        {
+            return Err(Invalid::document(
+                "settings must be an unscoped user layer for this module",
+            ));
+        }
+        let Some(bytes) = &snapshot.bytes else {
+            continue;
+        };
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Invalid::document("settings are not UTF-8"))?;
+        let json = subc_jsonc::jsonc_to_json(text)
+            .map_err(|_| Invalid::document("settings are not valid JSONC"))?;
+        let document = serde_json::from_str(&json)
+            .map_err(|_| Invalid::document("settings are not a valid JSON document"))?;
+        layers.push(LayerValue::new(Layer::User, document));
+    }
+    let tuple = schema().review_tuple(&layers, &ValidationContext::new(module, None))?;
+    parse_effective(&tuple.effective)?;
+
+    let base = request.base.as_ref();
+    let old = base.map_or(&Value::Null, |base| &base.effective);
+    let mut paths = BTreeSet::new();
+    for document in [old, &tuple.effective] {
+        leaf_paths(document, "", &mut paths);
+    }
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let old_value = old.pointer(&path);
+            let new_value = tuple.effective.pointer(&path);
+            let old_source = base
+                .and_then(|base| base.sources.get(&path))
+                .copied()
+                .unwrap_or(Layer::Default);
+            let new_source = tuple.sources.get(&path).copied().unwrap_or(Layer::Default);
+            if old_value == new_value && old_source == new_source {
+                return None;
+            }
+            let mut field = FieldChange::new(
+                module,
+                path,
+                RecordedValue::new(old_value.cloned().unwrap_or(Value::Null)),
+                RecordedValue::new(new_value.cloned().unwrap_or(Value::Null)),
+                ApplyKind::Live,
+            );
+            field.old_source = old_source;
+            field.new_source = new_source;
+            Some(field)
+        })
+        .collect())
+}
+
+fn leaf_paths(value: &Value, parent: &str, paths: &mut BTreeSet<String>) {
+    if let Some(fields) = value.as_object() {
+        for (key, value) in fields {
+            let key = key.replace('~', "~0").replace('/', "~1");
+            leaf_paths(value, &format!("{parent}/{key}"), paths);
+        }
+    } else if !parent.is_empty() {
+        paths.insert(parent.to_owned());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Call {
+    Declare,
+    Get,
+    Applied,
+}
+
+struct InFlight {
+    call: Call,
+    corr: u64,
+    deadline: Instant,
+}
+
+/// A single outstanding settings call. Change hints coalesce while one is in
+/// flight so old get replies cannot overwrite settings from newer calls.
+pub(super) struct Delivery {
+    module: String,
+    live: LiveQuotaConfig,
+    ver: u8,
+    next_corr: u64,
+    in_flight: Option<InFlight>,
+    refresh_needed: bool,
+    last_outcome: Option<ConfigAppliedRequest>,
+}
+
+impl Delivery {
+    pub(super) fn new(module: &str, live: LiveQuotaConfig, ver: u8) -> Self {
+        Self {
+            module: module.to_owned(),
+            live,
+            ver,
+            // Claims count up from 2; settings count down and cannot reuse a
+            // claim's correlation, including when a late reply arrives.
+            next_corr: u64::MAX,
+            in_flight: None,
+            refresh_needed: false,
+            last_outcome: None,
+        }
+    }
+
+    pub(super) async fn declare(
+        &mut self,
+        user_file: &str,
+        writer: &mpsc::Sender<Frame>,
+    ) -> Result<(), ModuleError> {
+        self.request(
+            Call::Declare,
+            &ConfigDeclareRequest::new(schema_document(), user_file, vec![]),
+            writer,
+        )
+        .await
+    }
+
+    async fn request(
+        &mut self,
+        call: Call,
+        body: &impl Serialize,
+        writer: &mpsc::Sender<Frame>,
+    ) -> Result<(), ModuleError> {
+        let corr = self.next_corr;
+        self.next_corr -= 1;
+        let frame = self.frame(FrameType::Request, corr, self.ver, body)?;
+        let deadline = Instant::now() + CONTROL_DEADLINE;
+        tokio::time::timeout_at(deadline, send(writer, frame))
+            .await
+            .map_err(|_| ModuleError::Message("config request writer timed out".into()))??;
+        self.in_flight = Some(InFlight {
+            call,
+            corr,
+            deadline,
+        });
+        Ok(())
+    }
+
+    fn frame(
+        &self,
+        ty: FrameType,
+        corr: u64,
+        ver: u8,
+        body: &impl Serialize,
+    ) -> Result<Frame, ModuleError> {
+        Frame::build_with_version(
+            ver,
+            ty,
+            control_flags(),
+            0,
+            0,
+            corr,
+            serde_json::to_vec(body).map_err(ModuleError::Json)?,
+        )
+        .map_err(|error| ModuleError::Message(error.to_string()))
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.in_flight.as_ref().map(|pending| pending.deadline)
+    }
+
+    pub(super) async fn expire(&mut self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
+        if let Some(pending) = self.in_flight.take() {
+            self.call_failed(pending.call, "request timed out");
+        }
+        self.start_refresh(writer).await
+    }
+
+    fn call_failed(&mut self, call: Call, reason: &str) {
+        let op = match call {
+            Call::Declare => "config.declare",
+            Call::Get => "config.get",
+            Call::Applied => "config.applied",
+        };
+        let reason = format!("{op}: {reason}");
+        eprintln!("{} {reason}", quota_core::LOG_TAG);
+        if !matches!(call, Call::Applied) {
+            self.live.apply_managed(Err(reason));
+            self.last_outcome = None;
+        }
+    }
+
+    async fn start_refresh(&mut self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
+        if self.refresh_needed && self.in_flight.is_none() {
+            self.refresh_needed = false;
+            self.request(Call::Get, &ConfigGetRequest::new(), writer)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn handle(
+        &mut self,
+        frame: &Frame,
+        writer: &mpsc::Sender<Frame>,
+    ) -> Result<bool, ModuleError> {
+        if frame.header.channel != 0 || frame.header.epoch != 0 {
+            return Ok(false);
+        }
+        let consumed = match frame.header.ty {
+            FrameType::Response | FrameType::Error if frame.header.corr > self.next_corr => {
+                if self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|pending| pending.corr == frame.header.corr)
+                {
+                    let call = self
+                        .in_flight
+                        .take()
+                        .expect("matched an outstanding call")
+                        .call;
+                    self.handle_reply(call, frame, writer).await?;
+                }
+                true
+            }
+            FrameType::Push => {
+                if let Ok(hint) = serde_json::from_slice::<ConfigChanged>(&frame.body) {
+                    self.refresh_needed |= hint.project_id.is_none();
+                    true
+                } else {
+                    false
+                }
+            }
+            FrameType::Request
+                if serde_json::from_slice::<Value>(&frame.body)
+                    .is_ok_and(|body| body["op"] == CONFIG_REVIEW_OP) =>
+            {
+                let ver = frame.header.ver;
+                let corr = frame.header.corr;
+                let reply = match serde_json::from_slice::<ConfigReviewRequest>(&frame.body) {
+                    Ok(request) => self.frame(
+                        FrameType::Response,
+                        corr,
+                        ver,
+                        &review(&self.module, &request),
+                    ),
+                    Err(_) => self.frame(
+                        FrameType::Error,
+                        corr,
+                        ver,
+                        &ErrorBody::new("invalid_request", "invalid config.review snapshots"),
+                    ),
+                }?;
+                send(writer, reply).await?;
+                true
+            }
+            _ => false,
+        };
+        self.start_refresh(writer).await?;
+        Ok(consumed)
+    }
+
+    async fn handle_reply(
+        &mut self,
+        call: Call,
+        frame: &Frame,
+        writer: &mpsc::Sender<Frame>,
+    ) -> Result<(), ModuleError> {
+        if frame.header.ty == FrameType::Error {
+            let gated = serde_json::from_slice::<ErrorBody>(&frame.body)
+                .is_ok_and(|error| error.code == subc_protocol::error_codes::CONFIG_GATED);
+            self.call_failed(
+                call,
+                if gated {
+                    "configuration is gated"
+                } else {
+                    "request refused"
+                },
+            );
+            return Ok(());
+        }
+        match call {
+            Call::Declare if serde_json::from_slice::<ConfigDeclareReply>(&frame.body).is_ok() => {
+                self.refresh_needed = true;
+            }
+            Call::Applied if serde_json::from_slice::<ConfigAppliedReply>(&frame.body).is_ok() => {}
+            Call::Get => match serde_json::from_slice::<ConfigGetReply>(&frame.body) {
+                Ok(reply) => {
+                    if let Some(view) = reply.pending.or(reply.active) {
+                        self.receive_view(view, writer).await?;
+                    } else {
+                        self.call_failed(call, "reply did not include a settings view");
+                    }
+                }
+                Err(_) => self.call_failed(call, "invalid reply"),
+            },
+            _ => self.call_failed(call, "invalid reply"),
+        }
+        Ok(())
+    }
+
+    async fn receive_view(
+        &mut self,
+        view: ConfigView,
+        writer: &mpsc::Sender<Frame>,
+    ) -> Result<(), ModuleError> {
+        if let Some(outcome) = self.last_outcome.clone().filter(|previous| {
+            Some(previous.attempt) == view.attempt
+                && previous.generation == view.generation
+                && previous.project_id == view.project_id
+        }) {
+            return self.request(Call::Applied, &outcome, writer).await;
+        }
+
+        let result = parse_view(&self.module, &view).map_err(|error| error.reason_without_input());
+        let (disposition, reasons) = match &result {
+            Ok(_) => (ConfigApplyResult::Ack, vec![]),
+            Err(reason) => (ConfigApplyResult::Nack, vec![reason.clone()]),
+        };
+        self.live.apply_managed(result);
+        self.last_outcome = None;
+        if let Some(attempt) = view.attempt {
+            let mut outcome =
+                ConfigAppliedRequest::new(view.generation, attempt, disposition, reasons);
+            outcome.project_id = view.project_id;
+            self.request(Call::Applied, &outcome, writer).await?;
+            self.last_outcome = Some(outcome);
+        }
+        Ok(())
+    }
+}

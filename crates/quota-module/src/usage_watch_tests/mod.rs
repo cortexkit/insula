@@ -65,6 +65,7 @@ impl Wire {
                     "/nonexistent/usage-watch.json",
                 ))),
                 loop_serve,
+                None,
             )
             .await
         });
