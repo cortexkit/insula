@@ -3,8 +3,8 @@ name: Release
 # Cuts the installable assets `ck setup insula` and `ck upgrade` resolve from
 # GitHub's latest release.
 #
-# THE TAG AND THE CRATE VERSION MUST AGREE, and this workflow refuses to build
-# when they do not. `ck upgrade` verifies an installed binary by running its
+# THE TAG AND THE CRATE VERSION MUST AGREE on a tag push; the workflow refuses
+# to build when they do not. `ck upgrade` verifies an installed binary by running its
 # `--version` and comparing that against the release it just fetched, so a
 # disagreement does not fail once -- it reads as a failed upgrade on every run,
 # forever, for every user who installed that version. That is a permanent,
@@ -14,9 +14,11 @@ on:
   push:
     tags:
       - "v*"
+  # Rehearse all build jobs without creating a GitHub Release.
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   gate:
@@ -38,9 +40,11 @@ jobs:
         run: scripts/release-ci-gate.sh "$GITHUB_SHA"
 
   verify:
-    name: Verify tag matches crate version
+    name: Read crate version and verify release tag
     needs: gate
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -52,20 +56,26 @@ jobs:
       # what `--version` will print -- a grep of Cargo.toml would only agree with
       # the file, and would read nothing at all if the version ever moved to
       # workspace inheritance.
-      - name: Compare tag against the crate version
+      - name: Resolve release version and check tag on push
+        id: version
         working-directory: insula
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
           crate=$(cargo metadata --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="quota-module"))')
-          echo "tag: ${tag}   crate: ${crate}"
-          if [ "$tag" != "$crate" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match crate version ${crate}."
-            echo "::error::ck upgrade compares the binary's --version against the release tag;"
-            echo "::error::shipping this would read as a failed upgrade for every user, permanently."
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            echo "tag: ${tag}   crate: ${crate}"
+            if [ "$tag" != "$crate" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match crate version ${crate}."
+              echo "::error::ck upgrade compares the binary's --version against the release tag;"
+              echo "::error::shipping this would read as a failed upgrade for every user, permanently."
+              exit 1
+            fi
+          else
+            echo "Rehearsal: skipping tag comparison; using crate version ${crate}."
           fi
+          printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.asset }}
@@ -87,9 +97,13 @@ jobs:
           - asset: ck-insula-linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+            zigbuild_sha256: c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373
           - asset: ck-insula-linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            zig_sha256: 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f
+            zigbuild_sha256: 5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429
           - asset: ck-insula-windows-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
@@ -114,7 +128,40 @@ jobs:
       - name: Test natively
         run: cargo test --locked --workspace --all-targets --target ${{ matrix.target }}
 
+      - name: Install Zig and cargo-zigbuild
+        if: runner.os == 'Linux'
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          ZIG_VERSION: '0.15.2'
+          CARGO_ZIGBUILD_VERSION: '0.23.0'
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          zig="zig-${RUST_TARGET%%-*}-linux-$ZIG_VERSION"
+          zigbuild="cargo-zigbuild-$RUST_TARGET"
+          curl --fail --silent --show-error --location --retry 3 -o "$zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 -o "$zigbuild.tar.xz" \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/$zigbuild.tar.xz"
+          sha256sum --check <<EOF
+          $ZIG_SHA256  $zig.tar.xz
+          $CARGO_ZIGBUILD_SHA256  $zigbuild.tar.xz
+          EOF
+          tar -xJf "$zig.tar.xz"
+          tar -xJf "$zigbuild.tar.xz"
+          printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
+
+      - name: Build Linux release binary and verify glibc floor
+        if: runner.os == 'Linux'
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          cargo zigbuild --locked --release -p quota-module --bin ck-insula --target "$RUST_TARGET.2.28"
+          python3 scripts/check-glibc-floor.py "target/$RUST_TARGET/release/ck-insula"
+
       - name: Build release binary
+        if: runner.os != 'Linux'
         run: cargo build --locked --release -p quota-module --target ${{ matrix.target }}
 
       # RUN THE BINARY, DO NOT ASSUME IT RUNS. An asset that cannot execute on
@@ -128,13 +175,15 @@ jobs:
       # it by hand.
       - name: Verify the binary self-reports its version
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/ck-insula"
           [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
           reported=$("$bin" --version)
           echo "reported: ${reported}"
-          expected="ck-insula ${GITHUB_REF_NAME#v}"
+          expected="ck-insula ${RELEASE_VERSION}"
           if [ "$reported" != "$expected" ]; then
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
@@ -238,8 +287,11 @@ jobs:
 
   publish:
     name: Publish release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [gate, verify, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
