@@ -2018,8 +2018,8 @@ fn launch_nonce_source_wire(
 /// The plain name the apps show for this module.
 const DISPLAY_NAME: &str = "Usage Limits";
 
-/// The project's name, as this repository writes it.
-const MODULE_NAME: &str = "insula";
+/// The project's name, capitalised like the other modules' names on the Settings page.
+const MODULE_NAME: &str = "Insula";
 
 fn manifest(
     module_id: &str,
@@ -2478,7 +2478,7 @@ mod tests {
     fn manifest_declares_the_apps_display_name() {
         let manifest = manifest(DEFAULT_MODULE_ID, None);
         assert_eq!(manifest.display_name.as_deref(), Some("Usage Limits"));
-        assert_eq!(manifest.module_name.as_deref(), Some("insula"));
+        assert_eq!(manifest.module_name.as_deref(), Some("Insula"));
     }
 
     #[test]
