@@ -38,6 +38,19 @@ The dry run makes every preflight check and runs the public-core floor test,
 but changes no versions, commits, branches, tags or releases. Notes must already
 be committed: an untracked notes file is a dirty checkout, not a dry-run waiver.
 
+## Rehearse the release workflow
+
+Once the commit on `master` has passed push CI, run:
+
+```sh
+gh workflow run release.yml --ref master
+```
+
+The rehearsal runs the native tests, builds and checks all five targets, and
+uploads the ZIPs and checksum sidecars as workflow artifacts. It checks each
+binary's `--version` against the crate version, without requiring a release tag.
+It does not create a tag or publish a GitHub Release.
+
 ## What the command does
 
 - Fetches `origin/master` and tags; refuses a dirty checkout, a branch other than
