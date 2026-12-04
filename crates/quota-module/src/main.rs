@@ -2018,6 +2018,9 @@ fn launch_nonce_source_wire(
 /// The plain name the apps show for this module.
 const DISPLAY_NAME: &str = "Usage Limits";
 
+/// The project's name, as this repository writes it.
+const MODULE_NAME: &str = "insula";
+
 fn manifest(
     module_id: &str,
     launch_nonce_source: Option<subc_os::LaunchNonceSource>,
@@ -2070,6 +2073,9 @@ fn manifest(
         // agreed list of plain module names; the module id stays `insula`.
         .display_name(Some(DISPLAY_NAME.to_string()))
         .expect("the constant display name passes the protocol's validator")
+        // The project's own name, shown under the plain name on the Settings page.
+        .module_name(Some(MODULE_NAME.to_string()))
+        .expect("the constant module name passes the protocol's validator")
     .provides(
         vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -2472,6 +2478,7 @@ mod tests {
     fn manifest_declares_the_apps_display_name() {
         let manifest = manifest(DEFAULT_MODULE_ID, None);
         assert_eq!(manifest.display_name.as_deref(), Some("Usage Limits"));
+        assert_eq!(manifest.module_name.as_deref(), Some("insula"));
     }
 
     #[test]

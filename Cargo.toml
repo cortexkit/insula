@@ -11,7 +11,7 @@ members = ["crates/quota-core", "crates/quota-module"]
 # wire; subc-daemon is dev-only for the in-process skeleton test. The TS
 # @cortexkit/subc-client consumer transport is owned by subc, NOT built here.
 [workspace.dependencies]
-subc-protocol = "0.39.0"
+subc-protocol = "0.39.3"
 subc-transport = "0.19.0"
 subc-daemon = "0.56.3"
 subc-jsonc = "0.1"
