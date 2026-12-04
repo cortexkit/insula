@@ -383,7 +383,6 @@ async fn run(
     config: ModuleConfig,
     registration: Option<RegistrationChannel>,
 ) -> Result<(), ModuleError> {
-    dev_local_saved_resets();
     let path = quota_config_path(&config.module_id);
     if let Some(path) = &path {
         if let Err(error) = settings_file::migrate(path) {
@@ -896,13 +895,7 @@ async fn handle_control_request(
                     .and_then(|peer| peer.operator_app);
             let phone_allowed =
                 saved_reset_caller_allowed(principal.as_ref(), Some(identity.harness.as_str()))
-                    || operator_app_admission(operator_app.as_ref(), scope.is_some())
-                    || dev_local_admission(
-                        dev_local_saved_resets(),
-                        principal.as_ref(),
-                        identity.harness.as_str(),
-                        scope.is_some(),
-                    );
+                    || operator_app_admission(operator_app.as_ref(), scope.is_some());
             let mut phones = serve
                 .phone_reset_writers
                 .lock()
@@ -1263,10 +1256,6 @@ fn health_report(
         "vaultHandleState": snapshot
             .vault_handle_state
             .map(quota_core::vault_handles::VaultHandleState::as_str),
-        // Whether any local program running as this user may spend saved
-        // resets (the development bypass). Always false in release builds,
-        // which don't compile it; published so an operator can confirm it's off.
-        "devLocalSavedResets": dev_local_saved_resets(),
         "lastTickAgeSecs": snapshot.last_tick_age.map(|d| d.as_secs()),
         "refresherStalled": snapshot.refresher_stalled,
         // How long since ANY fetch last succeeded, and whether that has gone on
@@ -1742,58 +1731,6 @@ fn operator_app_admission(
     scoped: bool,
 ) -> bool {
     operator_app.is_some() && !scoped
-}
-
-/// Set to `1` in insula's module environment to let any local route that
-/// carries no agent scope use saved resets, as the desktop app's development
-/// build does today. Read only by builds with the `dev-local-saved-resets`
-/// cargo feature, which is off by default, so published release builds never
-/// look at it.
-#[cfg_attr(not(feature = "dev-local-saved-resets"), allow(dead_code))]
-pub(crate) const DEV_LOCAL_SAVED_RESETS_ENV: &str = "CK_INSULA_DEV_LOCAL_SAVED_RESETS";
-
-/// Whether the development bypass is on, read once per process. Always false
-/// in a build without the `dev-local-saved-resets` feature.
-fn dev_local_saved_resets() -> bool {
-    #[cfg(feature = "dev-local-saved-resets")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = std::env::var(DEV_LOCAL_SAVED_RESETS_ENV).is_ok_and(|value| value == "1");
-            if on {
-                eprintln!(
-                    "{LOG_TAG} warning: {DEV_LOCAL_SAVED_RESETS_ENV}=1, so any local program \
-                     running as this user may spend saved resets (development only)"
-                );
-            }
-            on
-        })
-    }
-    #[cfg(not(feature = "dev-local-saved-resets"))]
-    {
-        false
-    }
-}
-
-/// A development bypass for the desktop app before the daemon can confirm
-/// it: a `direct` route with no agent scope may use saved resets.
-///
-/// It is off unless the environment variable is set, because a `direct` route
-/// can be opened by any program running as the user. The agent-scope refusal
-/// still keeps a scoped agent call out. Harnesses beginning with `fed-` are
-/// calls from other computers and are never admitted here; the phone is
-/// admitted only by `saved_reset_caller_allowed`. The 30-minute per-account spend bound applies as for
-/// every caller.
-fn dev_local_admission(
-    enabled: bool,
-    principal: Option<&subc_protocol::Principal>,
-    harness: &str,
-    scoped: bool,
-) -> bool {
-    enabled
-        && matches!(principal, Some(subc_protocol::Principal::Direct))
-        && !scoped
-        && !harness.starts_with("fed-")
 }
 
 fn valid_reset_request_id(id: &str) -> bool {
@@ -3931,7 +3868,6 @@ mod tests {
             "retainedVaultSnapshotAgeSecs",
             "vaultMappingWarning",
             "vaultHandleState",
-            "devLocalSavedResets",
             "lastTickAgeSecs",
             "fetchBlackout",
             "lastFetchSuccessAgeSecs",
@@ -4067,60 +4003,6 @@ mod tests {
         .unwrap();
         assert!(operator_app_admission(Some(&stamp), false));
         assert!(!operator_app_admission(Some(&stamp), true));
-    }
-
-    /// A build without `dev-local-saved-resets` (every published release) must
-    /// not read the variable, even when it is set to 1.
-    #[cfg(not(feature = "dev-local-saved-resets"))]
-    #[test]
-    fn the_dev_saved_reset_bypass_is_never_on_in_a_build_without_its_feature() {
-        std::env::set_var(DEV_LOCAL_SAVED_RESETS_ENV, "1");
-        let on = dev_local_saved_resets();
-        std::env::remove_var(DEV_LOCAL_SAVED_RESETS_ENV);
-        assert!(!on);
-    }
-
-    /// The development bypass admits only an unscoped `direct` route, and only
-    /// when it is switched on.
-    #[test]
-    fn the_dev_saved_reset_bypass_admits_only_unscoped_direct_routes_when_on() {
-        use subc_protocol::Principal;
-        let direct = Principal::Direct;
-        assert!(dev_local_admission(
-            true,
-            Some(&direct),
-            "alfonso-desktop",
-            false
-        ));
-        assert!(!dev_local_admission(
-            false,
-            Some(&direct),
-            "alfonso-desktop",
-            false
-        ));
-        assert!(!dev_local_admission(
-            true,
-            Some(&direct),
-            "alfonso-desktop",
-            true
-        ));
-        assert!(!dev_local_admission(
-            true,
-            Some(&direct),
-            "fed-mac:fp",
-            false
-        ));
-        assert!(!dev_local_admission(
-            true,
-            Some(&Principal::Unverified),
-            "x",
-            false
-        ));
-        assert!(!dev_local_admission(true, None, "x", false));
-        let other = Principal::Reserved {
-            module_id: "other".to_string(),
-        };
-        assert!(!dev_local_admission(true, Some(&other), "x", false));
     }
 
     /// A bind whose scope stamp carries a `flow_id` is acked, not refused.
