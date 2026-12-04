@@ -80,6 +80,11 @@ The macOS build is signed with the Developer ID and notarized before
 checksumming. Every target also runs its built binary's `--version` on its
 runner.
 
+Linux x64 and arm64 release binaries target `GLIBC_2.28`, matching the core's
+Linux floor. After the native tests, CI builds with `cargo zigbuild` using
+checksum-pinned Zig and cargo-zigbuild. Before packaging, `readelf` must confirm
+that no glibc version requirement, including a weak one, exceeds the floor.
+
 A pre-tag failure publishes no tag or release. A failure after a bump may leave
 the bump dirty or committed locally, and a failed train leaves its branch for
 inspection. Inspect that state before deciding how to recover; the command does
