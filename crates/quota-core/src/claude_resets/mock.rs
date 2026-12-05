@@ -87,7 +87,6 @@ impl MockAnthropic {
             Arc::clone(&usage),
             Arc::clone(&profiles),
         );
-        let redeem_path = format!("/api/organizations/{ORGANIZATION}/reset_rate_limits");
         let task = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -108,7 +107,11 @@ impl MockAnthropic {
                             .to_string(),
                         )
                     }
-                    ("POST", path) if path == redeem_path => {
+                    // Any organization: tests assert which one the request named.
+                    ("POST", path)
+                        if path.starts_with("/api/organizations/")
+                            && path.ends_with("/reset_rate_limits") =>
+                    {
                         served_redeems.lock().unwrap().push(request.clone());
                         served_reply.lock().unwrap().clone()
                     }
@@ -154,11 +157,12 @@ impl MockAnthropic {
     }
 }
 
-/// A vault serving one Claude OAuth credential for [`ACCOUNT`], recording the
-/// auth failures reported against it.
+/// A vault serving one Claude OAuth credential for [`ACCOUNT`] (or for
+/// `account_id` when set), recording the auth failures reported against it.
 #[derive(Default)]
 pub struct MockSource {
     pub reports: Mutex<Vec<(u16, u64)>>,
+    pub account_id: Option<String>,
 }
 
 #[async_trait]
@@ -172,7 +176,11 @@ impl CredentialSource for MockSource {
             payload: BEARER.as_bytes().to_vec(),
             expires_at_ms: None,
             record_version: RECORD_VERSION,
-            account_id: Some(ACCOUNT.to_string()),
+            account_id: Some(
+                self.account_id
+                    .clone()
+                    .unwrap_or_else(|| ACCOUNT.to_string()),
+            ),
             project_id: None,
             email: Some("claude@example.com".to_string()),
             org_name: None,

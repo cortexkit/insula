@@ -579,6 +579,17 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
         // Scoped per provider because one person legitimately holds the same email
         // across products (beatricelau0414@ is a live codex AND claude account
         // here), so a fleet-wide uniqueness rule would fire on the normal case.
+        //
+        // One Claude login in several organizations is several accounts,
+        // `<account uuid>:<organization uuid>`, all showing the login's email.
+        // Those rows share a login, so they are compared by it.
+        fn login<'a>(provider: &str, account: &'a str) -> &'a str {
+            if provider == "claude" {
+                account.split_once(':').map_or(account, |(login, _)| login)
+            } else {
+                account
+            }
+        }
         let mut seen_emails: BTreeMap<&str, &str> = BTreeMap::new();
         for sibling in siblings.iter() {
             let (Some(account), Some(email)) = (
@@ -591,10 +602,12 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
                 continue;
             };
             match seen_emails.get(email) {
-                Some(first) if *first != account => report.findings.push(format!(
-                    "{provider}: accounts {first} and {account} both display \
+                Some(first) if login(provider, first) != login(provider, account) => {
+                    report.findings.push(format!(
+                        "{provider}: accounts {first} and {account} both display \
                      {email} -- one account's identity is attached to another's usage"
-                )),
+                    ))
+                }
                 _ => {
                     seen_emails.insert(email, account);
                 }
@@ -2117,6 +2130,53 @@ mod tests {
             "{:?}",
             report.findings
         );
+    }
+
+    /// One Claude login in two organizations is two accounts,
+    /// `<login>:<organization>`, both showing the login's email: not a finding.
+    /// Two different logins showing one email still are, as is the same
+    /// colon shape on a provider other than Claude.
+    #[test]
+    fn organizations_of_one_claude_login_may_share_its_email() {
+        let info = Some(cortexkit_provider_usage::AccountInfo {
+            email: Some("someone@example.test".into()),
+            org_name: None,
+            plan_type: None,
+            subscription_renews_at: None,
+            subscription_ends_at: None,
+        });
+        let entry = |provider: &str, account: &str| {
+            let mut entry = labelled(provider, account);
+            entry.account_info = info.clone();
+            entry
+        };
+
+        let same_login = check_entries(
+            &[
+                entry("claude", "login-1:org-1"),
+                entry("claude", "login-1:org-2"),
+            ],
+            at(FIXTURE_NOW),
+        );
+        assert_eq!(same_login.findings, Vec::<String>::new());
+
+        let other_login = check_entries(
+            &[
+                entry("claude", "login-1:org-1"),
+                entry("claude", "login-2:org-1"),
+            ],
+            at(FIXTURE_NOW),
+        );
+        assert_eq!(other_login.findings.len(), 1, "{:?}", other_login.findings);
+
+        let not_claude = check_entries(
+            &[
+                entry("codex", "login-1:org-1"),
+                entry("codex", "login-1:org-2"),
+            ],
+            at(FIXTURE_NOW),
+        );
+        assert_eq!(not_claude.findings.len(), 1, "{:?}", not_claude.findings);
     }
 
     /// One person's email across DIFFERENT providers is not a finding.

@@ -212,10 +212,18 @@ struct Fixture {
 
 impl Fixture {
     async fn new(block: Value) -> Self {
+        Self::for_account(block, None).await
+    }
+
+    /// As `new`, with the vault serving `account_id` instead of [`ACCOUNT`].
+    async fn for_account(block: Value, account_id: Option<&str>) -> Self {
         let temp = crate::tests::ResetTempDir::with_prefix("ck-claude-reset", "journal");
         let journal = temp.path().join("redemptions.json");
         let server = MockAnthropic::start(mock::usage_body(block)).await;
-        let source = Arc::new(MockSource::default());
+        let source = Arc::new(MockSource {
+            account_id: account_id.map(str::to_string),
+            ..MockSource::default()
+        });
         let provider = Self::provider(&server, &source, &journal).await;
         Self {
             server,
@@ -275,6 +283,63 @@ fn two_session_grants() -> Value {
         ],
         None,
     )
+}
+
+/// A login with several organizations has one account id per organization,
+/// `<account uuid>:<organization uuid>`, and one OAuth token for all of them.
+/// The profile names only one organization, so the spend must address the
+/// one in the account id, without asking the profile.
+#[tokio::test]
+async fn a_per_organization_account_spends_under_its_own_organization() {
+    const OTHER_ORG: &str = "00000000-0000-4000-8000-0000000000c3";
+    let account = format!("00000000-0000-4000-8000-0000000000b2:{OTHER_ORG}");
+    let fixture = Fixture::for_account(two_session_grants(), Some(&account)).await;
+    let result = fixture
+        .provider
+        .use_saved_reset(&handle(), &account, "phone-request-0001", Some("session"))
+        .await;
+    assert_eq!(
+        result.result.map(|(outcome, _)| outcome),
+        Ok(ConsumeOutcome::Reset)
+    );
+    let redeems = fixture.server.redeems();
+    assert_eq!(redeems.len(), 1);
+    assert!(
+        redeems[0].starts_with(&format!(
+            "POST /api/organizations/{OTHER_ORG}/reset_rate_limits "
+        )),
+        "{}",
+        redeems[0]
+    );
+    assert_eq!(fixture.server.profile_reads(), 0);
+}
+
+/// An account id with a colon that is not two uuids names no usable
+/// organization; the spend stops before any request rather than falling back
+/// to the profile's organization, which may be a different one.
+#[tokio::test]
+async fn a_malformed_per_organization_account_spends_nothing() {
+    for account in [
+        "00000000-0000-4000-8000-0000000000b2:not-an-organization",
+        "not-an-account:00000000-0000-4000-8000-0000000000c3",
+        "00000000-0000-4000-8000-0000000000b2:{00000000-0000-4000-8000-0000000000c3}",
+    ] {
+        let fixture = Fixture::for_account(two_session_grants(), Some(account)).await;
+        let result = fixture
+            .provider
+            .use_saved_reset(&handle(), account, "phone-request-0001", Some("session"))
+            .await;
+        assert!(
+            matches!(
+                result.result,
+                Err(crate::codex_resets::SavedResetError::ProviderUnavailable(_))
+            ),
+            "{account}"
+        );
+        assert!(!result.consume_attempted, "{account}");
+        assert!(fixture.server.redeems().is_empty(), "{account}");
+        assert_eq!(fixture.server.profile_reads(), 0, "{account}");
+    }
 }
 
 #[tokio::test]

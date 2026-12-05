@@ -915,6 +915,29 @@ fn canonical_account_id(account_id: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The organization a Claude account id names, if it names one.
+///
+/// The vault writes a per-organization Claude login's `account_id` as
+/// `<account uuid>:<organization uuid>`; a login with one organization keeps
+/// the bare account uuid and names none (`Ok(None)`). The OAuth token is the
+/// same for every organization of a login, so a spend must address the
+/// organization in the account id: the profile names only one of them. An id
+/// with a colon that isn't exactly two uuids is an error rather than `None`,
+/// so a malformed id never falls back to the profile's organization.
+fn organization_in_account(account_id: &str) -> Result<Option<&str>, &'static str> {
+    let Some((account, organization)) = account_id.split_once(':') else {
+        return Ok(None);
+    };
+    // `Uuid::parse_str` also accepts the 32-digit, braced and `urn:uuid:`
+    // spellings; only the hyphenated 36-character form belongs in a URL path.
+    let is_uuid = |part: &str| part.len() == 36 && uuid::Uuid::parse_str(part).is_ok();
+    if is_uuid(account) && is_uuid(organization) {
+        Ok(Some(organization))
+    } else {
+        Err("account id names no valid organization")
+    }
+}
+
 fn usage_request(url: &str, bearer: &str, user_agent: &str) -> JsonRequest {
     JsonRequest::get(url)
         .timeout(REQUEST_TIMEOUT)
@@ -1542,7 +1565,12 @@ impl AnthropicProvider {
                 "credential unreadable".into(),
             ));
         };
-        let organization = match self.organization(handle_id, account_id, &bearer).await {
+        let organization = match organization_in_account(account_id) {
+            Ok(Some(organization)) => Ok(organization.to_string()),
+            Ok(None) => self.organization(handle_id, account_id, &bearer).await,
+            Err(reason) => Err(reason),
+        };
+        let organization = match organization {
             Ok(organization) => organization,
             Err(reason) => {
                 return SavedResetResult::before_post(SavedResetError::ProviderUnavailable(
