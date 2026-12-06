@@ -40,7 +40,12 @@ impl ResetTransport for Transport {
         let expiry = (Utc::now() + chrono::Duration::days(20)).to_rfc3339();
         Ok(CreditsHttpResponse { body: serde_json::to_vec(&serde_json::json!({"credits":[{"id":"synthetic-credit","status":"available","expires_at":expiry}],"available_count":1})).unwrap(), date_header: None })
     }
-    async fn consume(&self, _: &ResetRequest, _: &str) -> Result<Vec<u8>, FetchError> {
+    async fn consume(
+        &self,
+        _: &ResetRequest,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Vec<u8>, FetchError> {
         self.posts.fetch_add(1, Ordering::SeqCst);
         Err(FetchError::Upstream("unexpected consume POST".into()))
     }

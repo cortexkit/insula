@@ -5765,6 +5765,7 @@ fn reset_tick_input(now: chrono::DateTime<Utc>, facts: UsageFacts) -> ResetTickI
         armed: true,
         now,
         earliest_expiry: Some(now + chrono::Duration::minutes(5)),
+        credit_id: None,
         auto_use_resets_secs: 10 * 60,
         account_wall_min_reset_secs: 0,
         account_wall_redemption_lift: None,
@@ -5903,6 +5904,7 @@ impl ResetTransport for MockResetTransport {
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        _credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError> {
         if let Some(path) = &self.journal_path {
             let records: Vec<crate::codex_resets::RedemptionRecord> =
@@ -6136,7 +6138,8 @@ fn write_owner_only_test_file(path: &std::path::Path, body: &[u8]) {
 /// FOUND FROM LIVE STATE, not by reading: both production Codex accounts ran out
 /// of credits, and the wire showed `usedPercent 82.0` with `rawUsedPercent`
 /// absent -- correct, and the first time that transition had ever been observed.
-/// Mutating `reset_trigger_expiry` to yield an expiry anyway reddened NOTHING.
+/// Before this test, forcing the trigger to select a credit anyway did not make
+/// any test fail.
 ///
 /// The consequence of losing this guard is the worst this module can produce: an
 /// account at 82% publishing `usedPercent: 0` while holding nothing that could
@@ -8919,7 +8922,8 @@ fn f3_trigger_uses_earliest_credit_outside_the_safety_margin() {
         .as_bytes(),
     )
     .unwrap();
-    let mixed_expiry = crate::codex::reset_trigger_expiry(&mixed, now);
+    let mixed_expiry =
+        crate::codex::reset_trigger_credit(&mixed, now).map(|credit| credit.expires_at);
     let mixed_trigger = evaluate_trigger(&TriggerInput {
         armed: mixed_expiry.is_some(),
         now,
@@ -8946,7 +8950,8 @@ fn f3_trigger_uses_earliest_credit_outside_the_safety_margin() {
         .as_bytes(),
     )
     .unwrap();
-    let near_expiry = crate::codex::reset_trigger_expiry(&near, now);
+    let near_expiry =
+        crate::codex::reset_trigger_credit(&near, now).map(|credit| credit.expires_at);
     assert!(
         evaluate_trigger(&TriggerInput {
             armed: near_expiry.is_some(),
@@ -13877,6 +13882,117 @@ fn live_config_codex_home(
         .as_bytes(),
     );
     codex_home
+}
+
+#[tokio::test]
+async fn codex_resets_automatic_consume_names_earliest_credit() {
+    let (body, _) = automatic_consume_with_two_credits().await;
+    assert_eq!(body["credit_id"], "credit-early", "consume body: {body}");
+}
+
+#[tokio::test]
+async fn codex_resets_automatic_consume_leaves_later_credit() {
+    let (_, remaining) = automatic_consume_with_two_credits().await;
+    assert_eq!(remaining, ["credit-late"], "remaining credit after consume");
+}
+
+async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'static str>) {
+    let temp = ResetTempDir::new("automatic-credit-id");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let now = Utc::now();
+        let mut credits = vec![
+            ("credit-late", now + chrono::Duration::days(2)),
+            ("credit-early", now + chrono::Duration::minutes(30)),
+        ];
+        let mut consume_body = None;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = crate::loopback::read_request(&mut stream).await;
+            let route = request.split_whitespace().take(2).collect::<Vec<_>>();
+            let body = match route.as_slice() {
+                ["GET", "/backend-api/wham/usage"] => serde_json::json!({
+                    "rate_limit": {
+                        "limit_reached": false,
+                        "primary_window": {
+                            "used_percent": 50.0,
+                            "reset_at": (now + chrono::Duration::days(3)).timestamp(),
+                            "limit_window_seconds": 604_800,
+                        },
+                    },
+                }),
+                ["GET", "/backend-api/wham/rate-limit-reset-credits"] => {
+                    let items: Vec<_> = credits
+                        .iter()
+                        .map(|(id, expiry)| {
+                            serde_json::json!({
+                                "id": id,
+                                "status": "available",
+                                "expires_at": expiry.to_rfc3339(),
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({"available_count": items.len(), "credits": items})
+                }
+                ["POST", "/backend-api/wham/rate-limit-reset-credits/consume"] => {
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let index = match payload.get("credit_id") {
+                        Some(id) => credits.iter().position(|(candidate, _)| id == candidate),
+                        // The server can spend the later credit when no selector is sent.
+                        None => credits
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, (_, expiry))| *expiry)
+                            .map(|(index, _)| index),
+                    }
+                    .expect("consume must select a credit held by the mock");
+                    credits.remove(index);
+                    assert!(consume_body.replace(payload).is_none());
+                    serde_json::json!({"code": "reset"})
+                }
+                _ => panic!("unexpected mock route: {route:?}"),
+            }
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        (
+            consume_body.unwrap(),
+            credits.into_iter().map(|(id, _)| id).collect(),
+        )
+    });
+
+    let journal = temp.journal();
+    let provider = crate::codex::CodexProvider::new_for_test(
+        crate::config::CodexConfig {
+            auto_use_resets: 3600,
+            ..crate::config::CodexConfig::default()
+        },
+        None,
+        Arc::new(ReqwestResetTransport::new(crate::http::provider_client())),
+        Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
+        VaultHandleLoader::default(),
+        live_config_codex_home(&temp, address),
+    );
+    let registry = Registry::new(vec![Box::new(provider)]);
+    tokio::time::timeout(Duration::from_secs(15), tick(&registry))
+        .await
+        .expect("the automatic refresh must finish");
+    let result = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("one consume after the usage and credits reads")
+        .unwrap();
+    let records = journal.records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].outcome, Some(ConsumeOutcome::Reset));
+    result
 }
 
 #[tokio::test]
