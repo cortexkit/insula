@@ -54,7 +54,7 @@
 //! `window` gives no cadence. On the live wire `window` and the id agree, so
 //! this changes no published window today.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 use crate::credential_source::{CredentialSource, VaultGetError};
 use crate::provider::AccountObservation;
@@ -373,6 +373,40 @@ fn sidebar_path(lookup: &EnvLookup) -> Result<std::path::PathBuf, String> {
     let home = env::home_dir_from(|key| lookup(key))
         .ok_or_else(|| "home directory unresolved, so the sidebar can't be located".to_string())?;
     Ok(home.join(".local/state").join(SIDEBAR_STATE_RELATIVE))
+}
+
+fn has_local_install_signal(home: &Path, lookup: &EnvLookup) -> bool {
+    if [
+        ".gemini/antigravity",
+        ".gemini/antigravity-cli",
+        ".gemini/antigravity-ide",
+        ".antigravity",
+        ".antigravity-ide",
+    ]
+    .iter()
+    .any(|signal| home.join(signal).exists())
+    {
+        return true;
+    }
+
+    let injected_env = env::LookupEnv(lookup.as_ref());
+    let absolute_path = |key| {
+        cortexkit_paths::env_absolute_path(&injected_env, key)
+            .ok()
+            .flatten()
+    };
+    let data_root = if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        absolute_path("APPDATA")
+    } else {
+        Some(absolute_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")))
+    };
+    data_root.is_some_and(|root| {
+        ["Antigravity", "Antigravity IDE"]
+            .iter()
+            .any(|folder| root.join(folder).exists())
+    })
 }
 
 enum SidebarRoster {
@@ -2887,35 +2921,18 @@ impl UsageProvider for AntigravityProvider {
         PROVIDER_NAME
     }
 
-    /// One handle per available lane.
+    /// Vault or plugin handles replace the local probe: the probe cannot
+    /// resolve an identity, so including it would collapse labeled accounts
+    /// into a single unlabeled entry.
     ///
-    /// The local probe is always offered: it needs no credential, and when the
-    /// editor is running it is the cheaper and more detailed answer. The cloud
-    /// lane is offered whenever a vault credential exists, and is what keeps this
-    /// provider reporting with nothing open.
-    ///
-    /// A credentialed lane REPLACES the local probe rather than joining it.
-    ///
-    /// The local probe can never resolve an account identity -- it asks a
-    /// running editor what its quota is, and the answer names no account. The
-    /// read path emits labeled entries only when EVERY handle resolves one, so
-    /// keeping the probe beside identity-bearing lanes collapses the whole
-    /// provider to a single unlabeled entry and discards the identity the other
-    /// lanes did resolve.
-    ///
-    /// That is not theoretical here: it shipped that way, and the wire showed
-    /// `account: null` for an account whose email the plugin lane had read
-    /// correctly. Multiple logged-in accounts make it worse rather than
-    /// differently wrong -- four accounts would publish as one unlabeled entry
-    /// describing whichever the editor happened to be using.
-    ///
-    /// The probe remains the whole answer when nothing else is configured,
-    /// which is the case it was built for. What is given up when a credential
-    /// exists is its richer per-model detail and its offline reach; the
-    /// refresher already serves the last healthy window through a cloud outage,
-    /// so the exposure is a stale window rather than a blank provider.
+    /// Without those handles, an install signal keeps the implicit probe even
+    /// when the editor is closed. A resolved home with no signal contributes
+    /// no handles. If the home cannot be resolved, keep the probe: the editor
+    /// could still be installed. If the sidebar could not be enumerated, this
+    /// fallback is a known handle, not a complete account set.
     fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
         let mut credentialed = Vec::new();
+        let lookup = self.env_lookup.as_ref();
         if self.credential_source.is_some() {
             credentialed.extend(self.handle_loader.antigravity_handles()?);
         }
@@ -2929,6 +2946,9 @@ impl UsageProvider for AntigravityProvider {
         let accounts = match self.stored_accounts() {
             Ok(accounts) => accounts,
             Err(reason) => {
+                if credentialed.is_empty() && env::home_dir_from(lookup).is_none() {
+                    credentialed.push(CredentialHandle::implicit());
+                }
                 return Err(crate::provider::HandlesError::with_known(
                     reason,
                     credentialed,
@@ -2941,7 +2961,10 @@ impl UsageProvider for AntigravityProvider {
             }
         }
 
-        if credentialed.is_empty() {
+        if credentialed.is_empty()
+            && env::home_dir_from(lookup)
+                .is_none_or(|home| has_local_install_signal(&home, &self.env_lookup))
+        {
             return Ok(vec![CredentialHandle::implicit()]);
         }
         Ok(credentialed)
@@ -4920,9 +4943,94 @@ mod plugin_lane_tests {
         assert_eq!(before[1], after[0]);
     }
 
+    fn provider_with_scratch_home(
+        label: &str,
+    ) -> (AntigravityProvider, crate::tests::ResetTempDir) {
+        let home = crate::tests::ResetTempDir::with_prefix("antigravity-install", label);
+        let path = home.path().to_path_buf();
+        let mut provider = AntigravityProvider::new();
+        provider.env_lookup = Arc::new(move |key| match key {
+            "HOME" | "USERPROFILE" => Some(path.clone().into_os_string()),
+            _ => None,
+        });
+        (provider, home)
+    }
+
+    #[test]
+    fn the_local_probe_is_not_listed_on_a_clean_host() {
+        let (provider, _home) = provider_with_scratch_home("clean");
+        assert!(provider.handles().unwrap().is_empty());
+    }
+
     #[test]
     fn the_local_probe_stands_alone_when_nothing_else_is_configured() {
-        let provider = AntigravityProvider::new();
+        let (provider, home) = provider_with_scratch_home("home-signal");
+        std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+        assert_eq!(
+            provider.handles().unwrap(),
+            vec![CredentialHandle::implicit()]
+        );
+    }
+
+    #[test]
+    fn the_local_probe_is_listed_with_an_os_data_folder() {
+        let (mut provider, home) = provider_with_scratch_home("data-folder");
+        let (env_key, root) = if cfg!(target_os = "macos") {
+            (None, home.path().join("Library/Application Support"))
+        } else if cfg!(windows) {
+            (Some("APPDATA"), home.path().join("roaming"))
+        } else {
+            (Some("XDG_CONFIG_HOME"), home.path().join("xdg-config"))
+        };
+        std::fs::create_dir_all(root.join("Antigravity IDE")).unwrap();
+        let home_env = provider.env_lookup.clone();
+        provider.env_lookup = Arc::new(move |key| {
+            if env_key == Some(key) {
+                Some(root.clone().into_os_string())
+            } else {
+                home_env(key)
+            }
+        });
+        assert_eq!(
+            provider.handles().unwrap(),
+            vec![CredentialHandle::implicit()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_local_probe_uses_the_home_config_folder_without_an_absolute_xdg_root() {
+        let (mut provider, home) = provider_with_scratch_home("xdg-fallback");
+        std::fs::create_dir_all(home.path().join(".config/Antigravity")).unwrap();
+        let home_env = provider.env_lookup.clone();
+        for xdg in [None, Some("relative-config")] {
+            let home_env = home_env.clone();
+            provider.env_lookup = Arc::new(move |key| match key {
+                "XDG_CONFIG_HOME" => xdg.map(Into::into),
+                _ => home_env(key),
+            });
+            assert_eq!(
+                provider.handles().unwrap(),
+                vec![CredentialHandle::implicit()]
+            );
+        }
+    }
+
+    #[test]
+    fn the_local_probe_is_known_but_incomplete_when_home_is_unresolved() {
+        let mut provider = AntigravityProvider::new();
+        provider.env_lookup = Arc::new(|_| None);
+        let error = provider
+            .handles()
+            .expect_err("the sidebar could not be located");
+        assert_eq!(error.known(), &[CredentialHandle::implicit()]);
+    }
+
+    #[test]
+    fn the_local_probe_is_listed_without_a_home_when_the_roster_is_empty() {
+        let mut provider = AntigravityProvider::new();
+        provider.env_lookup = Arc::new(|_| None);
+        provider.set_override_accounts(Vec::new());
         assert_eq!(
             provider.handles().unwrap(),
             vec![CredentialHandle::implicit()]
@@ -4931,7 +5039,8 @@ mod plugin_lane_tests {
 
     #[test]
     fn a_credentialed_lane_replaces_the_local_probe() {
-        let mut provider = AntigravityProvider::new();
+        let (mut provider, home) = provider_with_scratch_home("credentialed");
+        std::fs::create_dir_all(home.path().join(".antigravity")).unwrap();
         provider.set_override_accounts(vec![account(Some("a@example.test"), None)]);
         assert_eq!(
             provider.handles().unwrap(),
@@ -5494,13 +5603,14 @@ mod plugin_lane_tests {
     #[test]
     fn a_sidebar_roster_without_readable_checked_at_has_no_plugin_handles() {
         for checked_at in [None, Some(i64::MAX)] {
-            let (provider, _home) = sidebar_fixture(
+            let (provider, home) = sidebar_fixture(
                 "roster-undated",
                 serde_json::json!([{
                     "email": "a@example.test",
                     "quota": {"gemini": {"checkedAt": checked_at}}
                 }]),
             );
+            std::fs::create_dir_all(home.path().join(".antigravity")).unwrap();
             assert!(provider.stored_accounts().unwrap().is_empty());
             assert_eq!(
                 provider.handles().unwrap(),
@@ -5511,13 +5621,14 @@ mod plugin_lane_tests {
 
     #[test]
     fn sidebar_accounts_without_nonempty_email_are_skipped() {
-        let (provider, _home) = sidebar_fixture(
+        let (provider, home) = sidebar_fixture(
             "no-email",
             serde_json::json!([
                 { "id": "acct-0", "label": "not-an-identity", "enabled": true, "quota": {"gemini": {"checkedAt": Utc::now().timestamp_millis()}} },
                 { "id": "acct-1", "email": "   ", "enabled": true, "quota": {} }
             ]),
         );
+        std::fs::create_dir_all(home.path().join(".antigravity")).unwrap();
         assert!(provider.stored_accounts().unwrap().is_empty());
         assert_eq!(
             provider.handles().unwrap(),
@@ -5761,7 +5872,8 @@ mod plugin_lane_tests {
                 .unwrap()
                 .remove("checkedAt");
         }
-        let (provider, _home) = sidebar_fixture("undated", serde_json::json!([account]));
+        let (provider, home) = sidebar_fixture("undated", serde_json::json!([account]));
+        std::fs::create_dir_all(home.path().join(".antigravity")).unwrap();
         assert_eq!(
             provider.handles().unwrap(),
             vec![CredentialHandle::implicit()]
