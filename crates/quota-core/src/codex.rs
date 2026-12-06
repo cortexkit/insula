@@ -50,8 +50,8 @@ use serde::Deserialize;
 
 use crate::codex_resets::{
     account_wall_redemption_lift, normalize_credits, response_now, withheld_line,
-    CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetRequest,
-    ResetTickInput, ResetTickLogger, ResetTransport, UsageFacts,
+    CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetCredit,
+    ResetRequest, ResetTickInput, ResetTickLogger, ResetTransport, UsageFacts,
 };
 use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
@@ -861,11 +861,11 @@ pub(crate) fn usage_attempt(
     attempt
 }
 
-pub(crate) fn reset_trigger_expiry(
+pub(crate) fn reset_trigger_credit(
     credits: &CreditsSnapshot,
     now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    credits.earliest_usable_expiry(now)
+) -> Option<&ResetCredit> {
+    credits.earliest_usable_credit(now)
 }
 
 fn reset_credentials_eligible(config: &CodexConfig, credentials: &CodexCredentials) -> bool {
@@ -1232,7 +1232,7 @@ impl CodexProvider {
             let redeemable_credit = reset_eligible
                 && credits_snapshot
                     .as_ref()
-                    .is_ok_and(|(credits, now)| reset_trigger_expiry(credits, *now).is_some());
+                    .is_ok_and(|(credits, now)| reset_trigger_credit(credits, *now).is_some());
             coordinator.observe_handle(
                 &context
                     .vault_handle
@@ -1266,7 +1266,7 @@ impl CodexProvider {
         };
         let saved_resets = Some(credits.saved_resets());
         let account_info = context.account_info(usage_snapshot.plan_type.clone());
-        let Some(earliest_expiry) = reset_trigger_expiry(&credits, now) else {
+        let Some(credit) = reset_trigger_credit(&credits, now) else {
             if let Some(coordinator) = self.coordinator() {
                 let withheld = (reset_eligible
                     && self.reset_config.codex().is_enabled()
@@ -1297,6 +1297,7 @@ impl CodexProvider {
                 .with_saved_resets(saved_resets);
         };
 
+        let earliest_expiry = credit.expires_at;
         if !reset_eligible {
             self.reset_tick_logger.emit(
                 Some(account_id),
@@ -1347,6 +1348,7 @@ impl CodexProvider {
                     armed: reset_config.is_enabled(),
                     now,
                     earliest_expiry: Some(earliest_expiry),
+                    credit_id: Some(credit.id.clone()),
                     auto_use_resets_secs: reset_config.auto_use_resets,
                     account_wall_min_reset_secs: reset_config.account_wall_min_reset_secs(),
                     account_wall_redemption_lift,
@@ -1767,6 +1769,7 @@ mod tests {
             &self,
             _request: &ResetRequest,
             _redeem_request_id: &str,
+            _credit_id: Option<&str>,
         ) -> Result<Vec<u8>, FetchError> {
             self.posts.fetch_add(1, Ordering::SeqCst);
             Err(FetchError::Upstream(

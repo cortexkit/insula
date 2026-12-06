@@ -111,14 +111,14 @@ impl CreditsSnapshot {
     /// to expiry to redeem safely.
     ///
     /// For diagnostics only -- it answers "what does the account hold", not
-    /// "what could be spent". Use [`Self::earliest_usable_expiry`] for any
+    /// "what could be spent". Use [`Self::earliest_usable_credit`] for any
     /// decision about redeeming, or a credit inside the safety margin will be
     /// treated as spendable.
     pub fn earliest_available_expiry(&self) -> Option<DateTime<Utc>> {
         self.available.iter().map(|credit| credit.expires_at).min()
     }
 
-    /// The soonest expiry among credits that can still be safely redeemed.
+    /// The credit with the earliest expiry that can still be safely redeemed.
     ///
     /// Credits within [`CREDIT_SAFETY_MARGIN_SECS`] of expiring are excluded: a
     /// redemption is not instantaneous, and one raced against its own expiry can
@@ -128,13 +128,17 @@ impl CreditsSnapshot {
     /// This is the one to reach for when the answer feeds an action. Its
     /// unfiltered twin above looks equivalent and reads more simply, which is
     /// exactly how a credit inside the margin gets spent for nothing.
-    pub fn earliest_usable_expiry(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn earliest_usable_credit(&self, now: DateTime<Utc>) -> Option<&ResetCredit> {
         let safety_cutoff = now + chrono::Duration::seconds(CREDIT_SAFETY_MARGIN_SECS);
         self.available
             .iter()
             .filter(|credit| credit.expires_at > safety_cutoff)
+            .min_by_key(|credit| credit.expires_at)
+    }
+
+    pub fn earliest_usable_expiry(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.earliest_usable_credit(now)
             .map(|credit| credit.expires_at)
-            .min()
     }
 
     /// The read-only credit inventory as it goes on the wire.
@@ -519,6 +523,9 @@ pub struct RedemptionRecord {
     /// keeps its bytes and an older module reads it as before.
     #[serde(default = "codex_provider", skip_serializing_if = "is_codex_provider")]
     pub provider: String,
+    /// The selector of the pending Codex request, if it named a credit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_credit_id: Option<String>,
     /// Needed only while a Claude POST may have landed without a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_grant_id: Option<ClaudeGrantId>,
@@ -579,6 +586,7 @@ pub enum ManualReservation {
     Pending {
         request_id: String,
         grant: Option<ClaudeGrantId>,
+        credit_id: Option<String>,
     },
     Resolved(ConsumeOutcome, DateTime<Utc>),
     RecentlyReset(DateTime<Utc>),
@@ -950,6 +958,15 @@ impl RedemptionJournal {
         account_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Reservation, JournalError> {
+        self.reserve_with_credit(account_id, now, None)
+    }
+
+    fn reserve_with_credit(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+        credit_id: Option<&str>,
+    ) -> Result<Reservation, JournalError> {
         let state = self.inspect_account(account_id, now)?;
         if !state.spend_bound_allows {
             return Ok(Reservation::SpendBound);
@@ -1001,6 +1018,7 @@ impl RedemptionJournal {
             resolved_at: None,
             manual: false,
             provider: codex_provider(),
+            codex_credit_id: credit_id.filter(|id| !id.is_empty()).map(str::to_owned),
             claude_grant_id: None,
             reply_request_ids: Vec::new(),
         });
@@ -1102,6 +1120,7 @@ impl RedemptionJournal {
             // A fresh press can finish an older pending request, but it never
             // sends a second provider id. Persist the link before the POST so
             // either client id can replay the first answer after a restart.
+            // The original id also keeps its original credit or grant selector.
             if matching.is_none() {
                 record.reply_request_ids.push(request_id.to_owned());
             }
@@ -1109,6 +1128,7 @@ impl RedemptionJournal {
             let reservation = ManualReservation::Pending {
                 request_id: record.redeem_request_id.clone(),
                 grant: record.claude_grant_id.clone(),
+                credit_id: record.codex_credit_id.clone(),
             };
             self.save(&records)?;
             return Ok(reservation);
@@ -1132,6 +1152,7 @@ impl RedemptionJournal {
             resolved_at: None,
             manual: true,
             provider: provider.to_owned(),
+            codex_credit_id: None,
             claude_grant_id: claude_grant_id.clone(),
             reply_request_ids: Vec::new(),
         });
@@ -1139,6 +1160,7 @@ impl RedemptionJournal {
         Ok(ManualReservation::Pending {
             request_id: request_id.to_owned(),
             grant: claude_grant_id,
+            credit_id: None,
         })
     }
 
@@ -1160,6 +1182,22 @@ impl RedemptionJournal {
         redeem_request_id: &str,
         attempted_at: DateTime<Utc>,
     ) -> Result<(), JournalError> {
+        self.record_attempt_returning_credit_id(
+            provider,
+            account_id,
+            redeem_request_id,
+            attempted_at,
+        )
+        .map(|_| ())
+    }
+
+    fn record_attempt_returning_credit_id(
+        &self,
+        provider: &str,
+        account_id: &str,
+        redeem_request_id: &str,
+        attempted_at: DateTime<Utc>,
+    ) -> Result<Option<String>, JournalError> {
         let mut records = self.load()?;
         if recent_resolved_at(&records, provider, account_id, attempted_at)?.is_some() {
             return Err(JournalError::new(
@@ -1181,11 +1219,12 @@ impl RedemptionJournal {
         record.last_attempt_at = Some(attempted_at.to_rfc3339());
         record.attempt_count = record.attempt_count.saturating_add(1);
         let attempt_count = record.attempt_count;
+        let credit_id = record.codex_credit_id.clone();
         self.save(&records)?;
         eprintln!(
             "{LOG_TAG} {provider} reset journal attempt account_id={account_id} redeem_request_id={redeem_request_id} attempt_count={attempt_count}"
         );
-        Ok(())
+        Ok(credit_id)
     }
 
     pub fn resolve(
@@ -1221,6 +1260,7 @@ impl RedemptionJournal {
             })?;
         record.status = JournalStatus::Resolved;
         record.outcome = Some(outcome);
+        record.codex_credit_id = None;
         record.claude_grant_id = None;
         let resolved_at = Utc::now();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1664,6 +1704,7 @@ pub trait ResetTransport: Send + Sync {
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError>;
 
     /// Manual replies distinguish a provider refusal from a retryable 5xx.
@@ -1671,8 +1712,9 @@ pub trait ResetTransport: Send + Sync {
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError> {
-        self.consume(request, redeem_request_id).await
+        self.consume(request, redeem_request_id, credit_id).await
     }
 }
 
@@ -1690,9 +1732,14 @@ impl ReqwestResetTransport {
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        credit_id: Option<&str>,
         preserve_status: bool,
     ) -> Result<Vec<u8>, FetchError> {
-        let body = serde_json::to_vec(&serde_json::json!({"redeem_request_id": redeem_request_id}))
+        let mut payload = serde_json::json!({"redeem_request_id": redeem_request_id});
+        if let Some(credit_id) = credit_id.filter(|id| !id.is_empty()) {
+            payload["credit_id"] = serde_json::json!(credit_id);
+        }
+        let body = serde_json::to_vec(&payload)
             .map_err(|error| FetchError::Decode(format!("encoding consume request: {error}")))?;
         let mut http_request =
             JsonRequest::post_json(endpoint(&request.base_url, CONSUME_PATH), body)
@@ -1754,17 +1801,25 @@ impl ResetTransport for ReqwestResetTransport {
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError> {
-        self.consume_request(request, redeem_request_id, request.auth_failure.is_some())
-            .await
+        self.consume_request(
+            request,
+            redeem_request_id,
+            credit_id,
+            request.auth_failure.is_some(),
+        )
+        .await
     }
 
     async fn consume_manual(
         &self,
         request: &ResetRequest,
         redeem_request_id: &str,
+        credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError> {
-        self.consume_request(request, redeem_request_id, true).await
+        self.consume_request(request, redeem_request_id, credit_id, true)
+            .await
     }
 }
 
@@ -1822,6 +1877,7 @@ pub struct ResetTickInput {
     pub armed: bool,
     pub now: DateTime<Utc>,
     pub earliest_expiry: Option<DateTime<Utc>>,
+    pub credit_id: Option<String>,
     pub auto_use_resets_secs: u64,
     pub account_wall_min_reset_secs: u64,
     /// Strict lift time for a reading with a saved reset, separate from the
@@ -2402,10 +2458,10 @@ impl ResetCoordinator {
             request_id,
             now,
             None,
-            move |provider_request_id, _| async move {
+            move |provider_request_id, credit_id| async move {
                 match tokio::time::timeout(
                     timeout,
-                    transport.consume_manual(request, &provider_request_id),
+                    transport.consume_manual(request, &provider_request_id, credit_id.as_deref()),
                 )
                 .await
                 {
@@ -2441,7 +2497,7 @@ impl ResetCoordinator {
     ///
     /// A request id already resolved replays its stored outcome without running
     /// `post`. An older pending request is resumed under its original id and
-    /// grant, not replaced. Reservations inside the spend bound can refuse a
+    /// selector, not replaced. Reservations inside the spend bound can refuse a
     /// new id, and recent resolutions can refuse even a pending retry. The
     /// attempt is recorded before `post`; an error leaves it pending.
     pub async fn manual_redeem<F, Fut>(
@@ -2471,7 +2527,7 @@ impl ResetCoordinator {
                     Ok(reservation)
                 })
         };
-        let (provider_request_id, provider_grant) = match reserved {
+        let (provider_request_id, selector) = match reserved {
             Ok(ManualReservation::Resolved(outcome, resolved_at)) => {
                 return SavedResetResult {
                     result: Ok((outcome, resolved_at)),
@@ -2488,36 +2544,37 @@ impl ResetCoordinator {
                 }
             }
             Err(error) => return SavedResetResult::before_post(unavailable(error)),
-            Ok(ManualReservation::Pending { request_id, grant }) => (request_id, grant),
+            Ok(ManualReservation::Pending {
+                request_id,
+                grant,
+                credit_id,
+            }) => (request_id, grant.map(|grant| grant.0).or(credit_id)),
         };
-        let result = post(
-            provider_request_id.clone(),
-            provider_grant.map(|grant| grant.0),
-        )
-        .await
-        .and_then(|outcome| {
-            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
-            // Concurrent retries use the same upstream id. The first resolution
-            // wins locally too, so a late already_redeemed cannot replace reset.
-            if let Some(record) =
-                self.journal
-                    .records()
-                    .map_err(unavailable)?
-                    .iter()
-                    .find(|record| {
-                        record.is_for(provider, account_id)
-                            && record.redeem_request_id == provider_request_id
-                            && record.status == JournalStatus::Resolved
-                    })
-            {
-                return record.outcome().map_err(unavailable);
-            }
-            let resolved_at = self
-                .journal
-                .resolve_for(provider, account_id, &provider_request_id, outcome)
-                .map_err(unavailable)?;
-            Ok((outcome, resolved_at))
-        });
+        let result = post(provider_request_id.clone(), selector)
+            .await
+            .and_then(|outcome| {
+                let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+                // Concurrent retries use the same upstream id. The first resolution
+                // wins locally too, so a late already_redeemed cannot replace reset.
+                if let Some(record) =
+                    self.journal
+                        .records()
+                        .map_err(unavailable)?
+                        .iter()
+                        .find(|record| {
+                            record.is_for(provider, account_id)
+                                && record.redeem_request_id == provider_request_id
+                                && record.status == JournalStatus::Resolved
+                        })
+                {
+                    return record.outcome().map_err(unavailable);
+                }
+                let resolved_at = self
+                    .journal
+                    .resolve_for(provider, account_id, &provider_request_id, outcome)
+                    .map_err(unavailable)?;
+                Ok((outcome, resolved_at))
+            });
         SavedResetResult {
             result,
             consume_attempted: true,
@@ -2613,7 +2670,7 @@ impl ResetCoordinator {
             self.chosen_instead_of(account_id, input.facts.wall_lifts_at, coordinator_started)
         };
         let account = self.account_mutation(account_id);
-        let (request_id, trigger, no_post_result) = {
+        let (reserved_post, trigger, no_post_result) = {
             let mut account_state = account
                 .state
                 .lock()
@@ -2730,7 +2787,8 @@ impl ResetCoordinator {
                     .journal_io
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.journal.reserve(account_id, Utc::now())
+                self.journal
+                    .reserve_with_credit(account_id, Utc::now(), input.credit_id.as_deref())
             } else {
                 Ok(if journal_state.pending_id.is_some() {
                     Reservation::ExistingPending(journal_state.pending_id.clone().unwrap())
@@ -2871,27 +2929,37 @@ impl ResetCoordinator {
                     withheld,
                 }
             });
-            if let Some(request_id) = request_id.as_deref() {
+            let reserved_post = if let Some(request_id) = request_id {
                 let attempt_recorded = {
                     let _journal_guard = self
                         .journal_io
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    self.journal
-                        .record_attempt(account_id, request_id, Utc::now())
+                    self.journal.record_attempt_returning_credit_id(
+                        CODEX_PROVIDER,
+                        account_id,
+                        &request_id,
+                        Utc::now(),
+                    )
                 };
-                if let Err(error) = attempt_recorded {
-                    eprintln!(
-                        "{LOG_TAG} warning: codex reset attempt record failed for account_id={account_id}: {error}; tick disarmed"
-                    );
-                    return ResetTickResult::disarmed(&input);
-                }
+                let credit_id = match attempt_recorded {
+                    Ok(credit_id) => credit_id,
+                    Err(error) => {
+                        eprintln!(
+                            "{LOG_TAG} warning: codex reset attempt record failed for account_id={account_id}: {error}; tick disarmed"
+                        );
+                        return ResetTickResult::disarmed(&input);
+                    }
+                };
                 account_state.in_flight = true;
                 account_state.last_post_at = Some(Instant::now());
-            }
-            (request_id, trigger, no_post_result)
+                Some((request_id, credit_id))
+            } else {
+                None
+            };
+            (reserved_post, trigger, no_post_result)
         };
-        let Some(request_id) = request_id else {
+        let Some((request_id, credit_id)) = reserved_post else {
             drop(account);
             self.prune_account_mutexes();
             return no_post_result.expect("a missing request id has a no-POST result");
@@ -2900,8 +2968,11 @@ impl ResetCoordinator {
             account: Arc::clone(&account),
         };
 
-        let response =
-            tokio::time::timeout(consume_timeout, transport.consume(request, &request_id)).await;
+        let response = tokio::time::timeout(
+            consume_timeout,
+            transport.consume(request, &request_id, credit_id.as_deref()),
+        )
+        .await;
         let outcome = match response {
             Ok(Ok(body)) => match normalize_consume_response(&body) {
                 Ok(outcome) => Some(outcome),
@@ -3529,6 +3600,7 @@ mod tests {
             manual: false,
             provider: codex_provider(),
             claude_grant_id: None,
+            codex_credit_id: None,
             reply_request_ids: Vec::new(),
             account_id: account.to_string(),
             redeem_request_id: request.to_string(),

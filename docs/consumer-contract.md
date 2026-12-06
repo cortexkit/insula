@@ -251,9 +251,9 @@ sheddable). An insula predating this method replies `unknown_method` with an
 
 ### `usage.use_saved_reset`: explicit phone redemption
 
-This **Mutate** operation spends one Codex or Claude saved reset. For Codex,
-OpenAI chooses the credit; there is no credit selector. Send the `account` from
-the provider's `usage.get` row, not its email or a vault credential id:
+This **Mutate** operation spends one Codex or Claude saved reset. For a fresh
+manual Codex spend, insula does not select a credit: OpenAI chooses it. Send the
+`account` from the provider's `usage.get` row, not its email or a vault credential id:
 
 ```json
 {"method":"usage.use_saved_reset","params":{"provider":"codex","account":"synthetic-codex-id","request_id":"phone-request-0001"}}
@@ -301,7 +301,9 @@ redemption blocks any consuming POST for that account for 30 minutes, regardless
 of outcome, including a retry of another pending id. A fresh id is also refused
 while a pending reservation is inside the bound. If the pending reservation is
 older, the fresh press resumes it under its original provider id rather than
-starting another spend. Both ids then replay the same stored outcome and time.
+starting another spend. If it resumes an automatic Codex request, it sends the
+same credit selector that was on the original request. Both ids then replay the
+same stored outcome and time.
 A retry does not become a new intent when the bound expires.
 The journal and the bound are kept per provider and account, so a Claude spend
 never blocks a Codex account or the automatic Codex policy.

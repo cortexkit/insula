@@ -61,6 +61,13 @@ impl Server {
     fn count(&self) -> usize {
         self.posts.load(Ordering::SeqCst)
     }
+
+    fn only_payload(&self) -> serde_json::Value {
+        let requests = self.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
 }
 
 impl Drop for Server {
@@ -103,6 +110,134 @@ const LEGACY_JOURNAL: &str = r#"[
     "outcome": null
   }
 ]"#;
+
+async fn automatic_credit_tick(
+    coordinator: &ResetCoordinator,
+    server: &Server,
+    credit_id: &str,
+) -> ResetTickResult {
+    let now = Utc::now();
+    coordinator
+        .process_tick(
+            ACCOUNT,
+            ResetTickInput {
+                armed: true,
+                now,
+                earliest_expiry: Some(now + chrono::Duration::minutes(10)),
+                credit_id: Some(credit_id.into()),
+                auto_use_resets_secs: 3600,
+                account_wall_min_reset_secs: 0,
+                account_wall_redemption_lift: None,
+                facts: UsageFacts {
+                    raw_percents: vec![50.0],
+                    any_used_floor: true,
+                    at_wall: false,
+                    wall_clear: true,
+                    limit_window_without_reset: false,
+                    wall_lifts_at: None,
+                },
+                elapsed_since_attempt_start: Duration::ZERO,
+            },
+            &ReqwestResetTransport::new(crate::http::provider_client()),
+            &server.request(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn codex_reset_credit_id_survives_automatic_retry_after_restart() {
+    let (_temp, journal) = journal();
+    let first = ResetCoordinator::new(journal.clone()).unwrap();
+    let failing = Server::new(503, "unavailable").await;
+    let pending = automatic_credit_tick(&first, &failing, "credit-original").await;
+    assert!(pending.consume_attempted && pending.pending);
+    let original = failing.only_payload();
+    assert_eq!(original["credit_id"], "credit-original");
+    drop(first);
+
+    let restarted =
+        ResetCoordinator::new(RedemptionJournal::new(journal.path().to_path_buf())).unwrap();
+    let accepting = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
+    // The latest inventory offers a different credit, not the one already sent.
+    let retried = automatic_credit_tick(&restarted, &accepting, "credit-current").await;
+    assert_eq!(accepting.only_payload(), original);
+    assert_eq!(retried.outcome, Some(ConsumeOutcome::AlreadyRedeemed));
+    let records: serde_json::Value =
+        serde_json::from_slice(&fs::read(journal.path()).unwrap()).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["attempt_count"], 2);
+    assert!(records[0].get("codex_credit_id").is_none());
+}
+
+#[tokio::test]
+async fn codex_reset_credit_id_is_omitted_when_retrying_a_legacy_pending_record() {
+    let (_temp, journal) = journal();
+    fs::write(
+        journal.path(),
+        r#"[{"account_id":"synthetic-account","redeem_request_id":"legacy-auto-0001",
+             "created_at":"2026-07-01T11:59:00Z","status":"pending","outcome":null}]"#,
+    )
+    .unwrap();
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let server = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
+    let result = automatic_credit_tick(&coordinator, &server, "credit-current").await;
+    assert_eq!(result.outcome, Some(ConsumeOutcome::AlreadyRedeemed));
+    assert_eq!(
+        server.only_payload(),
+        serde_json::json!({"redeem_request_id": "legacy-auto-0001"}),
+    );
+}
+
+#[tokio::test]
+async fn codex_reset_credit_id_is_omitted_for_a_fresh_manual_spend() {
+    let (_temp, journal) = journal();
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let server = Server::new(200, r#"{"code":"reset"}"#).await;
+    assert_eq!(
+        redeem(&coordinator, &server, ID).await.result.unwrap().0,
+        ConsumeOutcome::Reset
+    );
+    assert_eq!(
+        server.only_payload(),
+        serde_json::json!({"redeem_request_id": ID})
+    );
+}
+
+#[tokio::test]
+async fn codex_reset_credit_id_is_replayed_when_a_manual_press_resumes_an_automatic_spend() {
+    let (_temp, journal) = journal();
+    let at = now() - chrono::Duration::seconds(SPEND_BOUND_SECS + 1);
+    let Reservation::New(original) = journal
+        .reserve_with_credit(ACCOUNT, at, Some("credit-original"))
+        .unwrap()
+    else {
+        panic!("the automatic reservation must be new");
+    };
+    journal.record_attempt(ACCOUNT, &original, at).unwrap();
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let server = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
+    assert_eq!(
+        redeem(&coordinator, &server, ID).await.result.unwrap().0,
+        ConsumeOutcome::AlreadyRedeemed,
+    );
+    assert_eq!(
+        server.only_payload(),
+        serde_json::json!({"redeem_request_id": original, "credit_id": "credit-original"}),
+    );
+}
+
+#[tokio::test]
+async fn codex_reset_credit_id_is_omitted_when_empty() {
+    let server = Server::new(200, r#"{"code":"reset"}"#).await;
+    ReqwestResetTransport::new(crate::http::provider_client())
+        .consume(&server.request(), ID, Some(""))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.only_payload(),
+        serde_json::json!({"redeem_request_id": ID})
+    );
+}
 
 #[tokio::test]
 async fn saved_reset_legacy_replay_uses_last_attempt_at() {
@@ -354,7 +489,12 @@ impl ResetTransport for Hanging {
     async fn fetch_credits(&self, _: &ResetRequest) -> Result<CreditsHttpResponse, FetchError> {
         unreachable!()
     }
-    async fn consume(&self, _: &ResetRequest, _: &str) -> Result<Vec<u8>, FetchError> {
+    async fn consume(
+        &self,
+        _: &ResetRequest,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Vec<u8>, FetchError> {
         std::future::pending().await
     }
 }
@@ -441,6 +581,7 @@ async fn external_audit_a_stale_pending_retry_respects_a_newer_redemptions_spend
                 armed: true,
                 now,
                 earliest_expiry: None,
+                credit_id: None,
                 auto_use_resets_secs: 3600,
                 account_wall_min_reset_secs: 0,
                 account_wall_redemption_lift: None,
