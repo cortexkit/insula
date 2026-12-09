@@ -151,8 +151,9 @@ impl VeniceProvider {
                 return normalize_pools(&response.body, false)
             }
             Ok(response) => return Err(billing_failure(response.status)),
-            // Billing needs Admin scope; a refusal alone cannot reject an inference key.
-            Err(FetchError::ProviderStatus(status @ (401 | 403), _)) => status,
+            // Billing needs Admin scope; a refusal alone cannot reject an inference key,
+            // so it only selects the key-scoped route (nothing is reported here).
+            Err(FetchError::ProviderStatus(status, _)) if matches!(status, 401 | 403) => status,
             Err(FetchError::ProviderStatus(status, _)) => return Err(billing_failure(status)),
             Err(error) => return Err(error),
         };
