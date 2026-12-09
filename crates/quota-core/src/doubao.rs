@@ -68,12 +68,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Models to probe, ordered by likelihood (CodexBar `DoubaoUsageFetcher.swift:157-163`).
-const PROBE_MODELS: &[&str] = &[
-    "doubao-seed-2.0-code",
-    "doubao-1.5-pro-32k",
-    "doubao-lite-32k",
-];
+/// The Coding Plan alias follows the account's configured model as model IDs retire.
+/// CodexBar v0.86.0 (`DoubaoUsageFetcher.swift`) probes only the alias; keep two
+/// fallbacks for accounts whose plan does not serve it.
+const PROBE_MODELS: &[&str] = &["ark-code-latest", "doubao-1.5-pro-32k", "doubao-lite-32k"];
 
 #[derive(Debug)]
 struct CodingPlanCredentials {
@@ -447,10 +445,11 @@ fn probe_body(model: &str) -> Vec<u8> {
 /// present on both 200 and 429, so the caller owns status handling.
 async fn probe_model(
     client: &reqwest::Client,
+    api_url: &str,
     api_key: &str,
     model: &str,
 ) -> Result<HttpResponse, FetchError> {
-    let response = JsonRequest::post_json(API_URL, probe_body(model))
+    let response = JsonRequest::post_json(api_url, probe_body(model))
         .bearer(api_key)
         .timeout(PROBE_TIMEOUT)
         .send_raw(client)
@@ -461,10 +460,6 @@ async fn probe_model(
 }
 
 /// Decide whether a probe response is one whose headers should be read.
-///
-/// Split out from the request so the decision can be tested: the request itself
-/// needs a live endpoint, and this is the part with the provider-specific rule
-/// in it.
 ///
 /// 429 is accepted deliberately, and it is the reason this provider uses a raw
 /// send rather than the shared status handling. The quota figures live in
@@ -510,10 +505,10 @@ impl DoubaoProvider {
         }
     }
 
-    async fn fetch_ark_usage(&self, api_key: &str) -> Result<Usage, FetchError> {
+    async fn fetch_ark_usage(&self, api_url: &str, api_key: &str) -> Result<Usage, FetchError> {
         let mut last_error: Option<FetchError> = None;
         for model in PROBE_MODELS {
-            match probe_model(&self.http, api_key, model).await {
+            match probe_model(&self.http, api_url, api_key, model).await {
                 Ok(response) => return normalize_usage(&headers_to_snapshot(&response)),
                 Err(err) => {
                     if let FetchError::Upstream(ref msg) = err {
@@ -557,7 +552,7 @@ impl UsageProvider for DoubaoProvider {
                     }
                     Err(coding_plan_error) => {
                         if let Some(api_key) = api_key.as_deref() {
-                            let usage = self.fetch_ark_usage(api_key).await?;
+                            let usage = self.fetch_ark_usage(API_URL, api_key).await?;
                             return Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage));
                         }
                         return Err(coding_plan_error);
@@ -582,7 +577,7 @@ impl UsageProvider for DoubaoProvider {
                      {SECRET_ACCESS_KEY_ENV:?}"
                 ))
             })?;
-            let usage = self.fetch_ark_usage(&api_key).await?;
+            let usage = self.fetch_ark_usage(API_URL, &api_key).await?;
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
         }
         .await;
@@ -807,5 +802,45 @@ mod tests {
         assert_eq!(json["model"], "probe-model-under-test");
         assert_eq!(json["max_tokens"], 1);
         assert_eq!(json["messages"][0]["content"], "hi");
+    }
+
+    #[tokio::test]
+    async fn ark_probes_alias_first_and_stops_after_two_model_fallbacks() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/api/coding/v3/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let provider = DoubaoProvider::new();
+        let mut models = Vec::new();
+        let result = tokio::select! {
+            result = provider.fetch_ark_usage(&url, "fixture-key") => result,
+            _ = async {
+                for status in ["403 Forbidden", "404 Not Found", "404 Not Found"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let request = crate::loopback::read_request(&mut stream).await;
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+                    models.push(payload["model"].as_str().unwrap().to_owned());
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                listener.accept().await.unwrap();
+            } => panic!("Ark sent a fourth probe after three model refusals"),
+        };
+
+        assert_eq!(
+            models,
+            ["ark-code-latest", "doubao-1.5-pro-32k", "doubao-lite-32k"]
+        );
+        assert!(
+            matches!(result, Err(FetchError::Upstream(message)) if message.starts_with("HTTP 404"))
+        );
     }
 }
