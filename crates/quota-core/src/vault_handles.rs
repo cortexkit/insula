@@ -80,6 +80,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("apikey:abliteration", "abliteration"),
     ("apikey:tripo", "tripo"),
     ("apikey:trustedrouter", "trustedrouter"),
+    ("apikey:venice", "venice"),
     ("apikey:litellm", "litellm"),
     ("apikey:cline-pass", "clinepass"),
     // A Chatbox AI license key. Chatbox sends it as the whole Authorization
@@ -136,6 +137,7 @@ enum ProviderKind {
     Abliteration,
     Tripo,
     TrustedRouter,
+    Venice,
     LiteLLM,
     ClinePass,
     Chatbox,
@@ -548,6 +550,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::TrustedRouter)
     }
 
+    pub fn venice_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Venice)
+    }
+
     pub fn litellm_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::LiteLLM)
     }
@@ -670,6 +676,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "abliteration" => Some(ProviderKind::Abliteration),
         "tripo" => Some(ProviderKind::Tripo),
         "trustedrouter" => Some(ProviderKind::TrustedRouter),
+        "venice" => Some(ProviderKind::Venice),
         "litellm" => Some(ProviderKind::LiteLLM),
         "clinepass" => Some(ProviderKind::ClinePass),
         "chatbox" => Some(ProviderKind::Chatbox),

@@ -2167,6 +2167,43 @@ Budget amounts and refusal handling were checked against [CodexBar v0.85.0's
 tests](https://github.com/steipete/CodexBar/blob/v0.85.0/TestsPlugin/TrustedRouterPluginTests.swift)
 and insula fixtures, not a live account.
 
+### 7.21 `venice`: DIEM and USD balances
+
+`venice` publishes `apiProvider: "venice"` and reads one plain bearer API key
+from vault `apikey:venice` or `apikey:venice:<account>`. It tries
+`GET https://api.venice.ai/api/v1/billing/balance` first. Only if billing returns
+HTTP 401 or 403 does it try `GET /api/v1/api_keys/rate_limits` on the same origin
+with the **same key**. Inference keys need no Admin permission for the second
+route. Neither request follows redirects, and no other deposit, cookie, or
+environment key is tried. The responses name no account, so the deposit suffix
+does not identify one; the vault loader refuses competing deposits.
+
+- Pools `diem` and `usd` carry separate DIEM and USD amounts, never added or
+  converted. The reported remainder keeps its exact decimal precision, including
+  zero and negative debt. A positive billing `diemEpochAllocation` supplies
+  only the DIEM pool's `total`; a pool with just this total has no `remaining`
+  and `basis: unstated`. Other pools have `basis: reported`, and both use
+  `funding: unknown`. The key route does not state an allocation. There is no
+  rate window or reset date, and bundled credits and consumption priority are
+  not published.
+- `canConsume: false` (billing) or `accessPermitted: false` (key scope) sets
+  `spendable: false` on both pools without changing the amounts. True means
+  calls are permitted, not that any individual pool is spendable, so its flag
+  is absent.
+- Missing, null, and empty-string amounts do not become zero. An answer with
+  no reportable amount means `no_quota_reported`. Malformed envelopes, missing
+  or non-Boolean access gates, and invalid or unrepresentable signed decimals
+  mean `decode_failed`. Amounts with more than nine decimal places are not
+  rounded.
+- A billing refusal alone does not reject the key. A 401 on the key route is
+  `credential_rejected` and is reported to the vault with the served record
+  version. A 403 on that route, 429, and server failures are `upstream_failed`.
+  If both routes return unsuccessful HTTP statuses, the error names both but
+  never quotes their response bodies.
+
+Verified against [CodexBar v0.86.0's Venice tests](https://github.com/steipete/CodexBar/blob/v0.86.0/Tests/CodexBarTests/VeniceUsageFetcherTests.swift)
+and local mock servers, not a live account.
+
 <a id="fields-on-the-account-not-the-window"></a>
 
 ## 8. Account fields and keys

@@ -75,6 +75,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
 | `apikey:tripo` | `tripo` (a Tripo API key; vault-only) |
 | `apikey:trustedrouter` | `trustedrouter` (a TrustedRouter inference API key; vault-only) |
+| `apikey:venice` | `venice` (a Venice inference API key; vault-only) |
 | `apikey:litellm` | `litellm` (a virtual key for the configured LiteLLM proxy) |
 | `apikey:cline-pass` | `clinepass` (a Cline plan API key) |
 | `apikey:chatbox` | `chatbox` (a Chatbox AI license key) |
@@ -107,6 +108,13 @@ Deposit one plain inference API key per host as `apikey:trustedrouter` or
 identity. There is no environment or local-file fallback. insula sends the key
 as a bearer only to `api.trustedrouter.com` to read that key's budget. See the
 [consumer contract](consumer-contract.md#720-trustedrouter-per-key-budget).
+
+### Venice inference keys
+
+Deposit one plain key per host as `apikey:venice` or `apikey:venice:<account>`.
+An ordinary inference key can read the key-scoped balance; an Admin key is not
+needed. The key is sent only to `api.venice.ai`. See the
+[consumer contract](consumer-contract.md#721-venice-diem-and-usd-balances).
 
 ### Xiaomi MiMo Token Plan keys
 

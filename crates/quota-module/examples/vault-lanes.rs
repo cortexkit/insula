@@ -1187,6 +1187,24 @@ mod tests {
     }
 
     #[test]
+    fn venice_expects_the_balance_to_be_served_from_the_vault() {
+        for id in ["apikey:venice", "apikey:venice:fixture"] {
+            for (entries, exit_code) in [(vec![healthy("venice", "vault")], 0), (vec![], 1)] {
+                let report = evaluate(
+                    granted(&[id]),
+                    usage(entries),
+                    quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                    DUAL_LANE,
+                    ENUMERATED_UNSUPPORTED,
+                );
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
+                let counts = report.counts.unwrap();
+                assert_eq!((counts.routed, counts.expected, counts.checked), (1, 1, 1));
+            }
+        }
+    }
+
+    #[test]
     fn siliconflow_regions_are_distinct_expected_vault_lanes() {
         let ids = [
             "apikey:siliconflow:fixture",
