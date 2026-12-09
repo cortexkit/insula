@@ -2167,6 +2167,39 @@ Budget amounts and refusal handling were checked against [CodexBar v0.85.0's
 tests](https://github.com/steipete/CodexBar/blob/v0.85.0/TestsPlugin/TrustedRouterPluginTests.swift)
 and insula fixtures, not a live account.
 
+### 7.21 `morse`: key budget and account balance
+
+`morse` sends one bearer-authenticated `GET https://inference.trymorse.ai/v1/key`
+without following redirects. It reads only `apikey:morse` or
+`apikey:morse:<account>` from the vault. The response names no account; the
+deposit suffix is not an identity. Multiple Morse deposits on one host are
+refused rather than choosing an arbitrary key.
+
+- A capped key publishes `key_budget`: `total` is `spend_limit.limit_micros`
+  and `remaining` is `spend_remaining.micros`, never recomputed from spend.
+  Exhaustion and a stated zero cap remain distinct. A missing or null
+  `spend_limit` publishes no key budget pool.
+- A stated `account.balance_micros` publishes `account_balance`, with no
+  `total`. A negative amount represents debt; a missing or null balance
+  does not publish a pool. If both pools are present, they are overlapping
+  constraints, not additive. Never sum them or treat the account balance as
+  headroom beyond the key budget.
+- Both pools preserve integer microdollars (`unit: "USD"`, `exponent: 6`),
+  with `basis: "reported"`, `funding: "unknown"` and no `spendable` flag.
+  The `*_credits` display fields are not used. Only the key budget can carry
+  `resetsAt`, from a readable `spend_limit.resets_at` when `reset` is not
+  `"never"`. No expiry, rate window or cadence is inferred.
+- A missing required amount, including the reported key remainder or the
+  cap's `spent_micros` counter, is `decode_failed`, as are malformed amounts
+  and responses with neither a budget nor a balance. No zero is synthesized.
+- HTTP 401 is `credential_rejected` and is reported to the vault with the
+  served record version. HTTP 403, 429, 5xx and other unsuccessful statuses
+  are `upstream_failed` with no vault report. Diagnostics do not quote
+  refusal bodies. An unfinished vault enumeration is not credential absence.
+
+Verified against [CodexBar v0.86.0's Morse plugin tests](https://github.com/steipete/CodexBar/blob/v0.86.0/TestsPlugin/MorsePluginTests.swift)
+and loopback fixtures, not a live account.
+
 <a id="fields-on-the-account-not-the-window"></a>
 
 ## 8. Account fields and keys
