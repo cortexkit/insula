@@ -110,8 +110,9 @@ const LOAD_CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1intern
 /// only on permissionDenied, and pane comments its summary call "Authoritative
 /// endpoint first: merged pools + weekly windows".
 const REMOTE_QUOTA_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
-/// The Hub user-agent version is pinned to CodexBar 2.9.1; change it only with a version verified against CodexBar.
-const HUB_USER_AGENT_VERSION: &str = "2.9.1";
+/// Hub identity for the preflight and per-model fallback, from CodexBar v0.86.0
+/// (`Sources/CodexBarCore/Providers/Antigravity/AntigravityRemoteUsageFetcher.swift`).
+const HUB_USER_AGENT_VERSION: &str = "2.38.0";
 
 /// Map Rust target identifiers to the spellings used by the Hub user agent.
 /// Like CodexBar, unlisted architectures map to `amd64`; `windows` is our explicit
@@ -2566,13 +2567,6 @@ impl AntigravityProvider {
 
         // Summary first, per-model only if it refuses. See the constants above
         // for why these are not interchangeable.
-        //
-        // NOT DEFENDED BY A UNIT TEST, and mutation-checked to confirm that:
-        // swapping this back to `quota_url` reddens nothing, because which URL is
-        // dialled is observable only against a live server. The check that would
-        // catch a revert is the post-deploy wire read -- antigravity carrying a
-        // `windowMinutes` pair (300 and 10080) rather than a single null. If that
-        // pair is ever absent again, this line is the first place to look.
         match self
             .post_quota(&self.quota_summary_url, true, body.clone(), access_token)
             .await
@@ -3329,6 +3323,60 @@ mod tests {
             quota_requests,
             server,
         }
+    }
+
+    #[tokio::test]
+    async fn cloud_requests_use_hub_for_preflight_and_fallback_but_cli_for_summary() {
+        let (capture, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (port, server) =
+            super::plugin_lane_tests::spawn_mock_server_with_request(move |request| {
+                let (headers, _) = request.split_once("\r\n\r\n").unwrap();
+                let path = headers.split_whitespace().nth(1).unwrap();
+                let agent = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("User-Agent"))
+                    .map(|(_, value)| value.trim().to_owned());
+                capture.send((path.to_owned(), agent)).unwrap();
+
+                match path {
+                    "/load" => (200, b"{}".to_vec()),
+                    "/summary" => (403, b"forbidden".to_vec()),
+                    "/quota" => (
+                        200,
+                        br#"{"buckets":[{"modelId":"gemini-flash","remainingFraction":0.75,
+                            "resetTime":"2026-09-10T18:41:37Z"}]}"#
+                            .to_vec(),
+                    ),
+                    _ => (404, b"not found".to_vec()),
+                }
+            })
+            .await;
+        let mut provider = AntigravityProvider::new();
+        provider.load_code_assist_url = format!("http://127.0.0.1:{port}/load");
+        provider.quota_summary_url = format!("http://127.0.0.1:{port}/summary");
+        provider.quota_url = format!("http://127.0.0.1:{port}/quota");
+
+        let result = provider.fetch_remote_quota("mock-token", None).await;
+        server.abort();
+        result.expect("the per-model fallback must serve quota after the summary refuses");
+
+        // CodexBar v0.86.0's AntigravityHubIdentityTests.swift uses the Hub identity
+        // for its summary too. Keep insula's CLI identity there so the paid pool is exposed.
+        let (platform, architecture) = hub_target(std::env::consts::OS, std::env::consts::ARCH);
+        let hub = format!("antigravity/hub/2.38.0 {platform}/{architecture}");
+        let cli = format!(
+            "antigravity/cli/1.3.5 (aidev_client; os_type={platform}; arch={architecture}; \
+             cl=998863838; auth_method=consumer)"
+        );
+        assert_eq!(
+            std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>(),
+            [
+                ("/load".to_owned(), Some(hub.clone())),
+                ("/summary".to_owned(), Some(cli)),
+                ("/quota".to_owned(), Some(hub)),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5068,7 +5116,7 @@ mod plugin_lane_tests {
         assert_eq!(header.name, "User-Agent");
         assert_eq!(
             header.value,
-            format!("antigravity/hub/2.9.1 {platform}/{architecture}")
+            format!("antigravity/hub/2.38.0 {platform}/{architecture}")
         );
     }
 
