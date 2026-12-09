@@ -85,6 +85,7 @@ pub mod trustedrouter;
 pub mod typesafe;
 pub mod unread_keys;
 pub mod vault_handles;
+pub mod venice;
 pub mod vercel;
 pub mod vercel_budget;
 pub mod warp;
@@ -476,6 +477,7 @@ const API_PROVIDER_SLUGS: &[(&str, &str)] = &[
     ("opencodego", "opencode-go"),
     ("openrouter", "openrouter"),
     ("trustedrouter", "trustedrouter"),
+    ("venice", "venice"),
     ("ollama", "ollama-cloud"),
     ("sakana", "sakana"),
     ("neuralwatt", "neuralwatt"),
@@ -887,6 +889,10 @@ impl Registry {
                 ),
             ),
             Box::new(morse::MorseProvider::new_with_handle_loader(
+                credential_source.clone(),
+                Arc::clone(&vault_handle_loader),
+            )),
+            Box::new(venice::VeniceProvider::new_with_handle_loader(
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
             )),

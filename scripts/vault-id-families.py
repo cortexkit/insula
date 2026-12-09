@@ -199,6 +199,11 @@ def claims(cid, fams):
     ['morse']
     >>> claims("apikey:morse-other", fams)
     []
+
+    Venice's bare and suffixed keys route to one provider; similar prefixes do not:
+
+    >>> [claims(cid, fams) for cid in ("apikey:venice", "apikey:venice:fixture", "apikey:venice-other")]
+    [['venice'], ['venice'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

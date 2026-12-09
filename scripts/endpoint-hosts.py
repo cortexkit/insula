@@ -55,6 +55,7 @@ EXPECTED: dict[str, dict[str, str]] = {
     "tripo": {"API_BASE": "openapi.tripo3d.ai"},
     "trustedrouter": {"KEY_URL": "api.trustedrouter.com"},
     "morse": {"KEY_URL": "inference.trymorse.ai"},
+    "venice": {"BILLING_URL": "api.venice.ai", "RATE_LIMITS_URL": "api.venice.ai"},
     "amp": {"SETTINGS_URL": "ampcode.com"},
     "anthropic": {
         "USAGE_URL": "api.anthropic.com",
