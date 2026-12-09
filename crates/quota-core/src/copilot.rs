@@ -23,7 +23,8 @@
 
 use async_trait::async_trait;
 use chrono::TimeZone;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
@@ -40,7 +41,8 @@ const MONTHLY_WINDOW_MINUTES: i64 = 30 * 24 * 60; // 43200
 
 #[derive(Debug, Deserialize)]
 struct CopilotUsageResponse {
-    access_type_sku: Option<serde_json::Value>,
+    access_type_sku: Option<Value>,
+    token_based_billing: Option<Value>,
     quota_snapshots: Option<QuotaSnapshots>,
     monthly_quotas: Option<QuotaCounts>,
     limited_user_quotas: Option<QuotaCounts>,
@@ -60,6 +62,10 @@ struct QuotaSnapshot {
     #[serde(default)]
     remaining: f64,
     percent_remaining: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_quota_number")]
+    credits_used: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_quota_number")]
+    overage_count: Option<f64>,
     #[serde(default)]
     quota_id: String,
     #[serde(default)]
@@ -70,6 +76,19 @@ struct QuotaSnapshot {
 struct QuotaCounts {
     completions: Option<f64>,
     chat: Option<f64>,
+}
+
+// CodexBar v0.86.0 (Sources/CodexBarCore/CopilotUsageModels.swift) accepts
+// numbers or numeric strings for these signals; unreadable values stay unknown.
+fn deserialize_quota_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let number = match Value::deserialize(deserializer)? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(number) => number.parse::<f64>().ok(),
+        _ => None,
+    };
+    Ok(number.filter(|number| number.is_finite()))
 }
 
 impl QuotaSnapshot {
@@ -86,6 +105,14 @@ impl QuotaSnapshot {
     fn used_percent(&self) -> Option<f64> {
         let remaining = self.percent_remaining?;
         Some((100.0 - remaining).max(0.0))
+    }
+
+    fn has_contradictory_zero_usage(&self) -> bool {
+        self.overage_count.is_some_and(|count| count > 0.0)
+            && self.credits_used == Some(0.0)
+            && self.percent_remaining == Some(100.0)
+            && self.entitlement > 0.0
+            && self.remaining == self.entitlement
     }
 }
 
@@ -107,6 +134,8 @@ fn snapshot_from_counts(
         entitlement,
         remaining,
         percent_remaining: Some(percent_remaining),
+        credits_used: None,
+        overage_count: None,
         quota_id: quota_id.to_string(),
         unlimited: false,
     })
@@ -166,12 +195,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         .map_err(|e| FetchError::Decode(format!("copilot usage not decodable: {e}")))?;
 
     // Ended subscriptions can still carry old quota figures; do not publish them.
-    if response
-        .access_type_sku
-        .as_ref()
-        .and_then(serde_json::Value::as_str)
-        == Some("subscription_ended")
-    {
+    if response.access_type_sku.as_ref().and_then(Value::as_str) == Some("subscription_ended") {
         return Err(FetchError::NoQuotaReported(
             "Copilot subscription ended".to_string(),
         ));
@@ -191,7 +215,17 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     // Prefer the direct quota_snapshots; fall back to monthly/limited counts.
     let named_monthly = response.quota_snapshots.is_none() && response.monthly_quotas.is_some();
     let (premium, chat) = match response.quota_snapshots {
-        Some(snapshots) => (snapshots.premium_interactions, snapshots.chat),
+        Some(snapshots) => {
+            // Token billing can report overage while the premium snapshot still
+            // shows a full quota and zero credits. Omit that misleading window.
+            // CodexBar v0.86.0: Sources/CodexBarCore/Providers/Copilot/CopilotUsageFetcher.swift.
+            let token_based_billing =
+                matches!(response.token_based_billing, Some(Value::Bool(true)));
+            let premium = snapshots
+                .premium_interactions
+                .filter(|premium| !(token_based_billing && premium.has_contradictory_zero_usage()));
+            (premium, snapshots.chat)
+        }
         None => {
             let monthly = response.monthly_quotas;
             let limited = response.limited_user_quotas;
@@ -286,6 +320,64 @@ impl UsageProvider for CopilotProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CodexBar v0.86.0 (Tests/CodexBarTests/CopilotUsageFetcherTests.swift)
+    // reproduces a full premium quota despite 100 reported overages.
+    const TOKEN_BILLING_OVERAGE: &[u8] = br#"{
+        "copilot_plan":"individual","token_based_billing":true,"quota_reset_date":"2026-12-01",
+        "quota_snapshots":{
+            "premium_interactions":{"entitlement":1500,"remaining":1500,"quota_remaining":1500,
+                "percent_remaining":100,"credits_used":0,"overage_count":100,
+                "quota_id":"premium_interactions","unlimited":false,"token_based_billing":true},
+            "chat":{"unlimited":true,"credits_used":0}
+        }
+    }"#;
+
+    #[test]
+    fn token_billing_overage_omits_only_the_contradictory_premium_window() {
+        let usage = normalize_usage(TOKEN_BILLING_OVERAGE).unwrap();
+        assert!(usage.primary.is_none());
+        assert!(usage.secondary.is_none());
+
+        let mut body: Value = serde_json::from_slice(TOKEN_BILLING_OVERAGE).unwrap();
+        let snapshots = &mut body["quota_snapshots"];
+        // The guard is for premium only, even when chat reports the same counts.
+        snapshots["chat"] = snapshots["premium_interactions"].clone();
+        snapshots["chat"]["quota_id"] = serde_json::json!("chat");
+        snapshots["premium_interactions"]["credits_used"] = serde_json::json!("0");
+        snapshots["premium_interactions"]["overage_count"] = serde_json::json!("100");
+
+        let usage = normalize_usage(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(usage.primary.is_none());
+        assert_eq!(usage.secondary.unwrap().used_percent, 0.0);
+    }
+
+    #[test]
+    fn token_billing_without_overage_keeps_unused_premium_window() {
+        let mut body: Value = serde_json::from_slice(TOKEN_BILLING_OVERAGE).unwrap();
+        body["quota_snapshots"]["premium_interactions"]["overage_count"] = serde_json::json!(0);
+
+        let usage = normalize_usage(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 0.0);
+    }
+
+    #[test]
+    fn token_billing_with_missing_credit_fields_keeps_premium_window() {
+        for field in ["credits_used", "overage_count"] {
+            let mut body: Value = serde_json::from_slice(TOKEN_BILLING_OVERAGE).unwrap();
+            body["quota_snapshots"]["premium_interactions"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+
+            let usage = normalize_usage(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(
+                usage.primary.map(|window| window.used_percent),
+                Some(0.0),
+                "missing {field}"
+            );
+        }
+    }
 
     #[test]
     fn ended_subscription_explains_why_quotas_are_unavailable() {
