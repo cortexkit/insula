@@ -1187,6 +1187,24 @@ mod tests {
     }
 
     #[test]
+    fn morse_expects_the_reading_to_be_served_from_the_vault() {
+        for id in ["apikey:morse", "apikey:morse:fixture"] {
+            for (source, exit_code) in [("vault", 0), ("env", 1)] {
+                let report = evaluate(
+                    granted(&[id]),
+                    usage(vec![healthy("morse", source)]),
+                    quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                    DUAL_LANE,
+                    ENUMERATED_UNSUPPORTED,
+                );
+                let counts = report.counts.unwrap();
+                assert_eq!((counts.routed, counts.expected, counts.checked), (1, 1, 1));
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
+            }
+        }
+    }
+
+    #[test]
     fn siliconflow_regions_are_distinct_expected_vault_lanes() {
         let ids = [
             "apikey:siliconflow:fixture",

@@ -75,6 +75,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
 | `apikey:tripo` | `tripo` (a Tripo API key; vault-only) |
 | `apikey:trustedrouter` | `trustedrouter` (a TrustedRouter inference API key; vault-only) |
+| `apikey:morse` | `morse` (a Morse inference API key; vault-only) |
 | `apikey:litellm` | `litellm` (a virtual key for the configured LiteLLM proxy) |
 | `apikey:cline-pass` | `clinepass` (a Cline plan API key) |
 | `apikey:chatbox` | `chatbox` (a Chatbox AI license key) |
@@ -107,6 +108,14 @@ Deposit one plain inference API key per host as `apikey:trustedrouter` or
 identity. There is no environment or local-file fallback. insula sends the key
 as a bearer only to `api.trustedrouter.com` to read that key's budget. See the
 [consumer contract](consumer-contract.md#720-trustedrouter-per-key-budget).
+
+### Morse API keys
+
+Deposit one plain inference API key per host as `apikey:morse` or
+`apikey:morse:<account>`. The suffix labels the deposit, not an account
+identity. insula sends the key as a bearer only to `inference.trymorse.ai` to
+read the key budget or account balance. There is no `MORSE_API_KEY`
+environment fallback. See the [consumer contract](consumer-contract.md#721-morse-key-budget-and-account-balance).
 
 ### Xiaomi MiMo Token Plan keys
 

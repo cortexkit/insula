@@ -190,6 +190,15 @@ def claims(cid, fams):
     ['trustedrouter']
     >>> claims("apikey:trustedrouter:fixture", fams)
     ['trustedrouter']
+
+    Morse follows the same vault-only routing:
+
+    >>> claims("apikey:morse", fams)
+    ['morse']
+    >>> claims("apikey:morse:fixture", fams)
+    ['morse']
+    >>> claims("apikey:morse-other", fams)
+    []
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

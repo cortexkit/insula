@@ -55,6 +55,7 @@ pub mod mimo;
 pub mod minimax;
 pub mod model;
 pub mod money;
+pub mod morse;
 pub mod muse;
 pub mod neuralwatt;
 pub mod ollama;
@@ -885,6 +886,10 @@ impl Registry {
                     Arc::clone(&vault_handle_loader),
                 ),
             ),
+            Box::new(morse::MorseProvider::new_with_handle_loader(
+                credential_source.clone(),
+                Arc::clone(&vault_handle_loader),
+            )),
         ]);
         // A real source means the empty mapping is "not answered yet" until the
         // first enumeration returns, not "this host holds no vault credentials".
