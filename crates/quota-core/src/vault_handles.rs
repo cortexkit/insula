@@ -554,6 +554,8 @@ impl VaultHandleLoader {
 
     pub fn morse_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Morse)
+    }
+
     pub fn venice_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Venice)
     }
