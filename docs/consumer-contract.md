@@ -845,6 +845,13 @@ A record in `needs_reauth` is not fetched at all until it is repaired, so
 continued `credential_unusable` until the vault shows the repair is expected,
 not evidence that the repair failed.
 
+A record in the vault's `retired` state is dropped from the listing before
+anything reads it: it produces no entry, no account id and no handle, exactly
+like a record that was deleted. If it was a provider's only login, that provider
+leaves the payload as unconfigured. A `needs_reauth` record, or one in a state
+this build doesn't know, still produces its `credential_unusable` entry.
+(Proven by `a_retired_record_is_neither_polled_nor_counted_as_an_account`.)
+
 **Proven by:** `replaced_record_acceleration_needs_a_version_basis_and_reports_only_real_backoff`,
 `enumeration_version_and_reactivation_accelerate_while_needs_reauth_suppresses_fetch`,
 `refresh_loop_reactivated_handle_is_admitted_within_one_discovery_interval`,

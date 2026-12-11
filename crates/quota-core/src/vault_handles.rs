@@ -214,6 +214,9 @@ pub struct SnapshotInstall {
     pub reactivated_ids: HashSet<String>,
 }
 
+/// The vault's record state for a credential taken out of use for good.
+const RETIRED_STATE: &str = "retired";
+
 /// Shared installed scoped snapshot read synchronously by every provider.
 pub struct VaultHandleLoader {
     state: Mutex<LoaderState>,
@@ -277,7 +280,14 @@ impl VaultHandleLoader {
     /// A zero-grant result is deauthorisation, not an inventory fact, so the
     /// previous snapshot is retained. Any positive grant count, including an
     /// explicit empty row list, is authoritative.
-    pub fn install_snapshot(&self, snapshot: ScopedSnapshot, now: Instant) -> SnapshotInstall {
+    pub fn install_snapshot(&self, mut snapshot: ScopedSnapshot, now: Instant) -> SnapshotInstall {
+        // A retired record is one the person removed from use; the vault keeps
+        // it only as history. It is not an account to poll or to publish as
+        // broken, so it leaves the snapshot here, before every reader (handle
+        // mapping, account ids, enrichment lookups) sees it. Only the exact
+        // `retired` state is dropped: `needs_reauth` and any state this build
+        // doesn't know stay, so an unreadable login is still reported.
+        snapshot.rows.retain(|row| row.state != RETIRED_STATE);
         let mut state = self
             .state
             .lock()
@@ -918,6 +928,33 @@ mod tests {
 
     fn install(loader: &VaultHandleLoader, rows: Vec<ScopedRowState>) -> SnapshotInstall {
         loader.install_snapshot(ScopedSnapshot { grants: 1, rows }, Instant::now())
+    }
+
+    #[test]
+    fn a_retired_record_is_neither_polled_nor_counted_as_an_account() {
+        let loader = VaultHandleLoader::default();
+        let mut retired = row("oauth:anthropic:old", "oauth");
+        retired.state = "retired".to_string();
+        retired.account_id = Some("retired-account".to_string());
+        let mut reauth = row("oauth:anthropic:stale", "oauth");
+        reauth.state = "needs_reauth".to_string();
+        install(
+            &loader,
+            vec![row("oauth:anthropic", "oauth"), retired, reauth],
+        );
+        let ids: Vec<_> = loader
+            .anthropic_handles()
+            .unwrap()
+            .iter()
+            .filter_map(CredentialHandle::vault_credential_id)
+            .map(str::to_string)
+            .collect();
+        // A login that needs signing in again is still polled and reported.
+        assert_eq!(ids, ["oauth:anthropic", "oauth:anthropic:stale"]);
+        assert!(loader.account_ids_for_provider("claude").is_empty());
+        assert!(!loader
+            .installed_credential_ids()
+            .contains(&"oauth:anthropic:old".to_string()));
     }
 
     #[test]
