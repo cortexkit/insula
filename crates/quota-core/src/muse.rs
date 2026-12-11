@@ -386,7 +386,11 @@ impl MuseProvider {
         let storage = login
             .storage
             .unwrap_or_else(|| "an external store".to_string());
-        Err(FetchError::CredentialUnusable(format!(
+        // insula reads no OS credential store by design, so a CLI login kept
+        // there gives it nothing to use: the same as no login. Reporting it as
+        // unusable kept a permanent broken Muse row on every computer where the
+        // CLI is signed in but nobody gave insula a key.
+        Err(FetchError::NoSession(format!(
             "the Muse CLI keeps its token in {storage}, which insula does not read; \
              deposit the token in the vault as apikey:muse"
         )))
@@ -861,9 +865,10 @@ pub(crate) mod tests {
     }
 
     /// The CLI default on macOS: the file names the login, the token lives in
-    /// the OS credential store. That's a configured credential we can't use, not an absent one.
+    /// the OS credential store, which insula never reads. With no vault key that
+    /// leaves insula nothing to use, so Muse reads as not configured.
     #[test]
-    fn a_keychain_only_login_is_unusable_not_absent() {
+    fn a_keychain_only_login_is_absent_for_insula() {
         let dir = scratch("keychain");
         let path = dir.path().join("auth.json");
         std::fs::write(
@@ -873,7 +878,7 @@ pub(crate) mod tests {
         .unwrap();
         let provider = provider(env_with(&[(AUTH_PATH_ENV, path.to_str().unwrap())]));
         let error = provider.local_token().unwrap_err();
-        assert_eq!(error.error_class(), "credential_unusable");
+        assert_eq!(error.error_class(), "credential_absent");
         assert!(format!("{error:?}").contains("apikey:muse"), "{error:?}");
     }
 
