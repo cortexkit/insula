@@ -46,6 +46,15 @@
 //! `AntigravityQuotaSummaryParser.swift:96-173`. Upstream also picks a
 //! representative bucket for its menu bar; insula deliberately doesn't.
 //!
+//! CodexBar v0.87.0 removed its remote OAuth and desktop loopback quota probes
+//! in favor of the documented CLI JSON report and opt-in statusLine snapshot.
+//! For the retired probe and Hub identity references, read the remote fetcher
+//! and Hub identity tests at v0.86.0, the remote refusal fixture at commit
+//! `837d30dff34ba4bd7a7b99abd120c37e2ae44c9f`, and the quota source parity tests
+//! at v0.70.0.
+//! `scripts/parity-citations.py` checks these historical references against the
+//! current tag; the CLI replacement does not document the retired protocol.
+//!
 //! Cadence precedence follows upstream at v0.70.0 (`quotaCadenceCandidates` in
 //! the same `AntigravityStatusProbe.swift`; fixtures in
 //! `Tests/CodexBarTests/AntigravityQuotaSourceParityTests.swift`): a bucket's
