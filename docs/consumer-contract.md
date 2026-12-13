@@ -915,14 +915,15 @@ Prefer marking a reading as built from an incomplete set.
 There is no per-entry flag saying a window set is complete, because the
 producer guarantees it instead:
 
-- a window set is complete unless the entry carries an error; publishing a
-  subset silently is a defect in this module;
+- a window set is complete unless the entry carries an error or the provider's
+  contract documents independently validated windows (see
+  [Mistral budgets](#69-mistral-api-and-vibe-budgets));
 - a lane that cannot enumerate an account's windows reports that through the
   error classes (`no_quota_reported` if the upstream states there is nothing,
   `decode_failed` if its answer could not be read) rather than publishing what
   it managed to read;
-- so a consumer may treat the windows on an entry without `error` as all of
-  them.
+- absent a documented exception, a consumer may treat the windows on an entry
+  without `error` as all of them.
 
 <a id="the-other-window-fields"></a>
 
@@ -1303,6 +1304,36 @@ missing) and is not reported; other non-200 statuses are also `upstream_failed`.
 `only_exact_reported_utc_boundaries_define_the_period`,
 `missing_or_invalid_counts_and_dates_do_not_become_usage`, and
 `zero_allowance_reports_no_quota_without_inventing_a_window`.
+
+### 6.9 `mistral`: API and Vibe budgets
+
+`mistral` publishes `apiProvider: "mistral"`. Deposit one plain API key with
+`see_org_inference_usage` as `apikey:mistral` or `apikey:mistral:<account>`.
+The deposit suffix labels a key, not a verified account. The vault loader refuses
+competing keys. Insula sends the key as `x-api-key` only on
+`GET https://api.mistral.ai/v1/billing/budget`. It does not follow redirects,
+read an environment key or browser session, or make a model request.
+
+- `api_budget` is `usage.primary`; `vibe_budget` is the named extra window
+  `mistral-monthly-plan` (title `Monthly Plan`). Each uses its reported
+  `usage_percentage`, capped at 100. A readable `reset_at` supplies `resetsAt`.
+  Neither the title nor a reset date establishes a cadence, so `windowMinutes`
+  and `windowKind` are absent. These are allowances, not prepaid money: no
+  `spend` pool, monetary amounts, or inferred counts are published.
+- The budgets are validated independently. A valid budget is served even if its
+  sibling is absent, null, or malformed. An omitted window does not mean zero
+  usage. If both budgets are absent or null, a 200 reply means
+  `no_quota_reported`. If the JSON is unreadable, is not an object, or has a
+  malformed non-null budget and no valid budget, it means `decode_failed`.
+- An HTTP 401 is `credential_rejected` and is reported to the vault with the
+  served record version. A 403 is `no_quota_reported` (the key may lack budget
+  access) and does not invalidate the key. Other non-200 statuses are
+  `upstream_failed`. No refusal quotes the body or key.
+
+Unlike [CodexBar v0.87.0](https://github.com/steipete/CodexBar/blob/v0.87.0/TestsLinux/MistralBudgetAPITests.swift),
+insula deliberately distinguishes permission refusal from a dead key and an
+unreadable reply from a reply without budgets. Verified with the tagged test
+data and local mock responses, not a live account.
 
 <a id="spend-is-money-and-it-fails-in-the-opposite-direction-from-a-window"></a>
 

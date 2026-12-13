@@ -77,6 +77,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:trustedrouter` | `trustedrouter` (a TrustedRouter inference API key; vault-only) |
 | `apikey:morse` | `morse` (a Morse inference API key; vault-only) |
 | `apikey:venice` | `venice` (a Venice inference API key; vault-only) |
+| `apikey:mistral` | `mistral` (a Mistral API key with `see_org_inference_usage`; vault-only) |
 | `apikey:litellm` | `litellm` (a virtual key for the configured LiteLLM proxy) |
 | `apikey:cline-pass` | `clinepass` (a Cline plan API key) |
 | `apikey:chatbox` | `chatbox` (a Chatbox AI license key) |

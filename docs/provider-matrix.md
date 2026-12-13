@@ -1,6 +1,6 @@
 # Provider matrix
 
-55 providers registered.
+56 providers registered.
 
 This is the public inventory of `Registry::with_defaults` in
 `crates/quota-core/src/lib.rs`, not a porting plan or a parity-review ledger.
@@ -51,6 +51,7 @@ on every operating system. The public wire semantics are in
 | `trustedrouter` | Vault `apikey:trustedrouter[:<account>]` only | `GET https://api.trustedrouter.com/v1/key` | Reported per-key remaining USD budget and cap in exact microdollars, or an unlimited pool with no amounts; no window or reset. Verified with [CodexBar v0.85.0](https://github.com/steipete/CodexBar/blob/v0.85.0/TestsPlugin/TrustedRouterPluginTests.swift) and insula fixtures, not a live account |
 | `morse` | Vault `apikey:morse[:<account>]` only | `GET https://inference.trymorse.ai/v1/key` | Exact USD key budget and signed account balance as separate pools when reported; only a stated, readable budget reset, no rate windows. Verified with [CodexBar v0.86.0](https://github.com/steipete/CodexBar/blob/v0.86.0/TestsPlugin/MorsePluginTests.swift) and loopback fixtures, not a live account |
 | `venice` | Vault `apikey:venice[:<account>]` only | `GET https://api.venice.ai/api/v1/billing/balance`, then `/api/v1/api_keys/rate_limits` on 401/403 | Separate exact DIEM and USD balances, including debt; denied API access marks pools unspendable. No rate window. CodexBar v0.86.0 fixtures only |
+| `mistral` | Vault `apikey:mistral[:<account>]` only; key needs `see_org_inference_usage` | `GET https://api.mistral.ai/v1/billing/budget` | API and Vibe utilization windows with reported resets only; no stated cadence or spend pool. [CodexBar v0.87.0](https://github.com/steipete/CodexBar/blob/v0.87.0/TestsLinux/MistralBudgetAPITests.swift) and local mock fixtures only |
 | `litellm` | `LITELLM_API_KEY`; vault `apikey:litellm[:<account>]`; live config `litellm.base_url` | Configured proxy: `GET /key/info`, `/user/info`, `/team/info` | Separate personal/member and team USD budget pools; scoped member spend only, optional membership failures preserve known budgets. No cap means no capacity. CodexBar v0.83.0 fixtures only |
 | `alibaba` | `ALIBABA_CODING_PLAN_API_KEY`, `ALIBABA_QWEN_API_KEY`, `DASHSCOPE_API_KEY`; region/URL overrides | `POST https://modelstudio.console.alibabacloud.com/data/api.json` or `https://bailian.console.aliyun.com/data/api.json`, `queryCodingPlanInstanceInfoV2` | 5h / weekly / monthly |
 | `chatbox` | `CHATBOX_LICENSE_KEY`; vault `apikey:chatbox` | `GET https://api.chatboxai.app/api/license/detail/realtime` (the bare license key as `Authorization`) | Usable plan's compute-point window with the stated next refresh as reset, no stated cadence; reward, top-up, image and legacy combined allowances as resetless pools; license end as `subscriptionEndsAt`. Tested against upstream fixtures only |
