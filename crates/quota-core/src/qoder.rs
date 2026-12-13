@@ -2,7 +2,8 @@
 //!
 //! The cookies of a `cookie:qoder.com` vault deposit are sent with Qoder's
 //! browser headers. The base quota and optional shared quota are
-//! merged into one primary percentage window.
+//! merged into one primary percentage window. A zero-cap member reading can
+//! also carry an undated organization credit pool.
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
 //! logged-in Qoder session. Endpoint and request headers, base/shared
@@ -21,18 +22,19 @@
 //! `scripts/parity-citations.py`, which reports a cited file that is gone at the
 //! current anchor until its module says what replaced it.)
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     cookie_jar::CookieJar,
     env,
     http::{Header, JsonRequest},
-    model::{ProviderUsage, RateWindow, Usage},
+    model::{Amount, Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Usage},
+    money::parse_amount,
     provider::{FetchError, UsageProvider},
 };
 
@@ -42,9 +44,12 @@ pub const PROVIDER_NAME: &str = "qoder";
 const COOKIE_FAMILY: &str = "cookie:qoder.com";
 
 const USAGE_URL: &str = "https://qoder.com/api/v2/me/usages/big_model_credits";
+const ORGANIZATION_USAGE_URL: &str = "https://qoder.com/sash/api/v2/me/usage";
 const ORIGIN: &str = "https://qoder.com";
 const REFERER: &str = "https://qoder.com/account/usage";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const ORGANIZATION_TIMEOUT: Duration = Duration::from_secs(3);
+const ORGANIZATION_START_LIMIT: Duration = Duration::from_secs(16);
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -158,6 +163,10 @@ fn parse_reset_at(value: &Value) -> Option<String> {
 
 /// Normalize Qoder's member quota response into one primary usage window.
 pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
+    normalize_member(body).map(|(usage, _)| usage)
+}
+
+fn normalize_member(body: &[u8]) -> Result<(Usage, bool), FetchError> {
     let response: QoderUsageResponse =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).map_err(|error| {
             FetchError::Decode(format!("qoder usage response not decodable: {error}"))
@@ -173,8 +182,9 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         .and_then(|quota| quota.quota_summary.as_ref());
     let used_percent = merged_usage_percentage(base, shared)?.clamp(0.0, 100.0);
     let resets_at = response.next_reset_at.as_ref().and_then(parse_reset_at);
+    let zero_cap = base.limit_value == 0.0 && shared.is_none_or(|quota| quota.limit_value == 0.0);
 
-    Ok(Usage {
+    let usage = Usage {
         primary: Some(RateWindow {
             window_kind: None,
             used_percent,
@@ -190,6 +200,100 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         secondary: None,
         tertiary: None,
         extra_rate_windows: None,
+    };
+    Ok((usage, zero_cap))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizationResponse {
+    display_mode: String,
+    qoder_usage: OrganizationUsage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizationUsage {
+    user_type: String,
+    usage_type: Option<String>,
+    is_quota_exceeded: Option<bool>,
+    org_resource_package: OrganizationPackage,
+}
+
+#[derive(Deserialize)]
+struct OrganizationPackage {
+    used: Box<RawValue>,
+    cap: Box<RawValue>,
+    remaining: Option<Box<RawValue>>,
+    available: Option<bool>,
+}
+
+fn credit_amount(raw: &RawValue) -> Option<Amount> {
+    parse_amount(raw.get(), "credits").filter(|amount| amount.minor >= 0)
+}
+
+fn credit_difference(cap: &Amount, used: &Amount) -> Option<Amount> {
+    // Align the decimal places before subtracting so a float round-trip cannot
+    // increase the reported balance. The parser bounds each exponent to nine.
+    let exponent = cap.exponent.max(used.exponent);
+    let align = |amount: &Amount| {
+        i128::from(amount.minor) * 10_i128.pow(u32::from(exponent - amount.exponent))
+    };
+    let minor = (align(cap) - align(used)).max(0);
+    Some(Amount {
+        minor: i64::try_from(minor).ok()?,
+        exponent,
+        unit: cap.unit.clone(),
+    })
+}
+
+fn normalize_organization(body: &[u8]) -> Option<Pool> {
+    // CodexBar v0.87.0, Sources/CodexBarCore/Resources/Plugins/qoder.js:
+    // the Sash response identifies Teams and describes the separate package;
+    // its top-level usage dates are not dates for that package.
+    let response: OrganizationResponse =
+        crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).ok()?;
+    let usage = response.qoder_usage;
+    let package = usage.org_resource_package;
+    if response.display_mode != "qoder"
+        || usage.user_type != "teams"
+        || usage
+            .usage_type
+            .as_deref()
+            .is_some_and(|kind| kind != "credits")
+        || package.available == Some(false)
+    {
+        return None;
+    }
+    let cap = credit_amount(&package.cap).filter(|amount| amount.minor > 0)?;
+    let used = credit_amount(&package.used)?;
+    let exceeded = usage.is_quota_exceeded == Some(true);
+    let (remaining, basis, spendable) = match package.remaining {
+        // A positive remainder overrides stale used or exceeded indicators.
+        Some(raw) => {
+            let amount = credit_amount(&raw)?;
+            let spendable = (exceeded && amount.minor == 0).then_some(false);
+            (Some(amount), PoolBasis::Reported, spendable)
+        }
+        None if exceeded => (None, PoolBasis::Unstated, Some(false)),
+        None => (
+            Some(credit_difference(&cap, &used)?),
+            PoolBasis::Derived,
+            None,
+        ),
+    };
+
+    Some(Pool {
+        id: "organization_credits".to_string(),
+        label: "Organization credits".to_string(),
+        funding: PoolFunding::Unknown,
+        remaining,
+        total: Some(cap),
+        basis,
+        spendable,
+        resets_at: None,
+        expires_at: None,
+        unlimited: None,
     })
 }
 
@@ -202,10 +306,26 @@ fn request_cookie_header(jar: &CookieJar) -> Option<String> {
     (!jar.cookies.is_empty()).then(|| jar.header())
 }
 
+fn usage_request(url: &str, cookie: &str, timeout: Duration) -> JsonRequest {
+    JsonRequest::get(url)
+        .timeout(timeout)
+        .header(Header::new("Cookie", cookie))
+        .header(Header::new("Accept", "application/json, text/plain, */*"))
+        .header(Header::new("Accept-Language", "en-US,en;q=0.9"))
+        .header(Header::new("User-Agent", USER_AGENT))
+        .header(Header::new("Origin", ORIGIN))
+        .header(Header::new("Referer", REFERER))
+        .header(Header::new("X-Requested-With", "XMLHttpRequest"))
+        .header(Header::new("Bx-V", "2.5.35"))
+}
+
 /// The Qoder session-cookie usage provider.
 pub struct QoderProvider {
     vault: crate::cookie_vault::CookieVault,
     http: reqwest::Client,
+    organization_http: Option<reqwest::Client>,
+    usage_url: String,
+    organization_usage_url: String,
 }
 
 impl QoderProvider {
@@ -215,6 +335,11 @@ impl QoderProvider {
     ) -> Self {
         Self {
             http: crate::http::provider_client(),
+            // The optional probe never follows a redirect: the deposited cookie
+            // is sent to the configured usage endpoint at most once per poll.
+            organization_http: crate::http::provider_client_without_redirects().ok(),
+            usage_url: USAGE_URL.to_string(),
+            organization_usage_url: ORGANIZATION_USAGE_URL.to_string(),
             vault: crate::cookie_vault::CookieVault::new(
                 credential_source,
                 handle_loader,
@@ -305,6 +430,7 @@ impl UsageProvider for QoderProvider {
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         let result: Result<ProviderUsage, FetchError> = async {
+            let started = Instant::now();
             let (jar, source) = self.vault.jar_for(handle).await?;
             // Qoder's importer does not designate one session-cookie name, so send
             // every deposited cookie.
@@ -320,21 +446,29 @@ impl UsageProvider for QoderProvider {
                 ));
             }
 
-            let body = JsonRequest::get(USAGE_URL)
-                .timeout(REQUEST_TIMEOUT)
-                .header(Header::new("Cookie", cookie))
-                .header(Header::new("Accept", "application/json, text/plain, */*"))
-                .header(Header::new("Accept-Language", "en-US,en;q=0.9"))
-                .header(Header::new("User-Agent", USER_AGENT))
-                .header(Header::new("Origin", ORIGIN))
-                .header(Header::new("Referer", REFERER))
-                .header(Header::new("X-Requested-With", "XMLHttpRequest"))
-                .header(Header::new("Bx-V", "2.5.35"))
+            let body = usage_request(&self.usage_url, &cookie, REQUEST_TIMEOUT)
                 .send(&self.http)
                 .await?;
-            let usage = normalize_usage(&body)?;
+            let (usage, zero_cap) = normalize_member(&body)?;
+            let mut entry = ProviderUsage::healthy(PROVIDER_NAME, None, source, usage);
 
-            Ok(ProviderUsage::healthy(PROVIDER_NAME, None, source, usage))
+            // CodexBar v0.87.0 qoder.js probes only a valid zero-cap member and
+            // leaves time to deliver the member reading even if the probe fails.
+            if let Some(http) = self
+                .organization_http
+                .as_ref()
+                .filter(|_| zero_cap && started.elapsed() <= ORGANIZATION_START_LIMIT)
+            {
+                let body =
+                    usage_request(&self.organization_usage_url, &cookie, ORGANIZATION_TIMEOUT)
+                        .send(http)
+                        .await;
+                entry.spend = body
+                    .ok()
+                    .and_then(|body| normalize_organization(&body))
+                    .map(|pool| vec![pool]);
+            }
+            Ok(entry)
         }
         .await;
         FetchAttempt::from_provider_usage(result)
@@ -344,6 +478,257 @@ impl UsageProvider for QoderProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault_handles::VaultHandleLoader;
+    use crate::vercel::testkit::{credential, MockSource};
+    use std::sync::{Arc, Mutex};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    // CodexBar v0.87.0, TestsPlugin/QoderTeamsOrgBalanceTests.swift: memberJSON,
+    // nonzeroMemberJSON, and organizationJSON, with unrelated fields omitted.
+    const EMPTY_MEMBER: &str = r#"{
+        "total_quota": {"quota_summary": {
+            "used_value": 0, "limit_value": 0, "remaining_value": 0, "usage_percentage": 0
+        }},
+        "nextResetAt": 1767225600000
+    }"#;
+    const NONEMPTY_MEMBER: &str = r#"{
+        "total_quota": {"quota_summary": {
+            "used_value": 25, "limit_value": 100, "remaining_value": 75, "usage_percentage": 25
+        }},
+        "nextResetAt": 1800000000000
+    }"#;
+    const ORGANIZATION: &str = r#"{
+        "displayMode": "qoder",
+        "qoderUsage": {
+            "userType": "teams", "usageType": "credits", "isQuotaExceeded": false,
+            "expiresAt": 1800000000000, "refreshAt": 1800000000000,
+            "orgResourcePackage": {"used": 1200, "remaining": 3800, "cap": 5000, "available": true}
+        }
+    }"#;
+    const COOKIE: &str = "session=fixture; preferences=fixture";
+    const MEMBER_REQUEST: &str = "GET /api/v2/me/usages/big_model_credits HTTP/1.1";
+    const ORGANIZATION_REQUEST: &str = "GET /sash/api/v2/me/usage HTTP/1.1";
+
+    async fn mock_poll(member: (u16, &str), org: (u16, &str)) -> (FetchAttempt, Vec<String>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let member = (member.0, member.1.to_string());
+        let org = (org.0, org.1.to_string());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request = crate::loopback::read_request(&mut stream).await;
+                let (status, body) = match request.lines().next().unwrap() {
+                    MEMBER_REQUEST => (member.0, member.1.as_str()),
+                    ORGANIZATION_REQUEST => (org.0, org.1.as_str()),
+                    _ => (404, "{}"),
+                };
+                recorded.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\nlocation: /unexpected\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let id = "cookie:qoder.com:fixture";
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(id, "cookie")]);
+        let (source, reports) = MockSource::serving(&[(id, credential(COOKIE, 1))]);
+        let mut provider = QoderProvider::new_with_handle_loader(Some(source), loader);
+        let loopback = |url| format!("{base}{}", reqwest::Url::parse(url).unwrap().path());
+        provider.usage_url = loopback(USAGE_URL);
+        provider.organization_usage_url = loopback(ORGANIZATION_USAGE_URL);
+        let handle = provider.handles().unwrap().remove(0);
+        let attempt = provider.fetch_handle(&handle).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert!(
+            reports.lock().unwrap().is_empty(),
+            "cookie auth is not reported to the vault"
+        );
+        (
+            attempt,
+            Arc::try_unwrap(requests).unwrap().into_inner().unwrap(),
+        )
+    }
+
+    fn assert_request_order(requests: &[String], expected: &[&str]) {
+        let lines: Vec<_> = requests
+            .iter()
+            .map(|request| request.lines().next().unwrap())
+            .collect();
+        assert_eq!(lines, expected);
+    }
+
+    #[tokio::test]
+    async fn empty_teams_member_keeps_its_window_beside_one_organization_pool() {
+        let (attempt, requests) = mock_poll((200, EMPTY_MEMBER), (200, ORGANIZATION)).await;
+        assert_request_order(&requests, &[MEMBER_REQUEST, ORGANIZATION_REQUEST]);
+        for request in &requests {
+            let header = |key| {
+                request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then(|| value.trim()))
+            };
+            assert_eq!(header("cookie"), Some(COOKIE));
+            assert_eq!(header("origin"), Some("https://qoder.com"));
+            assert_eq!(header("referer"), Some("https://qoder.com/account/usage"));
+        }
+        let usage = attempt.usage.unwrap();
+        assert_eq!(usage, normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap());
+        let member = usage.primary.unwrap();
+        assert_eq!(member.used_percent, 0.0);
+        assert_eq!(member.resets_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            attempt.pools.unwrap(),
+            vec![Pool {
+                id: "organization_credits".to_string(),
+                label: "Organization credits".to_string(),
+                funding: PoolFunding::Unknown,
+                remaining: Some(Amount {
+                    minor: 3800,
+                    exponent: 0,
+                    unit: "credits".to_string()
+                }),
+                total: Some(Amount {
+                    minor: 5000,
+                    exponent: 0,
+                    unit: "credits".to_string()
+                }),
+                basis: PoolBasis::Reported,
+                spendable: None,
+                resets_at: None,
+                expires_at: None,
+                unlimited: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn organization_exhaustion_does_not_override_a_positive_or_invent_a_missing_remainder() {
+        // CodexBar v0.87.0, TestsPlugin/QoderTeamsOrgBalanceTests.swift:
+        // exhaustedOrganizationJSON, positiveBalanceOrganizationJSON and
+        // flagOnlyExhaustedOrganizationJSON.
+        let exceeded =
+            ORGANIZATION.replace("\"isQuotaExceeded\": false", "\"isQuotaExceeded\": true");
+        let zero = exceeded.replace("3800", "0").replace("1200", "0");
+        let pool = normalize_organization(zero.as_bytes()).unwrap();
+        assert_eq!(pool.remaining.unwrap().minor, 0);
+        assert_eq!(pool.basis, PoolBasis::Reported);
+        assert_eq!(pool.spendable, Some(false));
+
+        let positive = exceeded.replace("3800", "100").replace("1200", "5000");
+        let pool = normalize_organization(positive.as_bytes()).unwrap();
+        assert_eq!(pool.remaining.unwrap().minor, 100);
+        assert_eq!(pool.spendable, None);
+
+        let unknown = zero.replace("\"remaining\": 0, ", "");
+        let pool = normalize_organization(unknown.as_bytes()).unwrap();
+        assert_eq!(pool.remaining, None);
+        assert_eq!(pool.basis, PoolBasis::Unstated);
+        assert_eq!(pool.spendable, Some(false));
+    }
+
+    #[test]
+    fn organization_credit_amounts_are_exact_and_never_derived_from_unreadable_data() {
+        let precise = ORGANIZATION
+            .replace("5000", "10000000")
+            .replace("3800", "9007199.254740993");
+        let amount = normalize_organization(precise.as_bytes())
+            .unwrap()
+            .remaining
+            .unwrap();
+        assert_eq!((amount.minor, amount.exponent), (9_007_199_254_740_993, 9));
+
+        let unstated = ORGANIZATION.replace("\"remaining\": 3800, ", "");
+        let fractional = unstated.replace("1200", "1199.999999999");
+        let pool = normalize_organization(fractional.as_bytes()).unwrap();
+        assert_eq!(pool.basis, PoolBasis::Derived);
+        let amount = pool.remaining.unwrap();
+        assert_eq!((amount.minor, amount.exponent), (3_800_000_000_001, 9));
+        let over_cap = unstated.replace("1200", "5001");
+        assert_eq!(
+            normalize_organization(over_cap.as_bytes())
+                .unwrap()
+                .remaining
+                .unwrap()
+                .minor,
+            0
+        );
+
+        for malformed in ["\"3800\"", "-1", "0.0000000001"] {
+            assert!(
+                normalize_organization(ORGANIZATION.replace("3800", malformed).as_bytes())
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_plan_never_publishes_an_organization_package() {
+        let personal = ORGANIZATION.replace("\"teams\"", "\"personal\"");
+        let (attempt, requests) = mock_poll((200, EMPTY_MEMBER), (200, &personal)).await;
+        assert_request_order(&requests, &[MEMBER_REQUEST, ORGANIZATION_REQUEST]);
+        assert_eq!(
+            attempt.usage.unwrap(),
+            normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap()
+        );
+        assert_eq!(attempt.pools, None);
+    }
+
+    #[tokio::test]
+    async fn nonempty_member_including_shared_allotment_never_probes_the_organization() {
+        let shared_only = EMPTY_MEMBER.replace(
+            "\"nextResetAt\"",
+            r#""sharedQuota": {"quotaSummary": {"usedValue": 100, "limitValue": 100}}, "nextResetAt""#,
+        );
+        for member in [NONEMPTY_MEMBER, &shared_only] {
+            let (attempt, requests) = mock_poll((200, member), (200, ORGANIZATION)).await;
+            assert_request_order(&requests, &[MEMBER_REQUEST]);
+            assert_eq!(
+                attempt.usage.unwrap(),
+                normalize_usage(member.as_bytes()).unwrap()
+            );
+            assert_eq!(attempt.pools, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_optional_request_keeps_the_member_and_does_not_follow_redirects() {
+        for org in [
+            (401, r#"{"error":"unauthorized"}"#),
+            (200, "not JSON"),
+            (302, ORGANIZATION),
+        ] {
+            let (attempt, requests) = mock_poll((200, EMPTY_MEMBER), org).await;
+            assert_request_order(&requests, &[MEMBER_REQUEST, ORGANIZATION_REQUEST]);
+            assert_eq!(
+                attempt.usage.unwrap(),
+                normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap()
+            );
+            assert_eq!(attempt.pools, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_or_unreadable_member_read_does_not_probe_the_organization() {
+        for (status, class) in [
+            (401, "credential_rejected"),
+            (403, "credential_rejected"),
+            (200, "decode_failed"),
+        ] {
+            let (attempt, requests) = mock_poll((status, "{}"), (200, ORGANIZATION)).await;
+            assert_request_order(&requests, &[MEMBER_REQUEST]);
+            assert_eq!(attempt.usage.unwrap_err().error_class(), class);
+            assert_eq!(attempt.pools, None);
+        }
+    }
 
     fn jar_of(names: &[&str]) -> CookieJar {
         CookieJar {

@@ -2244,6 +2244,32 @@ does not identify one; the vault loader refuses competing deposits.
 Verified against [CodexBar v0.86.0's Venice tests](https://github.com/steipete/CodexBar/blob/v0.86.0/Tests/CodexBarTests/VeniceUsageFetcherTests.swift)
 and local mock servers, not a live account.
 
+### 7.23 `qoder`: Teams organization credits
+
+Qoder uses only its existing `cookie:qoder.com` deposit. When the member
+endpoint returns a valid zero combined base/shared credit cap, insula tries
+`GET https://qoder.com/sash/api/v2/me/usage` once with the same cookie and
+origin. The optional request has a three-second timeout and does not follow
+redirects. It is not made after a failed member read or for a positive member
+cap, even if those member credits are exhausted. The supplemental response
+identifies the plan: a Personal response never publishes an organization pool.
+
+A readable Teams credit package appears as one `spend` pool, `organization_credits`,
+with unit `credits` (not a currency), `funding: unknown`, and no reset or expiry.
+Its stated remainder, including zero, is exact and has `basis: reported`.
+Positive reported credit takes precedence over an exceeded flag. If the flag
+is set with no numeric remainder, the pool has `spendable: false`, `basis: unstated`,
+and no `remaining`. Otherwise, when the remainder is unstated and both counters
+are readable, insula derives it from cap minus usage, floored at zero, with
+`basis: derived`.
+
+The member window and its reset always come from the member endpoint, even
+when the supplemental response supplies refresh or expiry dates. An unavailable
+or unreadable organization package or a failed optional request leaves `spend`
+absent without affecting the member reading or the cookie's status. Verified
+against [CodexBar v0.87.0's Teams fixtures](https://github.com/steipete/CodexBar/blob/v0.87.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
+and local mock servers, not a live account.
+
 <a id="fields-on-the-account-not-the-window"></a>
 
 ## 8. Account fields and keys
