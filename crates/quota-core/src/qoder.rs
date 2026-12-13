@@ -249,7 +249,8 @@ fn credit_difference(cap: &Amount, used: &Amount) -> Option<Amount> {
 
 fn normalize_organization(body: &[u8]) -> Option<Pool> {
     // CodexBar v0.87.0, Sources/CodexBarCore/Resources/Plugins/qoder.js:
-    // the Sash response identifies Teams and describes the separate package;
+    // the organization usage response (`/sash/api/v2/me/usage`) identifies Teams and
+    // describes the separate package;
     // its top-level usage dates are not dates for that package.
     let response: OrganizationResponse =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).ok()?;
