@@ -53,6 +53,7 @@ pub mod loopback;
 pub mod manus;
 pub mod mimo;
 pub mod minimax;
+pub mod mistral;
 pub mod model;
 pub mod money;
 pub mod morse;
@@ -478,6 +479,7 @@ const API_PROVIDER_SLUGS: &[(&str, &str)] = &[
     ("openrouter", "openrouter"),
     ("trustedrouter", "trustedrouter"),
     ("venice", "venice"),
+    ("mistral", "mistral"),
     ("ollama", "ollama-cloud"),
     ("sakana", "sakana"),
     ("neuralwatt", "neuralwatt"),
@@ -893,6 +895,10 @@ impl Registry {
                 Arc::clone(&vault_handle_loader),
             )),
             Box::new(venice::VeniceProvider::new_with_handle_loader(
+                credential_source.clone(),
+                Arc::clone(&vault_handle_loader),
+            )),
+            Box::new(mistral::MistralProvider::new_with_handle_loader(
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
             )),

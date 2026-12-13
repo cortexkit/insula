@@ -204,6 +204,11 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:venice", "apikey:venice:fixture", "apikey:venice-other")]
     [['venice'], ['venice'], []]
+
+    Mistral claims only the API key family, not a browser session:
+
+    >>> [claims(cid, fams) for cid in ("apikey:mistral", "apikey:mistral:fixture", "cookie:mistral.ai")]
+    [['mistral'], ['mistral'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 
