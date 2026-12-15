@@ -201,4 +201,75 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn decimal_point_may_have_digits_on_either_side() {
+        for (raw, minor, exponent) in [("-.05", -5, 2), ("+5.", 5, 0), ("-0.00", 0, 2)] {
+            assert_eq!(
+                parse_amount(raw, "credits"),
+                Some(Amount {
+                    minor,
+                    exponent,
+                    unit: "credits".to_string(),
+                }),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signs_and_whitespace_are_only_allowed_around_the_whole_amount() {
+        for raw in [
+            "+", "-", "+.", "--1", "+-1", "+ 1", "1 .2", "1. 2", ".+2", "１２", "1.٢",
+        ] {
+            assert_eq!(parse_amount(raw, "USD"), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn minor_units_stay_exact_past_binary_float_precision() {
+        for (raw, minor) in [
+            ("90071992547409.95", 9_007_199_254_740_995),
+            ("-90071992547409.93", -9_007_199_254_740_993),
+        ] {
+            assert_eq!(
+                parse_amount(raw, "USD"),
+                Some(Amount {
+                    minor,
+                    exponent: 2,
+                    unit: "USD".to_string(),
+                }),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn minor_units_must_fit_the_signed_magnitude() {
+        for (raw, minor) in [
+            ("9223372036.854775807", i64::MAX),
+            ("-9223372036.854775807", -i64::MAX),
+        ] {
+            assert_eq!(
+                parse_amount(raw, "USD"),
+                Some(Amount {
+                    minor,
+                    exponent: 9,
+                    unit: "USD".to_string(),
+                }),
+                "{raw:?}"
+            );
+        }
+        // The parser bounds the magnitude before applying the sign, so it
+        // refuses even the extra negative value that i64 can represent.
+        for raw in ["9223372036.854775808", "-9223372036.854775808"] {
+            assert_eq!(parse_amount(raw, "USD"), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_fraction_length_cannot_wrap_to_a_shorter_exponent() {
+        let raw = format!("0.{}1", "0".repeat(255));
+        assert_eq!(parse_amount(&raw, "USD"), None);
+    }
 }

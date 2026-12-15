@@ -150,4 +150,38 @@ mod tests {
         assert_eq!(first_i64(&object, &["balance"]), Some(-42));
         assert_eq!(first_i64(&object, &["quoted"]), Some(-100));
     }
+
+    #[test]
+    fn float_scan_skips_non_numeric_values_and_invalid_text() {
+        let object = map(r#"{"flag":true,"array":[1],"object":{},"text":" 12% ","value":"-0.25"}"#);
+        let unusable = ["flag", "array", "object", "text"];
+        assert_eq!(first_finite_f64(&object, &unusable), None);
+        assert_eq!(
+            first_finite_f64(&object, &["flag", "array", "object", "text", "value"]),
+            Some(-0.25)
+        );
+    }
+
+    #[test]
+    fn integer_scan_uses_the_first_alias_that_fits_without_coercion() {
+        let object = map(
+            r#"{"fraction":1.5,"float":1.0,"overflow":9223372036854775808,
+                "underflow":"-9223372036854775809","decimal":"1.0","flag":true,
+                "max":9223372036854775807,"min":"-9223372036854775808"}"#,
+        );
+        let unusable = [
+            "missing",
+            "fraction",
+            "float",
+            "overflow",
+            "underflow",
+            "decimal",
+            "flag",
+        ];
+        assert_eq!(first_i64(&object, &unusable), None);
+        let mut keys = unusable.to_vec();
+        keys.extend(["max", "min"]);
+        assert_eq!(first_i64(&object, &keys), Some(i64::MAX));
+        assert_eq!(first_i64(&object, &["min", "max"]), Some(i64::MIN));
+    }
 }
