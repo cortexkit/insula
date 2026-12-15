@@ -212,3 +212,106 @@ impl UsageWatches {
             "usageWatchNoticesDropped":self.dropped.load(Ordering::Relaxed)})
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(channel: u16, epoch: u32, corr: u64) -> Frame {
+        Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            epoch,
+            corr,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn duplicate_watches_and_subscriptions_after_shutdown_are_refused() {
+        let watches = UsageWatches::new("drops-epoch".into());
+        let first = request(5, 7, 91);
+        watches.subscribe(&first).unwrap();
+        assert_eq!(
+            watches.subscribe(&first),
+            Err((
+                "duplicate_watch",
+                "this correlation already has a usage watch"
+            ))
+        );
+        assert_eq!(watches.metrics()["usageWatchers"], 1);
+
+        // A reused correlation on a new binding is not a duplicate.
+        watches.subscribe(&request(5, 8, 91)).unwrap();
+        watches.shutdown();
+        assert_eq!(
+            watches.subscribe(&request(5, 7, 92)),
+            Err(("shutting_down", "usage watches are stopping"))
+        );
+    }
+
+    #[test]
+    fn notices_skip_idle_watches_and_rotate_between_ready_watches() {
+        let watches = UsageWatches::new("drops-epoch".into());
+        assert_eq!(
+            watches.metrics(),
+            json!({"usageWatchers": 0, "usageWatchNoticesDropped": 0})
+        );
+        assert!(watches.try_next().is_none());
+        for corr in [91, 92] {
+            watches.subscribe(&request(5, 7, corr)).unwrap();
+            // When the second watch opens, the first is idle at the head.
+            assert_eq!(watches.try_next().unwrap().header.corr, corr);
+        }
+
+        watches.changed("synthetic", Some("one"));
+        watches.changed("synthetic", Some("two"));
+        for (corr, seq) in [(91, 2), (92, 2), (91, 3), (92, 3)] {
+            let frame = watches.try_next().unwrap();
+            assert_eq!(
+                (frame.header.ty, frame.header.corr),
+                (FrameType::StreamData, corr)
+            );
+            assert_eq!(
+                frame.header.flags.0,
+                Flags::new(false, Priority::Interactive, false)
+                    .with_admission_class(AdmissionClass::Sheddable)
+                    .0
+            );
+            let notice: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(notice["seq"], seq);
+        }
+        assert!(watches.try_next().is_none());
+    }
+
+    #[test]
+    fn cancel_and_route_close_remove_only_matching_pending_terminals() {
+        let watches = UsageWatches::new("drops-epoch".into());
+        let cancelled = request(5, 7, 91);
+        watches.subscribe(&cancelled).unwrap();
+        for (channel, epoch, corr) in [(5, 8, 91), (6, 7, 91), (6, 8, 92), (6, 7, 93)] {
+            watches.subscribe(&request(channel, epoch, corr)).unwrap();
+        }
+        watches.shutdown();
+        watches.cancel(&cancelled);
+        watches.close_route(&request(6, 7, 99));
+
+        // Pending changes were discarded at shutdown, even on surviving bindings.
+        for (channel, epoch, corr) in [(5, 8, 91), (6, 8, 92)] {
+            let end = watches.try_next().unwrap();
+            assert_eq!(end.header.ty, FrameType::StreamEnd);
+            assert_eq!(
+                (end.header.channel, end.header.epoch, end.header.corr),
+                (channel, epoch, corr)
+            );
+            assert!(end.body.is_empty());
+            assert_eq!(
+                end.header.flags.0,
+                Flags::new(false, Priority::Interactive, true).0
+            );
+        }
+        assert!(watches.try_next().is_none());
+    }
+}

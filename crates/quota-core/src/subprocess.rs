@@ -316,6 +316,78 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn native_scan_receives_the_requested_absolute_deadline() {
+        static GATE: Gate = Gate::new("native deadline");
+        let timeout = Duration::from_secs(5);
+        let before = Instant::now();
+        let deadline = GATE.run_blocking(timeout, Ok).await.unwrap();
+        let after = Instant::now();
+        assert!((before + timeout..=after + timeout).contains(&deadline));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_scan_answers_at_its_caller_timeout() {
+        static GATE: Gate = Gate::new("native timeout");
+        let timeout = Duration::from_secs(5);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut result = std::pin::pin!(GATE.run_blocking(timeout, move |_| Ok(blocked.recv())));
+        assert!(futures_util::poll!(&mut result).is_pending());
+
+        tokio::time::advance(timeout - Duration::from_millis(10)).await;
+        assert!(futures_util::poll!(&mut result).is_pending());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert_eq!(
+            futures_util::poll!(&mut result),
+            std::task::Poll::Ready(Err(SubprocessError::Timeout {
+                command: "native timeout",
+                after: Duration::from_secs(5),
+            }))
+        );
+        assert!(GATE.is_occupied(), "the worker has not been released");
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_native_scan_caller_does_not_reopen_its_gate() {
+        static GATE: Gate = Gate::new("cancelled native scan");
+        static OTHER: Gate = Gate::new("independent native scan");
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut caller =
+            Box::pin(GATE.run_blocking(Duration::from_secs(5), move |_| Ok(blocked.recv())));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        drop(caller);
+
+        assert!(matches!(
+            GATE.try_enter(),
+            Err(SubprocessError::Busy {
+                command: "cancelled native scan",
+                ..
+            })
+        ));
+        assert!(
+            OTHER.try_enter().is_ok(),
+            "a different gate stays available"
+        );
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn native_scan_io_failure_is_not_an_empty_success() {
+        static GATE: Gate = Gate::new("failed native scan");
+        assert_eq!(
+            GATE.run_blocking::<(), _>(Duration::from_secs(5), |_| {
+                Err(std::io::Error::other("synthetic scan failure"))
+            })
+            .await,
+            Err(SubprocessError::Spawn {
+                command: "failed native scan",
+                detail: "synthetic scan failure".to_string(),
+            })
+        );
+        assert!(!GATE.is_occupied());
+    }
+
+    #[tokio::test]
     async fn native_scan_timeout_keeps_single_flight_until_worker_returns() {
         static GATE: Gate = Gate::new("native scan timeout control");
         let first = GATE
@@ -351,9 +423,12 @@ mod tests {
         let began = Instant::now();
         let first = sleep.output().await;
         let waited = began.elapsed();
-        assert!(
-            matches!(first, Err(SubprocessError::Timeout { .. })),
-            "a child sleeping past the timeout must time out, got {first:?}"
+        assert_eq!(
+            first.unwrap_err(),
+            SubprocessError::Timeout {
+                command: "/bin/sleep 2",
+                after: Duration::from_millis(200),
+            }
         );
         assert!(
             waited < Duration::from_millis(1500),
@@ -400,6 +475,26 @@ mod tests {
         assert!(!GATE.is_occupied());
         echo.output().await.expect("a second run is admitted");
         assert_eq!(GATE.spawns(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonzero_child_exit_returns_status_and_both_streams() {
+        static GATE: Gate = Gate::new("nonzero child");
+        let command = BoundedCommand::new(
+            &GATE,
+            "/bin/sh",
+            ["-c", "printf found; printf diagnostic >&2; exit 7"],
+            Duration::from_secs(5),
+        );
+        let output = command
+            .output()
+            .await
+            .expect("exit status belongs to the caller");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"found");
+        assert_eq!(output.stderr, b"diagnostic");
+        assert!(!GATE.is_occupied());
     }
 
     #[tokio::test]
