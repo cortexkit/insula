@@ -1958,6 +1958,9 @@ const DISPLAY_NAME: &str = "Usage Limits";
 /// The project's name, capitalised like the other modules' names on the Settings page.
 const MODULE_NAME: &str = "Insula";
 
+/// Lucide icon name for the apps (a gauge, for usage against a limit).
+const ICON: &str = "gauge";
+
 fn manifest(
     module_id: &str,
     launch_nonce_source: Option<subc_os::LaunchNonceSource>,
@@ -2013,6 +2016,9 @@ fn manifest(
         // The project's own name, shown under the plain name on the Settings page.
         .module_name(Some(MODULE_NAME.to_string()))
         .expect("the constant module name passes the protocol's validator")
+        // The Lucide icon the apps draw beside the name on the Settings page.
+        .icon(ICON)
+        .expect("the constant icon name passes the protocol's validator")
     .provides(
         vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -2416,6 +2422,7 @@ mod tests {
         let manifest = manifest(DEFAULT_MODULE_ID, None);
         assert_eq!(manifest.display_name.as_deref(), Some("Usage Limits"));
         assert_eq!(manifest.module_name.as_deref(), Some("Insula"));
+        assert_eq!(manifest.icon.as_deref(), Some("gauge"));
     }
 
     #[test]
