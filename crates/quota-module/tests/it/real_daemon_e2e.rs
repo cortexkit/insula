@@ -33,6 +33,31 @@ use common::{
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 
+/// The end of the daemon's own log, for a failure message. The daemon logs to
+/// a file under its data home rather than to stderr, so without this a daemon
+/// that never starts fails with nothing to read.
+fn daemon_log_tail(rig: &Path) -> String {
+    let logs = rig
+        .join("xdg-data")
+        .join("cortexkit")
+        .join("run")
+        .join("logs");
+    let Ok(entries) = std::fs::read_dir(&logs) else {
+        return format!("(no daemon log folder at {})", logs.display());
+    };
+    let mut out = String::new();
+    for entry in entries.flatten() {
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        out.push_str(&format!("--- {} ---\n", entry.path().display()));
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// A real `ck-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
@@ -129,7 +154,8 @@ async fn start_real_daemon() -> RealDaemon {
     while !connection_file.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "daemon did not publish a connection file within {SETUP_TIMEOUT:?}"
+            "daemon did not publish a connection file within {SETUP_TIMEOUT:?}\n{}",
+            daemon_log_tail(&rig)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
