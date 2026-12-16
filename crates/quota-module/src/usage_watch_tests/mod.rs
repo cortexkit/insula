@@ -10,7 +10,12 @@ mod claude_saved_reset_tests;
 mod quota_wire_vectors;
 mod saved_reset_tests;
 
-const DEADLINE: Duration = Duration::from_secs(2);
+/// How long a test waits for a frame it expects. It bounds a hang, not a
+/// speed, so it is generous: a saved-reset call answers only after several
+/// loopback requests to a mock provider, and on a busy CI runner that went
+/// past 2 s. A passing test never waits for it; checks that a frame does NOT
+/// arrive use their own short wait in `quiet`.
+const DEADLINE: Duration = Duration::from_secs(10);
 
 struct Wire {
     client: DuplexStream,
