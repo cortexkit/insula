@@ -7,7 +7,7 @@
 //!
 //! Wire-agnostic: this crate knows nothing about subc. It exposes a [`Registry`]
 //! that fetches per-provider usage (reusing each provider's own session) and
-//! assembles the silent-degrade `/usage` array Alfonso consumes. The subc module
+//! assembles the silent-degrade usage array its readers consume. The subc module
 //! (`quota-module`) wraps this behind the `usage.get` route op.
 
 pub mod abliteration;
