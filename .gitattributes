@@ -2,3 +2,7 @@
 # unchanged. Without this, Git on Windows rewrites line endings in README.md
 # and SHA256SUMS, and both the drift test and a consumer's checksum fail.
 test-vectors/** -text
+
+# The doctor manifest is embedded with include_str! and must equal its
+# canonical bytes exactly; a CRLF checkout makes `doctor` exit 1 with no output.
+crates/quota-module/doctor-manifest.json -text
