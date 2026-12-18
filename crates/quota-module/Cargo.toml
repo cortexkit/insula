@@ -39,10 +39,17 @@ base64 = "0.22"
 cortexkit-bus-naming = "=0.2.1"
 cortexkit-bus-nats = "=0.3.0"
 cortexkit-bus-trait = "=0.3.0"
+cortexkit-doctor = "=0.4.2"
 # Only the watch decoders (`WatchNotice`, `WatchTracker`) are used; insula's
 # own vault client owns the connection, so the client's transport stays off.
 cortexkit-claustrum-client = { version = "=0.19.0", default-features = false }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "nkeys", "nuid", "ring", "server_2_10"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 # build.rs stamps a lock digest that the manifest publishes as provenance, and
 # subc-protocol validates it as exactly 64 lowercase hex -- a real SHA-256 rather
@@ -58,6 +65,7 @@ quota-core = { path = "../quota-core", features = ["test-hooks"] }
 sha2 = { workspace = true }
 nkeys = "=0.4.5"
 cortexkit-bus-testkit = "=0.11.0"
+cortexkit-doctor-conformance = "=0.4.2"
 cortexkit-paths = "=0.1.2"
 # For the diagnostic examples only: the module itself makes no HTTP calls.
 reqwest = { workspace = true }

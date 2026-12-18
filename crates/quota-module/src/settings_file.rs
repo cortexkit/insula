@@ -10,8 +10,12 @@ use quota_core::LOG_TAG;
 
 use crate::parse_quota_config;
 
+pub(super) fn legacy_path(path: &Path) -> std::path::PathBuf {
+    path.with_file_name("ck-quota.jsonc")
+}
+
 pub(super) fn migrate(path: &Path) -> io::Result<()> {
-    let old = path.with_file_name("ck-quota.jsonc");
+    let old = legacy_path(path);
     if path == old || !exists(&old)? {
         return Ok(());
     }
