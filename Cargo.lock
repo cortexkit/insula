@@ -405,6 +405,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-doctor"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01de9851913275c2b4a90120b4cc781f073096f6f076fa29f5ac48ba9c1ea4c"
+dependencies = [
+ "cortexkit-log",
+ "cortexkit-store-types",
+ "hmac",
+ "libc",
+ "regex",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-presence",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cortexkit-doctor-conformance"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ae74e9275f67868e6869057fa2b9e97a71e98e3dec1f209fdeafedaa067ebcf"
+dependencies = [
+ "cortexkit-doctor",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cortexkit-lease"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -416,11 +448,12 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.3"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ceae091889f52b64ef218ca24346fd18ed14d24053396d7a8cad031a78c430e7"
+checksum = "dccb23b728ee6fa4e59d88f866884f0d87b57dc0d4cdcda4e203f7c5e4406a98"
 dependencies = [
  "chrono",
+ "cortexkit-lease",
  "cortexkit-store-types",
  "regex",
  "tracing",
@@ -1580,8 +1613,11 @@ dependencies = [
  "cortexkit-bus-testkit",
  "cortexkit-bus-trait",
  "cortexkit-claustrum-client",
+ "cortexkit-doctor",
+ "cortexkit-doctor-conformance",
  "cortexkit-paths",
  "cortexkit-test-support",
+ "libc",
  "nkeys",
  "quota-core",
  "reqwest",
@@ -1597,6 +1633,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1896,6 +1933,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryu-js"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f"
 
 [[package]]
 name = "schannel"

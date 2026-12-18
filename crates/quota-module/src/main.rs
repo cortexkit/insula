@@ -81,6 +81,7 @@ const USAGE_DROPS_OP: &str = "usage.drops";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 
+mod doctor;
 mod managed_settings;
 mod settings_file;
 #[cfg(test)]
@@ -120,10 +121,10 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
                      Quota and balance readings for AI provider accounts, served to the\n\
                      subc daemon as module `{module}`.\n\n\
                      USAGE:\n    \
-                       {name} --subc <connection-file>\n\n\
+                       {name} --subc <connection-file>\n    \
+                       {name} doctor --help\n\n\
                      This binary is normally started BY the daemon, which supplies the\n\
-                     connection file and the module id. Running it by hand is useful only\n\
-                     for --version.\n\n\
+                     connection file and the module id. Doctor runs without the daemon.\n\n\
                      FLAGS:\n    \
                        -V, --version    print the version and exit\n    \
                        -h, --help       print this message and exit\n\n\
@@ -148,13 +149,28 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
 /// a rename cannot leave this reporting the old name.
 const BINARY_NAME: &str = env!("CARGO_BIN_NAME");
 
-#[tokio::main]
-async fn main() -> Result<(), ModuleError> {
+fn main() -> std::process::ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some((command, args)) = args.split_first() {
+        if command == "doctor" {
+            return doctor::run(args);
+        }
+    }
     if let Some(message) = answer_informational_flag(&args) {
         println!("{message}");
-        return Ok(());
+        return std::process::ExitCode::SUCCESS;
     }
+    match run_supervised() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[tokio::main]
+async fn run_supervised() -> Result<(), ModuleError> {
     // Adopt both handoffs before the refresher can spawn children. Taking the
     // channel makes it non-inheritable; reading the nonce closes its pipe and
     // caches the result. Informational flags do neither and spawn nothing.
@@ -2278,6 +2294,7 @@ fn manifest(
         provides: vec![
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
             subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
+            "doctor/v1".to_string(),
         ],
         requires: Vec::new(),
         must_never_reach: Vec::new(),
@@ -2632,7 +2649,8 @@ mod tests {
             Some(CapabilityDeclarations {
                 provides: vec![
                     "bind-no-project/v1".to_string(),
-                    "operator-app/v1".to_string()
+                    "operator-app/v1".to_string(),
+                    "doctor/v1".to_string(),
                 ],
                 requires: Vec::new(),
                 must_never_reach: Vec::new(),
