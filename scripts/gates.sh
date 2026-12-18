@@ -231,7 +231,10 @@ if [ -n "$stable_line" ]; then
         echo "  local stable is the newest stable: ${stable_line#*- }"
     else
         echo "  local stable is behind; CI lints with $newest, so clippy runs on it too"
-        rustup toolchain install "$newest" --profile minimal -c clippy >/dev/null 2>&1 \
+        # --no-self-update: rustup's own update is unrelated to the lint, and a
+        # failed self-update (as on 18 Dec) fails the whole install even when
+        # the toolchain is already present.
+        rustup toolchain install "$newest" --profile minimal -c clippy --no-self-update >/dev/null 2>&1 \
             || fail "could not install Rust $newest to lint with what CI uses"
         cargo "+$newest" clippy --workspace --all-targets -- -D warnings \
             || fail "clippy on Rust $newest (CI's toolchain)"
