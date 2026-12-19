@@ -250,8 +250,24 @@ fn json_route_open() -> Value {
 }
 
 /// `route.open` the management surface; returns the route `(channel, epoch)`.
+///
+/// A daemon lists a module in its catalog when it spawns it, before the
+/// module's HELLO registers, and answers `route.open` with `module_warming`
+/// (`expected_back: true`) in between. So the open is retried on that answer
+/// for up to [`SETUP_TIMEOUT`]; any other refusal fails at once.
 pub async fn route_open(stream: &mut TcpStream, corr: u64) -> Route {
-    let frame = control_rpc(stream, corr, json_route_open()).await;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut corr = corr;
+    let mut frame = control_rpc(stream, corr, json_route_open()).await;
+    while frame.header.ty != FrameType::Response && Instant::now() < deadline {
+        let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
+        if body["code"] != "module_warming" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        corr += 1_000;
+        frame = control_rpc(stream, corr, json_route_open()).await;
+    }
     assert_eq!(
         frame.header.ty,
         FrameType::Response,
