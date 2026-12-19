@@ -210,7 +210,8 @@ with `ADMISSION=2` (sheddable):
 
 Notice 1 is queued immediately, with no `provider` or `account`: read
 `usage.get` now. Later notices name one changed or removed `(provider, account)`
-entry. They omit `account` when the entry has none, and carry no quota data or
+entry. They omit `account` when the entry has none, and add `personId` only for
+one seat of a Codex workspace split per person (section 8.5). They carry no quota data or
 account metadata. An unchanged turn emits nothing, and account metadata alone
 does not trigger a notice. Removals do not enqueue a `quota_sampled` body
 (section 13). These are invalidations, not account-deletion events; all
@@ -267,6 +268,25 @@ A Claude spend also names `kind`, one of the `savedResets.kinds` values
 {"method":"usage.use_saved_reset","params":{"provider":"claude","account":"synthetic-claude-account","request_id":"phone-claude-0001","kind":"session"}}
 ```
 
+A Codex row that carries `personId` (section 8.5) is one person's seat of a
+shared workspace. Send that `personId` as `person_id` to spend that seat's
+saved reset:
+
+```json
+{"method":"usage.use_saved_reset","params":{"provider":"codex","account":"workspace-synthetic-shared","person_id":"person-synthetic-first","request_id":"phone-seat-0001"}}
+```
+
+- The workspace has rows for two or more people and `person_id` is missing:
+  `person_required`, nothing is spent.
+- `person_id` names a person the account's rows don't carry, or the account is
+  one row without `personId`: `unknown_account`, nothing is spent. A named
+  person is never widened to the whole workspace.
+- `person_id` is omitted and the account is one row (with or without
+  `personId`): as before.
+
+The success reply echoes `person_id` when the request sent it. Claude ignores
+`person_id`.
+
 Of that account's grants of that kind that Claude's latest poll stated as usable
 now, the module spends Claude's next grant when it is one of them (Claude
 refuses any other), otherwise the one expiring soonest. With none, the reply is
@@ -306,7 +326,14 @@ same credit selector that was on the original request. Both ids then replay the
 same stored outcome and time.
 A retry does not become a new intent when the bound expires.
 The journal and the bound are kept per provider and account, so a Claude spend
-never blocks a Codex account or the automatic Codex policy.
+never blocks a Codex account or the automatic Codex policy. For a Codex
+workspace split per person, "account" here means one seat: request-id replay,
+the 30-minute bound and the automatic rules (sibling room, the account whose
+wall lifts latest, the ten-minute spacing) count each person as its own
+account. One exception keeps the switch between forms safe: a spend made while
+the workspace was one row may have used any seat's sign-in, so it holds every
+seat of that workspace for its 30 minutes, and a seat's spend holds the one-row
+form the same way.
 
 The operation works even with `codex.auto_use_resets = 0`. Automation can defer
 when another Codex account still has capacity, and it spaces new redemptions
@@ -362,7 +389,8 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `invalid_request` | malformed request, missing fields, invalid `request_id`, or a Claude spend without a known `kind` |
 | `forbidden` | route is not an attested callosum phone route |
 | `unsupported_provider` | provider is not `codex` or `claude` |
-| `unknown_account` | no current slot/credential of that provider matches that row's account |
+| `unknown_account` | no current slot/credential of that provider matches that row's account, or `person_id` names no current seat of it |
+| `person_required` | the Codex account has rows for two or more people and the request has no `person_id` |
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
 | `provider_refused` | the provider refused the redemption or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
 | `provider_unavailable` | timeout, transport failure, 429, 5xx, or unavailable journal/credential/organization; retry the same id |
@@ -380,6 +408,9 @@ SHA256SUMS and a drift test. v1 is unchanged. The Claude request, a `kinds` samp
 and Claude's replies are pinned the same way in `test-vectors/quota-wire-v3/`,
 including fresh and older replay `redeemed_at` examples. v2 retains its historical
 success shape before `redeemed_at`; current success replies always carry the field.
+Rows split per person, the one-row form, and the seat spend, replay,
+`person_required` and `unknown_account` replies are pinned in
+`test-vectors/quota-wire-v4/`.
 
 ## 4. Freshness
 
@@ -2458,6 +2489,34 @@ it and find where the object first becomes an array. If nothing narrows it,
 nothing to do; if code you own narrows it, adopting a key is local; if a shared
 library narrows it, adoption means changing code other consumers depend on.
 
+<a id="personid-one-codex-row-per-person"></a>
+
+### 8.5 `personId`: one Codex row per person
+
+Two people in one ChatGPT workspace each have their own Codex allowance. The
+vault names both sign-ins by the workspace, which is `account`, and, once it
+knows them, by the person, which is `personId`.
+
+- A workspace is published **one row per person** only when every sign-in the
+  vault holds for it names its person. Each row has the same `account` and its
+  own `personId`; two sign-ins of one person (a copy of a login and its
+  original) are one row.
+- If every sign-in names the same person, the workspace is one row with that
+  `personId`.
+- While any sign-in of the workspace has no person yet (including a signed-out
+  or `needs_reauth` one), the workspace is **one row without `personId`**,
+  exactly as before persons existed. So an absent `personId` only ever means
+  "one merged row", never one seat of a split workspace.
+- The local `~/.codex` login never carries `personId` and is not published for
+  a workspace whose people are known.
+
+Key Codex rows on `(provider, account, personId)`. Absent `personId` is not
+"the same person as another row". `credentialRef` stays per sign-in and
+`accountInfo` is that seat's own sign-in. A split workspace is still a known
+account set for `completeProviders`. Every other provider omits `personId`.
+Like `account`, it is an identity: hide it wherever you hide identifying
+details.
+
 <a id="an-absent-account-is-never-a-statement-that-the-account-is-gone"></a>
 
 ## 9. Accounts and completeness
@@ -2628,6 +2687,7 @@ get everything retained.
 | `next` | the `seq` the next record will get |
 | `seq`, `at` | every record carries both, so a consumer that lost its cursor can re-derive its position from its own log |
 | `account` | the same key `usage.get` entries carry; absent when the credential resolves no identity |
+| `personId` | the seat's person, as on the `usage.get` row, for a Codex workspace split per person (section 8.5); absent everywhere else |
 | `observedContinuously` | whether the two readings either side were taken across a continuous poll interval |
 
 **It is a gap-closer, not an archive.** The ring holds the newest 100 records;
@@ -2660,9 +2720,9 @@ endpoint). A gap hides magnitude: a drop followed by consumption reads smaller,
 and a drop followed by a refill reads as nothing. **Filter on
 `observedContinuously` before counting.**
 
-**Collapse by `(provider, account)` before counting events.** Detection runs
+**Collapse by `(provider, account, personId)` before counting events.** Detection runs
 per credential, and one account reached through two credentials can emit two
-records for one reset. A second decrease for the same `(provider, account)`
+records for one reset. A second decrease for the same `(provider, account, personId)`
 within 60 seconds is folded into the first, in both the ring and the
 `quotaDropsByProvider` count. Records without an `account` are never folded,
 because two identity-less credentials cannot be shown to be one account.
@@ -3193,8 +3253,8 @@ known to be, say what was checked.
 The subject is `ck.{acct}.event.insula.quota_sampled.v1`, built by
 `cortexkit-bus-naming`'s `AccountNames::event_subject("insula", "quota_sampled", 1)`.
 `{acct}` is the bus account, **not** the quota account. After a complete refresher
-turn, insula compares the serving entries per `(provider, account)` and enqueues
-at most one changed sample per key. An absent account label is a valid key (for
+turn, insula compares the serving entries per `(provider, account, personId)` and enqueues
+at most one changed sample per key (`personId` only for a Codex seat, section 8.5). An absent account label is a valid key (for
 example, DeepSeek). Entries absent from `usage.get`, including vault lanes held
 in `awaiting`, emit nothing. A changed `fetchedAt` counts as a new sample; an
 identical turn does not. Notices are a history aid, not an account deletion feed.
@@ -3205,11 +3265,12 @@ The broker carries **no JSON body**. Insula uses `Stream::publish` and waits for
 a JetStream `PublishReceipt` in its own drain task. A notice contains:
 
 - message id: lowercase-hex SHA-256 of the canonical identity object
-  `{provider, account, epoch, seq}`, omitting `account` when absent. Keys are
+  `{provider, account, person, epoch, seq}`, omitting `account` and `person` when absent. Keys are
   sorted, strings use JSON escaping, and the unsigned integer sequence is exact
   (including values above 2^53);
 - digest: SHA-256 of the exact compact JSON body bytes;
-- small headers: `kind=quota_sampled`, `provider`, optional `account`, `epoch`,
+- small headers: `kind=quota_sampled`, `provider`, optional `account`, optional
+  `person` (the row's `personId`), `epoch`,
   and decimal `seq`. The SDK supplies `Nats-Msg-Id` and `Ck-Content-Digest`.
 
 Fetch the body on insula's management route:
@@ -3227,7 +3288,7 @@ compact JSON serialization of `result.body` (the exact body substring in the
 response); do not pretty-print or reorder its fields before hashing.
 
 `body` is the same account entry `Registry::get_usage` serves, with the same
-optional-field/absence semantics: `provider`, `apiProvider`, `account`, `source`,
+optional-field/absence semantics: `provider`, `apiProvider`, `account`, `personId`, `source`,
 `fetchedAt`, `stale`, `usage`, the `spend` pools, `savedResets`, `errorClass`, and
 `error`, **minus `accountInfo`**, plus `epoch` and `seq`. No email, organization
 display name, token, or credential id is added to the body or hints. This keeps

@@ -725,7 +725,7 @@ mod tests {
             .await;
         let merged = merged_samples.pop().unwrap();
         let plain = plain.pop().unwrap();
-        assert!(merged.headers.get("person").is_none());
+        assert!(!merged.headers.contains_key("person"));
         assert_eq!(
             (merged.id, merged.headers, merged.body),
             (plain.id, plain.headers, plain.body)

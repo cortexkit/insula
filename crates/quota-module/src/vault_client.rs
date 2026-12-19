@@ -4354,6 +4354,46 @@ mod drop_counter_tests {
         assert_eq!(oauth.record_version, 1);
     }
 
+    /// The vault's optional `person_id` reaches the scoped rows and the served
+    /// credential; absent, or not a provider identity id, it is "not known".
+    #[test]
+    fn a_chatgpt_person_id_survives_the_listing_and_the_served_credential() {
+        let mut listing: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/credential_list_scoped_success.json"
+        ))
+        .unwrap();
+        let rows = listing["result"]["credentials"].as_array_mut().unwrap();
+        rows[0]["person_id"] = serde_json::json!("person-synthetic-first");
+        rows[1]["person_id"] = serde_json::json!("not a person id");
+        let snapshot = snapshot_from_wire(
+            decode_list_scoped_response(&serde_json::to_vec(&listing).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            snapshot.rows[0].person_id.as_deref(),
+            Some("person-synthetic-first")
+        );
+        assert_eq!(snapshot.rows[1].person_id, None);
+
+        let served = |person: Value| {
+            let mut body = serde_json::json!({
+                "result": {"payload": b"token", "record_version": 4, "account_id": "acct-live"}
+            });
+            if !person.is_null() {
+                body["result"]["person_id"] = person;
+            }
+            decode_get_response(&serde_json::to_vec(&body).unwrap())
+                .unwrap()
+                .person_id
+                .clone()
+        };
+        assert_eq!(
+            served(serde_json::json!("person-synthetic-first")).as_deref(),
+            Some("person-synthetic-first")
+        );
+        assert_eq!(served(Value::Null), None);
+        assert_eq!(served(serde_json::json!("")), None);
+    }
+
     /// Every way a `list_scoped` body can be unreadable names itself.
     ///
     /// The point is DISCRIMINATION, not coverage: six causes rendered as the
