@@ -323,6 +323,7 @@ pub fn normalize(detail_json: &str, usage_json: &str) -> Result<Usage, FetchErro
     }
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,

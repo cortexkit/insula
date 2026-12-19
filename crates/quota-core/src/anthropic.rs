@@ -608,6 +608,7 @@ pub fn call_windows(headers: &std::collections::BTreeMap<String, String>) -> Usa
         )
     };
     Usage {
+        unmetered_pools: None,
         primary: window(
             "5h",
             FIVE_HOUR_MINUTES,
@@ -669,6 +670,7 @@ fn normalize_inventory(body: &[u8]) -> Result<NormalizedInventory, FetchError> {
     let resets = saved_resets(response.cedar_ember, now);
     let pool = overage_pool(response.spend, response.extra_usage);
     let usage = Usage {
+        unmetered_pools: None,
         primary: to_window(
             response.five_hour.as_ref(),
             FIVE_HOUR_MINUTES,

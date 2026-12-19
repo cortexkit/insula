@@ -104,6 +104,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     let primary = pass_window(&pass);
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,

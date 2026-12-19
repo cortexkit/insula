@@ -164,6 +164,7 @@ fn normalize(body: &[u8], workspace_id: &str) -> Result<Usage, FetchError> {
         return Err(unavailable());
     }
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

@@ -1366,6 +1366,33 @@ insula deliberately distinguishes permission refusal from a dead key and an
 unreadable reply from a reply without budgets. Verified with the tagged test
 data and local mock responses, not a live account.
 
+### 6.8 `unmeteredPools`: quota the provider doesn't measure
+
+Some accounts have quota that the provider states exists but never measures.
+The first known case is a Google Workspace (enterprise) Antigravity login:
+Google's quota answer for it has no usage figures, only a note that Gemini use
+"draws from your quota" and that third-party models are "billed
+pay-as-you-go". Such pools are listed in `usage.unmeteredPools`:
+
+| field | meaning |
+| --- | --- |
+| `id` | stable id, unique in the entry (`gemini`, `3p` for Antigravity) |
+| `title` | display name, when the provider gives one |
+| `charge` | `included` (covered by the plan, usage unknown) or `pay_as_you_go` (every use is billed). Open: read an unknown value as `pay_as_you_go` |
+| `modelScope` | as on a window |
+
+- A pool listed here is **neither 0% nor 100% used**. Show it as "quota
+  unknown" (`included`) or "pay as you go". Never count it in a utilization
+  sum.
+- An entry whose usage has only unmetered pools is a reading, not a failure:
+  it carries no `errorClass`, has `fetchedAt`, and counts toward
+  `completeProviders`.
+- A router treats an `included` pool as usable until its own record says the
+  account is exhausted, and never chooses a `pay_as_you_go` pool by itself.
+- Antigravity publishes only the two group kinds above this way. Any other
+  bucketless group is left out, because guessing `included` could send paid
+  work to it.
+
 <a id="spend-is-money-and-it-fails-in-the-opposite-direction-from-a-window"></a>
 
 ## 7. Spend pools

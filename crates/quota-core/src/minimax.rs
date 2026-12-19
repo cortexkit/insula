@@ -539,6 +539,7 @@ fn normalize_usage_at(body: &[u8], now_secs: i64) -> Result<Usage, FetchError> {
         .find_map(|m| make_interval_window(m, now_secs));
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary,

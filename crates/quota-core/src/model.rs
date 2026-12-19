@@ -19,7 +19,7 @@
 pub use cortexkit_provider_usage::{
     saved_reset_kind, AccountInfo, Amount, BreakdownRow, CreditExpiry, ExtraWindow, Pool,
     PoolBasis, PoolFunding, ProviderUsage, RateWindow, Regeneration, RegenerationRate,
-    RegenerationStep, SavedResetKind, SavedResets, Usage, UsageBreakdown,
+    RegenerationStep, SavedResetKind, SavedResets, UnmeteredPool, Usage, UsageBreakdown,
 };
 
 /// Every rate window a `Usage` carries, in slot order then extras.
@@ -39,6 +39,8 @@ pub fn windows(usage: &Usage) -> impl Iterator<Item = &RateWindow> {
         secondary,
         tertiary,
         extra_rate_windows,
+        // Unmetered pools carry no window: nothing to walk.
+        unmetered_pools: _,
     } = usage;
 
     [primary.as_ref(), secondary.as_ref(), tertiary.as_ref()]
@@ -126,6 +128,8 @@ pub fn drop_uncomputable_windows(entries: &mut [ProviderUsage]) {
             secondary,
             tertiary,
             extra_rate_windows,
+            // Unmetered pools carry no window: nothing to walk.
+            unmetered_pools: _,
         } = usage;
 
         for slot in [primary, secondary, tertiary] {
@@ -214,6 +218,11 @@ pub fn bound_wire_strings(entries: &mut [ProviderUsage]) {
                     bound(&mut extra.id);
                     bound(&mut extra.title);
                 }
+            }
+            for pool in usage.unmetered_pools.iter_mut().flatten() {
+                bound_text(&mut pool.id);
+                bound(&mut pool.title);
+                bound_text(&mut pool.charge);
             }
             // Reset timestamps are not all locally formatted. Most providers
             // build one from an epoch, but around a dozen carry the upstream's
@@ -315,6 +324,8 @@ pub fn windows_mut(usage: &mut Usage) -> impl Iterator<Item = &mut RateWindow> {
         secondary,
         tertiary,
         extra_rate_windows,
+        // Unmetered pools carry no window: nothing to walk.
+        unmetered_pools: _,
     } = usage;
 
     [primary.as_mut(), secondary.as_mut(), tertiary.as_mut()]
@@ -712,6 +723,7 @@ mod tests {
     #[test]
     fn a_gap_between_slots_does_not_stop_the_walk() {
         let usage = Usage {
+            unmetered_pools: None,
             primary: Some(window(10.0)),
             secondary: None,
             tertiary: Some(window(99.0)),
@@ -729,6 +741,7 @@ mod tests {
     #[test]
     fn extra_windows_are_walked_after_the_slots() {
         let usage = Usage {
+            unmetered_pools: None,
             primary: Some(window(1.0)),
             secondary: None,
             tertiary: None,
@@ -765,6 +778,7 @@ mod tests {
     #[test]
     fn the_mutable_walk_reaches_the_same_windows() {
         let mut usage = Usage {
+            unmetered_pools: None,
             primary: Some(window(10.0)),
             secondary: None,
             tertiary: Some(window(99.0)),

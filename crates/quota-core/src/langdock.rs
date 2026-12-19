@@ -171,6 +171,7 @@ pub fn normalize(body: &[u8]) -> Result<Usage, FetchError> {
         10080,
     )?);
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

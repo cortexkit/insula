@@ -403,6 +403,7 @@ fn parse(body: &[u8], now: DateTime<Utc>) -> Result<Reading, FetchError> {
     };
     Ok(Reading {
         usage: Usage {
+            unmetered_pools: None,
             primary,
             secondary: None,
             tertiary: None,

@@ -187,6 +187,7 @@ pub fn normalize_usage_envelope(body: &[u8]) -> Result<(Usage, Option<AccountInf
     };
 
     let usage = Usage {
+        unmetered_pools: None,
         primary: Some(primary),
         secondary: Some(secondary),
         tertiary: None,

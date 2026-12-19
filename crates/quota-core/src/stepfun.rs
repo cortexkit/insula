@@ -303,6 +303,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
 
     if response.is_credit_plan() {
         return Ok(Usage {
+            unmetered_pools: None,
             primary: credit_window(response.plan_credit_rate_limit.as_ref()),
             secondary: None,
             tertiary: None,
@@ -324,6 +325,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     );
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

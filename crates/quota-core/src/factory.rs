@@ -353,6 +353,7 @@ pub fn normalize_billing_limits(value: &Value, now: DateTime<Utc>) -> Result<Usa
     }
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary,

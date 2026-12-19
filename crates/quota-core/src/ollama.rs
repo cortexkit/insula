@@ -959,6 +959,7 @@ pub fn normalize_usage_at(
     };
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary: weekly,
         tertiary,

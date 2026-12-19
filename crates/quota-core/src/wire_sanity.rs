@@ -706,6 +706,12 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
 /// all, so an entry carrying only an empty list still fails those rules.
 fn states_a_pool(entry: &ProviderUsage) -> bool {
     entry.spend.as_ref().is_some_and(|pools| !pools.is_empty())
+        // A pool the provider doesn't measure is stated, just without a window.
+        || entry
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.unmetered_pools.as_ref())
+            .is_some_and(|pools| !pools.is_empty())
 }
 
 /// Every window an entry publishes.
@@ -723,6 +729,8 @@ fn windows_of(entry: &ProviderUsage) -> Vec<(String, &RateWindow)> {
         secondary,
         tertiary,
         extra_rate_windows,
+        // Unmetered pools carry no window: nothing to walk.
+        unmetered_pools: _,
     } = usage;
 
     let mut out = Vec::new();
@@ -1215,6 +1223,7 @@ mod tests {
         // Every shape at once: a hole between slots, an extra window, and an
         // extra entry naming a limit whose figure could not be read.
         let usage = Usage {
+            unmetered_pools: None,
             primary: Some(window(10.0)),
             secondary: None,
             tertiary: Some(window(99.0)),

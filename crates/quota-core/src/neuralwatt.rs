@@ -388,6 +388,7 @@ fn normalize_reading(body: &[u8]) -> Result<(Usage, Option<Pool>), FetchError> {
     }();
 
     let usage = Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,

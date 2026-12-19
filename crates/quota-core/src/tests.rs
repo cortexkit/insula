@@ -2175,6 +2175,7 @@ impl UsageProvider for PairedDropProvider {
             Some(AccountObservation::new(Some("acct-1".to_string()), None)),
             "test",
             Usage {
+                unmetered_pools: None,
                 primary: Some(RateWindow {
                     window_kind: None,
                     used_percent: percent,
@@ -2287,6 +2288,7 @@ async fn a_verdict_discloses_no_staleness_while_a_stale_served_window_does() {
                     Some(AccountObservation::new(None, Some(1))),
                     "vault",
                     Usage {
+                        unmetered_pools: None,
                         primary: Some(RateWindow {
                             window_kind: None,
                             used_percent: 10.0,
@@ -8163,6 +8165,7 @@ fn full_usage(percent: f64) -> Usage {
         model_scope: None,
     };
     Usage {
+        unmetered_pools: None,
         primary: Some(window(percent, "01:00", 300)),
         secondary: Some(window(percent + 1.0, "02:00", 10_080)),
         tertiary: Some(window(percent + 2.0, "03:00", 43_200)),

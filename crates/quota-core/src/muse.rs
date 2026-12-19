@@ -198,6 +198,7 @@ fn parse(body: &[u8]) -> Result<Reading, FetchError> {
     // `five_hour` names the cadence, so it's stated only when the duration says so.
     let short_kind = (minutes == 300).then_some(cortexkit_provider_usage::window_kind::FIVE_HOUR);
     let usage = Usage {
+        unmetered_pools: None,
         primary: Some(window(
             subs.window.used_percent,
             minutes,
@@ -239,6 +240,7 @@ fn idle_usage(last: &Usage, now: chrono::DateTime<chrono::Utc>) -> Option<Usage>
         .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
         .is_some_and(|reset| reset <= now);
     Some(Usage {
+        unmetered_pools: None,
         primary: Some(RateWindow {
             used_percent: 0.0,
             resets_at: None,

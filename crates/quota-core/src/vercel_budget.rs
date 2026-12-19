@@ -423,6 +423,7 @@ impl VercelBudgetProvider {
         match result {
             Ok(Some(window)) => {
                 let usage = Usage {
+                    unmetered_pools: None,
                     primary: Some(window),
                     secondary: None,
                     tertiary: None,

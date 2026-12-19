@@ -615,6 +615,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     };
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

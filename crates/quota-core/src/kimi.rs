@@ -296,6 +296,7 @@ fn normalize_coding_usage(body: &[u8]) -> Result<Option<Usage>, FetchError> {
         .and_then(|rl| detail_to_window(&rl.detail, Some(RATE_LIMIT_WINDOW_MINUTES)));
 
     Ok(Some(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,
@@ -325,6 +326,7 @@ fn publishable_usage(
         }
         None => match membership {
             Some(windows) => Ok(Usage {
+                unmetered_pools: None,
                 primary: None,
                 secondary: None,
                 tertiary: None,

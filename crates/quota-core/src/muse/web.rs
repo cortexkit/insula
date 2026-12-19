@@ -405,6 +405,7 @@ fn parse_quota(quota: &Value, now: f64) -> Option<Usage> {
     }
     let minutes = (seconds / 60.0).round() as i64;
     Some(Usage {
+        unmetered_pools: None,
         primary: Some(super::window(
             primary,
             minutes,

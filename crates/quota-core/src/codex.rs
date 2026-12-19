@@ -723,6 +723,7 @@ pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, Fetch
     Ok(CodexUsageSnapshot {
         plan_type: canonical_label(response.plan_type),
         usage: Usage {
+            unmetered_pools: None,
             primary: rate_limit
                 .primary_window
                 .as_ref()

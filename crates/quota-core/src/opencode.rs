@@ -948,6 +948,7 @@ fn parse_usage_dict(
     }
 
     Some(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary,
@@ -1067,6 +1068,7 @@ fn parse_windows_regex(text: &str, now_secs: i64, include_monthly: bool) -> Opti
         return None;
     }
     Some(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary,

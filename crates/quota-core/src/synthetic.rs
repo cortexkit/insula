@@ -569,6 +569,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         let secondary = slots.get(1).cloned().flatten();
         let tertiary = slots.get(2).cloned().flatten();
         return Ok(Usage {
+            unmetered_pools: None,
             primary,
             secondary,
             tertiary,
@@ -589,6 +590,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     let tertiary = quotas.get(2).cloned();
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary,

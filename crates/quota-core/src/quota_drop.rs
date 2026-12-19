@@ -396,6 +396,7 @@ mod tests {
 
     fn usage(primary: Option<RateWindow>) -> Usage {
         Usage {
+            unmetered_pools: None,
             primary,
             secondary: None,
             tertiary: None,
@@ -751,12 +752,14 @@ mod tests {
             window: Some(window(used)),
         };
         let before = Usage {
+            unmetered_pools: None,
             primary: None,
             secondary: None,
             tertiary: None,
             extra_rate_windows: Some(vec![extra("gemini", 40.0)]),
         };
         let after = Usage {
+            unmetered_pools: None,
             primary: None,
             secondary: None,
             tertiary: None,

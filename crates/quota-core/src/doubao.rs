@@ -167,6 +167,7 @@ pub fn normalize_usage(headers: &DoubaoHeaderSnapshot) -> Result<Usage, FetchErr
     });
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,
@@ -182,6 +183,7 @@ fn normalize_coding_plan_usage(body: &[u8]) -> Result<Usage, FetchError> {
     let quotas = &response.result.quota_usage;
 
     Ok(Usage {
+        unmetered_pools: None,
         primary: coding_plan_window(quotas, &["session", "5-hour", "five_hour"], 300),
         secondary: coding_plan_window(quotas, &["weekly", "week"], 10_080),
         tertiary: coding_plan_window(quotas, &["monthly", "month"], 43_200),

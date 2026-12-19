@@ -443,6 +443,7 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
     }
     Ok((
         Usage {
+            unmetered_pools: None,
             primary,
             secondary,
             tertiary: None,
@@ -1166,6 +1167,7 @@ mod tests {
             model_scope: Some(cortexkit_provider_usage::model_scope::ALL.to_string()),
         };
         let expected = Usage {
+            unmetered_pools: None,
             primary: Some(expected_window(WEEKLY_MINUTES, "2026-07-01T12:00:00Z")),
             secondary: Some(expected_window(FIVE_HOUR_MINUTES, "2026-07-01T13:00:00Z")),
             tertiary: None,

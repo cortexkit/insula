@@ -2086,6 +2086,7 @@ mod tests {
             None,
             "oauth",
             Usage {
+                unmetered_pools: None,
                 primary: Some(RateWindow {
                     window_kind: None,
                     used_percent: 21.0,

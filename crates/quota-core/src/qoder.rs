@@ -185,6 +185,7 @@ fn normalize_member(body: &[u8]) -> Result<(Usage, bool), FetchError> {
     let zero_cap = base.limit_value == 0.0 && shared.is_none_or(|quota| quota.limit_value == 0.0);
 
     let usage = Usage {
+        unmetered_pools: None,
         primary: Some(RateWindow {
             window_kind: None,
             used_percent,
@@ -873,6 +874,7 @@ mod tests {
         assert_eq!(
             usage,
             Usage {
+                unmetered_pools: None,
                 primary: Some(RateWindow {
                     window_kind: None,
                     used_percent: 37.5,
@@ -940,6 +942,7 @@ mod tests {
         assert_eq!(
             usage,
             Usage {
+                unmetered_pools: None,
                 primary: Some(RateWindow {
                     window_kind: None,
                     used_percent: 15.0,

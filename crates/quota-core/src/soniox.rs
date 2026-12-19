@@ -233,6 +233,7 @@ fn reading(balance: &Balance, monthly: &Monthly) -> Result<(Usage, Vec<Pool>), F
         ));
     }
     let usage = Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,

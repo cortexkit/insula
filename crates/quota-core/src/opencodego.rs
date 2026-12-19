@@ -335,6 +335,7 @@ fn parse_console_go_status(text: &str, now_secs: i64) -> Option<Usage> {
             )
         });
     Some(Usage {
+        unmetered_pools: None,
         primary: Some(primary),
         secondary,
         tertiary,
@@ -762,6 +763,7 @@ fn parse_api_usage(text: &str, now_secs: i64) -> Result<Usage, FetchError> {
             )
         });
     Ok(Usage {
+        unmetered_pools: None,
         primary: Some(primary),
         secondary,
         tertiary,

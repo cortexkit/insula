@@ -260,6 +260,7 @@ pub fn parse_billing_html(html: &str) -> Result<Usage, FetchError> {
     }
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

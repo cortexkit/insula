@@ -376,6 +376,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     let used_percent = percent.unwrap_or(0.0);
 
     Ok(Usage {
+        unmetered_pools: None,
         primary: Some(RateWindow {
             window_kind: None,
             used_percent,

@@ -206,6 +206,7 @@ pub fn normalize_usage(
         .and_then(weekly_window);
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary,
         tertiary: None,

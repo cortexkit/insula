@@ -559,6 +559,7 @@ fn plan_usage(summary: CursorUsageSummary) -> Result<Usage, FetchError> {
 
     match (used_percent, resets_at) {
         (Some(pct), Some(reset)) => Ok(Usage {
+            unmetered_pools: None,
             primary: Some(RateWindow {
                 window_kind: None,
                 used_percent: pct,
@@ -2319,6 +2320,7 @@ pub(crate) mod tests {
         assert_eq!(
             attempt.usage.as_ref().unwrap(),
             &Usage {
+                unmetered_pools: None,
                 primary: Some(weekly_window(&expected_reset)),
                 secondary: None,
                 tertiary: None,
@@ -2395,6 +2397,7 @@ pub(crate) mod tests {
         assert_eq!(
             normalize_usage(X_SUBSCRIPTION_SUMMARY.as_bytes()).unwrap(),
             Usage {
+                unmetered_pools: None,
                 primary: Some(RateWindow {
                     window_kind: None,
                     used_percent: 100.0,

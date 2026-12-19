@@ -79,7 +79,7 @@ use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     env,
     http::{Header, JsonRequest},
-    model::{ExtraWindow, ProviderUsage, RateWindow, Usage},
+    model::{ExtraWindow, ProviderUsage, RateWindow, UnmeteredPool, Usage},
     provider::{FetchError, UsageProvider},
 };
 
@@ -1441,6 +1441,9 @@ struct QuotaSummary {
 struct QuotaGroup {
     #[serde(rename = "displayName", default)]
     display_name: String,
+    /// Google's prose about the group; read only to explain an empty answer.
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     buckets: Vec<QuotaBucket>,
 }
@@ -1861,6 +1864,38 @@ fn resolve_window(group: &QuotaGroup, bucket: &QuotaBucket) -> Option<ResolvedWi
     })
 }
 
+/// Log, once per distinct shape, which tier `loadCodeAssist` reports and whether
+/// it names a project. Tier ids are Google's plan names, not identities; the
+/// project id itself is never logged.
+fn note_code_assist_shape(code_assist: &LoadCodeAssistResponse) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let tier = code_assist
+        .current_tier
+        .as_ref()
+        .and_then(|tier| tier.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let shape = format!(
+        "current tier {tier:?}, project {}",
+        if code_assist.project().is_some() {
+            "named"
+        } else {
+            "not named"
+        }
+    );
+    let Ok(mut seen) = SEEN.lock() else {
+        return;
+    };
+    if seen.contains(&shape) || seen.len() >= 16 {
+        return;
+    }
+    eprintln!(
+        "{} antigravity: loadCodeAssist answered {shape}",
+        crate::LOG_TAG
+    );
+    seen.push(shape);
+}
+
 /// Normalize a RetrieveUserQuotaSummary JSON body to [`Usage`]. Pure — unit-testable.
 pub fn parse_quota_summary(body: &str) -> Result<Usage, FetchError> {
     let (envelope, unread) =
@@ -1885,6 +1920,36 @@ pub fn parse_quota_summary(body: &str) -> Result<Usage, FetchError> {
     normalize_quota_summary(summary)
 }
 
+/// The unmetered pool a bucketless quota-summary group stands for, if it is one
+/// of the two kinds Google is known to send this way.
+///
+/// A Google Workspace (enterprise) login gets both groups with no buckets: its
+/// Gemini use "draws from your quota" with admin-managed overages, and
+/// third-party models are "not included in base quota" and billed
+/// pay-as-you-go (measured 19 Dec 2026). Neither carries a usage figure, so
+/// each is published as a pool without a window. The ids match the window ids'
+/// `gemini-` and `3p-` prefixes. Any other bucketless group is left out: its
+/// charge isn't known, and guessing "included" could send paid work there.
+fn unmetered_pool(group: &QuotaGroup) -> Option<UnmeteredPool> {
+    let name = group.display_name.trim();
+    let description = group.description.as_deref().unwrap_or("");
+    let (id, charge) = if name.starts_with("Third-Party") {
+        // Third-party models cost money on such an account whatever the
+        // description says, so this group is always pay-as-you-go.
+        ("3p", cortexkit_provider_usage::charge::PAY_AS_YOU_GO)
+    } else if name.starts_with("Gemini") && description.contains("draws from your quota") {
+        ("gemini", cortexkit_provider_usage::charge::INCLUDED)
+    } else {
+        return None;
+    };
+    Some(UnmeteredPool {
+        id: id.to_string(),
+        title: (!name.is_empty()).then(|| name.to_string()),
+        charge: charge.to_string(),
+        model_scope: Some(cortexkit_provider_usage::model_scope::SUBSET.to_string()),
+    })
+}
+
 fn normalize_quota_summary(summary: QuotaSummary) -> Result<Usage, FetchError> {
     let mut resolved: Vec<ResolvedWindow> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -1896,12 +1961,45 @@ fn normalize_quota_summary(summary: QuotaSummary) -> Result<Usage, FetchError> {
             }
         }
     }
+    let skipped_count = skipped.len();
+    let first_skipped = skipped.first().cloned();
     report_skipped_buckets(skipped);
+    let unmetered: Vec<UnmeteredPool> = summary
+        .groups
+        .iter()
+        .filter(|group| group.buckets.is_empty())
+        .filter_map(unmetered_pool)
+        .collect();
 
-    if resolved.is_empty() {
-        return Err(FetchError::Decode(
-            "antigravity: no quota buckets with a known fraction".to_string(),
-        ));
+    if resolved.is_empty() && unmetered.is_empty() {
+        // Say what came back: no bucket at all is a different answer from
+        // buckets that are all disabled or lack a fraction, and the
+        // process-wide dedup of skipped notes can hide the second from the log.
+        let detail = match first_skipped {
+            None => format!(
+                "no buckets in groups {}",
+                summary
+                    .groups
+                    .iter()
+                    .map(|group| format!(
+                        "{:?}: {:?}",
+                        group.display_name.trim(),
+                        group
+                            .description
+                            .as_deref()
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Some(note) => format!("{skipped_count} skipped, first {note}"),
+        };
+        return Err(FetchError::Decode(format!(
+            "antigravity: no quota buckets with a known fraction ({detail})"
+        )));
     }
 
     // NO UNNAMED `primary` FOR THIS PROVIDER. Antigravity meters two
@@ -1932,6 +2030,7 @@ fn normalize_quota_summary(summary: QuotaSummary) -> Result<Usage, FetchError> {
         .collect();
 
     Ok(Usage {
+        unmetered_pools: (!unmetered.is_empty()).then_some(unmetered),
         primary: None,
         secondary: None,
         tertiary: None,
@@ -1975,6 +2074,7 @@ fn parse_cached_quota(cache: &CachedQuota, now: DateTime<Utc>) -> Option<(Usage,
                 }
                 let group = QuotaGroup {
                     display_name: display_name.to_string(),
+                    description: None,
                     buckets: Vec::new(),
                 };
                 let bucket = QuotaBucket {
@@ -2009,6 +2109,7 @@ fn parse_cached_quota(cache: &CachedQuota, now: DateTime<Utc>) -> Option<(Usage,
     }
     Some((
         Usage {
+            unmetered_pools: None,
             primary: None,
             secondary: None,
             tertiary: None,
@@ -2218,6 +2319,7 @@ fn parse_remote_quota(body: &[u8]) -> Result<Usage, FetchError> {
         .collect();
 
     Ok(Usage {
+        unmetered_pools: None,
         primary: None,
         secondary: None,
         tertiary: None,
@@ -2246,18 +2348,23 @@ enum CodeAssistProject {
 }
 
 impl LoadCodeAssistResponse {
-    fn rejects_client_for_consumer_tier(&self) -> bool {
-        let project = self
-            .cloudaicompanion_project
+    /// The Code Assist project Google assigned to this login, when it names one.
+    fn project(&self) -> Option<&str> {
+        self.cloudaicompanion_project
             .as_ref()
             .and_then(|project| match project {
                 CodeAssistProject::Id(id) => Some(id.as_str()),
                 CodeAssistProject::Reference { id, project_id } => {
                     id.as_deref().or(project_id.as_deref())
                 }
-            });
+            })
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    fn rejects_client_for_consumer_tier(&self) -> bool {
         self.current_tier.is_none()
-            && project.is_none_or(|id| id.trim().is_empty())
+            && self.project().is_none()
             && self
                 .ineligible_tiers
                 .as_ref()
@@ -2562,6 +2669,7 @@ impl AntigravityProvider {
                             "Google rejected this login's OAuth client for the account's tier; sign in again to restore quota access".to_string(),
                         ));
                     }
+                    note_code_assist_shape(&code_assist);
                 }
             }
         }
@@ -3012,6 +3120,54 @@ impl UsageProvider for AntigravityProvider {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A Workspace login's summary, as Google sent it on 19 Dec 2026: both
+    /// groups present, no buckets, the charge stated only in prose.
+    const WORKSPACE_SUMMARY: &str = r#"{"response":{"description":"","groups":[
+        {"displayName":"Gemini Models","description":"Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for details."},
+        {"displayName":"Third-Party Models","description":"Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access."}]}}"#;
+
+    #[test]
+    fn a_workspace_summary_publishes_unmetered_pools_and_no_window() {
+        let usage = parse_quota_summary(WORKSPACE_SUMMARY).expect("a reading, not a failure");
+        assert_eq!(super::super::model::windows(&usage).count(), 0);
+        let pools: Vec<(String, String)> = usage
+            .unmetered_pools
+            .expect("both groups are unmetered pools")
+            .into_iter()
+            .map(|pool| (pool.id, pool.charge))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                ("gemini".to_string(), "included".to_string()),
+                ("3p".to_string(), "pay_as_you_go".to_string())
+            ]
+        );
+    }
+
+    /// Only the two known kinds are published. A bucketless group whose charge
+    /// isn't stated stays out, and with nothing else the summary is unreadable.
+    #[test]
+    fn an_unknown_bucketless_group_is_not_guessed_included() {
+        let unknown = r#"{"response":{"groups":[{"displayName":"Gemini Models","description":"Contact your administrator."},{"displayName":"Other Models"}]}}"#;
+        assert!(matches!(
+            parse_quota_summary(unknown),
+            Err(FetchError::Decode(_))
+        ));
+    }
+
+    /// Third-party models on such an account are paid whatever the prose says.
+    #[test]
+    fn a_third_party_group_is_always_pay_as_you_go() {
+        let body = r#"{"response":{"groups":[{"displayName":"Third-Party Models","description":"draws from your quota"}]}}"#;
+        let pool = parse_quota_summary(body)
+            .unwrap()
+            .unmetered_pools
+            .unwrap()
+            .remove(0);
+        assert_eq!(pool.charge, "pay_as_you_go");
+    }
 
     #[test]
     fn windows_tcp_owner_fixtures_select_pid_and_network_order_ports() {
@@ -4539,6 +4695,7 @@ mod tests {
     fn a_skipped_bucket_note_names_the_bucket_and_the_missing_field() {
         let group = QuotaGroup {
             display_name: "Gemini 4 Argon".to_string(),
+            description: None,
             buckets: Vec::new(),
         };
         let bucket: QuotaBucket = serde_json::from_str(

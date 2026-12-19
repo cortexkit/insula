@@ -219,6 +219,7 @@ pub fn normalize_usage(html: &str, now: DateTime<Utc>) -> Result<Usage, FetchErr
     }
 
     Ok(Usage {
+        unmetered_pools: None,
         primary,
         secondary: None,
         tertiary: None,

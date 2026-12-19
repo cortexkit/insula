@@ -886,6 +886,7 @@ fn normalize_quota(quota: QuotaInfo, refill: Option<NextRefill>) -> Result<Norma
 
     Ok(Normalized {
         usage: Usage {
+            unmetered_pools: None,
             primary: Some(RateWindow {
                 window_kind: None,
                 used_percent: used,
