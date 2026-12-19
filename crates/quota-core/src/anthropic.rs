@@ -1759,6 +1759,8 @@ impl UsageProvider for AnthropicProvider {
         &self,
         handle: &CredentialHandle,
         account_id: &str,
+        // Claude accounts are never split into seats.
+        _person_id: Option<&str>,
         request_id: &str,
         kind: Option<&str>,
     ) -> crate::codex_resets::SavedResetResult {
@@ -1836,6 +1838,7 @@ mod tests {
 
     fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
         VaultCredential {
+            person_id: None,
             payload: payload.to_vec(),
             expires_at_ms: None,
             record_version,

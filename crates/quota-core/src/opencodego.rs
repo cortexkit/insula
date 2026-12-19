@@ -1259,6 +1259,7 @@ pub(crate) mod tests {
                 crate::credential_source::VaultGetError,
             > {
                 Ok(crate::credential_source::VaultCredential {
+                    person_id: None,
                     payload: self.cookie.clone().into_bytes(),
                     expires_at_ms: None,
                     record_version: 1,

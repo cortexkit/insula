@@ -1608,6 +1608,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .push((credential_id.to_string(), min_ttl_ms));
             Ok(crate::credential_source::VaultCredential {
+                person_id: None,
                 payload: synthetic_jwt("auth0|cursor-user").into_bytes(),
                 expires_at_ms: None,
                 record_version: 17,

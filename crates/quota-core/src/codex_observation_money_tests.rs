@@ -14,6 +14,7 @@ impl CredentialSource for Source {
         _: u64,
     ) -> Result<VaultCredential, crate::credential_source::VaultGetError> {
         Ok(VaultCredential {
+            person_id: None,
             payload: br#"{"access_token":"synthetic-token","account_id":"synthetic-account"}"#
                 .to_vec(),
             expires_at_ms: None,

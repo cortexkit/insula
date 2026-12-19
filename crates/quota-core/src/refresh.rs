@@ -557,6 +557,9 @@ fn healthy_entry(
         api_provider: None,
         credential_ref: None,
         account: observation.and_then(|value| value.account_id.clone()),
+        // Set by the registry when it publishes, from the vault's listing at
+        // that moment, so every seat of one workspace is decided together.
+        person_id: None,
         source,
         account_info: account_info.filter(|info| !info.is_empty()),
         fetched_at: None,

@@ -650,6 +650,7 @@ pub(crate) mod testkit {
 
     pub(crate) fn credential(payload: &str, record_version: u64) -> VaultCredential {
         VaultCredential {
+            person_id: None,
             payload: payload.as_bytes().to_vec(),
             expires_at_ms: None,
             record_version,

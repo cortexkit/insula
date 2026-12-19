@@ -443,3 +443,112 @@ async fn committed_quota_wire_v3_vectors_match() {
     }
     assert!(differences.is_empty(), "committed quota wire v3 vectors differ: {}. Regenerate with INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v3_vectors_match", differences.join(", "));
 }
+
+const V4_README: &str = "# Quota wire v4: one Codex row per person\n\n\
+Synthetic identities only: workspace `workspace-synthetic-shared`, persons\n\
+`person-synthetic-first` and `person-synthetic-second`, emails at example.com, principal\n\
+`reserved:callosum`, harness `fed-phone:synthetic-fp`. No credentials. Every clock is fixed\n\
+at 2026-07-14T12:00:00Z.\n\n\
+Two people in one ChatGPT workspace each have their own Codex allowance. The vault names\n\
+both sign-ins by the workspace (`account`) and, once it knows them, by the person\n\
+(`personId`). A workspace is published one row per person only when every sign-in of the\n\
+workspace has a person; while any sign-in lacks one, the workspace is one row without\n\
+`personId`, as before persons existed.\n\n\
+`usage-get-seats.json` is the `usage.get` reply for a workspace whose two sign-ins name\n\
+two people: two rows with the same `account` and their own `personId`.\n\
+`usage-get-merged.json` is the same workspace while one sign-in has no person yet: one\n\
+row and no `personId`. An absent `personId` only ever appears on such a merged row.\n\n\
+`use-saved-reset-request.json` is the routed request envelope for one seat; its `params`\n\
+names the seat with `person_id`. `success-reset.json` answers it and echoes `person_id`.\n\
+`success-replay.json` answers the same request id and person again from the journal,\n\
+without spending. `error-person_required.json` answers the same request without\n\
+`person_id` while the workspace has two known people; nothing is spent.\n\
+`error-unknown_account.json` answers a request naming a person while the workspace is one\n\
+merged row: a named person is never widened to the workspace, and nothing is spent.\n\n\
+Generated in process by the Rust wire tests, including SHA256SUMS. Regenerate with:\n\
+`INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v4_vectors_match`\n\n\
+v1, v2 and v3 remain as they are. Consumers may verify SHA256SUMS with `shasum -a 256 -c SHA256SUMS`.\n";
+
+async fn generated_v4_files() -> Vec<(String, Vec<u8>)> {
+    use super::codex_seat_tests::{
+        seat_fixture, seat_params, usage_get, FIRST, MERGED, SEAT_REQUEST, SPLIT,
+    };
+    use super::saved_reset_tests::{bind, call, callosum};
+    let mut files = vec![
+        ("README.md".to_owned(), V4_README.as_bytes().to_vec()),
+        (
+            "use-saved-reset-request.json".into(),
+            serde_json::to_vec(
+                &json!({"method":USE_SAVED_RESET_OP,"params":seat_params(Some(FIRST))}),
+            )
+            .unwrap(),
+        ),
+    ];
+    let split = seat_fixture(SPLIT).await;
+    let mut wire = Wire::with_registry(false, 65536, split.registry.clone()).await;
+    files.push(("usage-get-seats.json".into(), usage_get(&mut wire).await));
+    bind(&mut wire, 1, callosum(), Some("fed-phone:synthetic-fp")).await;
+    let refused = call(&mut wire, 1, seat_params(None)).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    files.push(("error-person_required.json".into(), refused.body));
+    let spent = call(&mut wire, 1, seat_params(Some(FIRST))).await;
+    assert_eq!(spent.header.ty, FrameType::Response);
+    files.push(("success-reset.json".into(), spent.body));
+    let replay = call(&mut wire, 1, seat_params(Some(FIRST))).await;
+    assert_eq!(replay.header.ty, FrameType::Response);
+    files.push(("success-replay.json".into(), replay.body));
+    assert_eq!(split.posts(), 1, "{SEAT_REQUEST} is spent once");
+    wire.stop().await;
+    wire.finish().await;
+
+    let merged = seat_fixture(MERGED).await;
+    let mut wire = Wire::with_registry(false, 65536, merged.registry.clone()).await;
+    files.push(("usage-get-merged.json".into(), usage_get(&mut wire).await));
+    bind(&mut wire, 1, callosum(), Some("fed-phone:synthetic-fp")).await;
+    let refused = call(&mut wire, 1, seat_params(Some(FIRST))).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    files.push(("error-unknown_account.json".into(), refused.body));
+    assert_eq!(merged.posts(), 0);
+    wire.stop().await;
+    wire.finish().await;
+
+    let mut sums = String::new();
+    for (name, bytes) in &files {
+        use sha2::Digest as _;
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        sums.push_str(&format!("{digest}  {name}\n"));
+    }
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    files
+}
+
+#[tokio::test]
+async fn committed_quota_wire_v4_vectors_match() {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/quota-wire-v4");
+    let files = generated_v4_files().await;
+    if std::env::var_os("INSULA_WRITE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(directory.join(name), bytes).unwrap();
+        }
+    }
+    let mut differences = Vec::new();
+    for (name, bytes) in &files {
+        if std::fs::read(directory.join(name)).ok().as_ref() != Some(bytes) {
+            differences.push(name.clone());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if !files.iter().any(|(expected, _)| *expected == name) {
+                differences.push(name);
+            }
+        }
+    }
+    assert!(differences.is_empty(), "committed quota wire v4 vectors differ: {}. Regenerate with INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v4_vectors_match", differences.join(", "));
+}

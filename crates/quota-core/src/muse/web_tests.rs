@@ -34,6 +34,7 @@ impl CredentialSource for Source {
             DEVICE
         };
         Ok(VaultCredential {
+            person_id: None,
             payload: payload.as_bytes().to_vec(),
             record_version: 7,
             expires_at_ms: None,

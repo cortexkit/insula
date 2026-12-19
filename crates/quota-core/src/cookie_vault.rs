@@ -242,6 +242,7 @@ mod tests {
             _min_ttl_ms: u64,
         ) -> Result<VaultCredential, VaultGetError> {
             Ok(VaultCredential {
+                person_id: None,
                 payload: format!("session={credential_id}").into_bytes(),
                 expires_at_ms: None,
                 record_version: 1,

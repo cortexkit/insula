@@ -503,6 +503,12 @@ pub enum JournalStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedemptionRecord {
     pub account_id: String,
+    /// The person within `account_id` this Codex redemption was for, when the
+    /// account is a ChatGPT workspace split into seats. Absent in records
+    /// written before seats existed and for a merged workspace; such a record
+    /// is the merged form of its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
     pub redeem_request_id: String,
     pub created_at: String,
     #[serde(default)]
@@ -537,6 +543,45 @@ pub struct RedemptionRecord {
 const CODEX_PROVIDER: &str = "codex";
 const CLAUDE_PROVIDER: &str = crate::anthropic::PROVIDER_NAME;
 
+/// Separates a Codex account from its person in a coordinator key. Person ids
+/// are provider identity ids (letters, digits, `-`, `_`, `.`, `:`), so they
+/// never contain the space this starts with, and the key reads naturally in
+/// the log lines that print it as `account_id=<key>`.
+const SEAT_PERSON_SEPARATOR: &str = " person=";
+
+/// The key the reset coordinator and the redemption journal use for one Codex
+/// seat: the account alone for a merged workspace (exactly the key used before
+/// seats existed), or the account and the person for one seat of a split
+/// workspace. Every per-account rule (the spend bound, sibling headroom, the
+/// cross-account fence, request-id replay) keys on this.
+pub fn seat_key(account_id: &str, person_id: Option<&str>) -> String {
+    match person_id {
+        Some(person) => format!("{account_id}{SEAT_PERSON_SEPARATOR}{person}"),
+        None => account_id.to_string(),
+    }
+}
+
+/// The account and person a [`seat_key`] was built from.
+fn split_seat_key(key: &str) -> (&str, Option<&str>) {
+    match key.rsplit_once(SEAT_PERSON_SEPARATOR) {
+        Some((account, person)) if !person.is_empty() && !person.contains(' ') => {
+            (account, Some(person))
+        }
+        _ => (key, None),
+    }
+}
+
+/// The account and person a new Codex journal record is written with.
+/// Another provider's accounts are never seats, so their key is stored whole.
+fn record_identity(provider: &str, key: &str) -> (String, Option<String>) {
+    if is_codex_provider(provider) {
+        let (account, person) = split_seat_key(key);
+        (account.to_owned(), person.map(str::to_owned))
+    } else {
+        (key.to_owned(), None)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ClaudeGrantId(String);
@@ -564,7 +609,37 @@ impl RedemptionRecord {
     }
 
     fn is_for(&self, provider: &str, account_id: &str) -> bool {
-        self.provider == provider && self.account_id == account_id
+        self.provider == provider && self.seat_key() == account_id
+    }
+
+    /// The coordinator key this record belongs to (see [`seat_key`]).
+    fn seat_key(&self) -> String {
+        seat_key(&self.account_id, self.person_id.as_deref())
+    }
+
+    /// Whether this record holds back a spend for `key` under the 30-minute
+    /// spend bound.
+    ///
+    /// Looser than [`Self::is_for`] on purpose. A record without a person was
+    /// spent while its workspace was one merged row, with whichever seat's
+    /// sign-in served that row, so it may have been any seat: it counts
+    /// against every seat of its account. For the same reason a seat's record
+    /// counts against the merged row. Without this, a workspace splitting
+    /// right after a merged-row spend could spend again on a seat inside the
+    /// bound.
+    fn spend_bound_covers(&self, provider: &str, key: &str) -> bool {
+        if self.provider != provider {
+            return false;
+        }
+        if !is_codex_provider(provider) {
+            return self.account_id == key;
+        }
+        let (account, person) = split_seat_key(key);
+        self.account_id == account
+            && match (self.person_id.as_deref(), person) {
+                (Some(recorded), Some(requested)) => recorded == requested,
+                _ => true,
+            }
     }
 
     fn answers(&self, request_id: &str) -> bool {
@@ -597,6 +672,9 @@ pub enum ManualReservation {
 pub enum SavedResetError {
     UnsupportedProvider,
     UnknownAccount,
+    /// The account is a workspace published one row per person, and the
+    /// request didn't say which person's saved reset to spend.
+    PersonRequired,
     RecentlyReset(DateTime<Utc>),
     ProviderRefused(String),
     ProviderUnavailable(String),
@@ -932,12 +1010,12 @@ impl RedemptionJournal {
         let mut recent_elsewhere = Vec::new();
         for record in records
             .iter()
-            .filter(|record| record.is_codex() && record.account_id != account_id)
+            .filter(|record| record.is_codex() && record.seat_key() != account_id)
         {
             let at = parse_record_latest_time(record)?;
             if now.signed_duration_since(at).num_seconds() < CROSS_ACCOUNT_BOUND_SECS {
                 recent_elsewhere.push(RecentRedemption {
-                    account_id: record.account_id.clone(),
+                    account_id: record.seat_key(),
                     at,
                     resolved: record.status == JournalStatus::Resolved,
                 });
@@ -996,7 +1074,7 @@ impl RedemptionJournal {
                 now.signed_duration_since(at).num_seconds() < PROVIDER_REDEMPTION_FLOOR_SECS;
             if inside_floor && last_redemption.as_ref().is_none_or(|last| at > last.at) {
                 last_redemption = Some(RecentRedemption {
-                    account_id: record.account_id.clone(),
+                    account_id: record.seat_key(),
                     at,
                     resolved: record.status == JournalStatus::Resolved,
                 });
@@ -1007,8 +1085,10 @@ impl RedemptionJournal {
         }
 
         let id = Uuid::new_v4().to_string();
+        let (record_account, record_person) = record_identity(CODEX_PROVIDER, account_id);
         records.push(RedemptionRecord {
-            account_id: account_id.to_string(),
+            account_id: record_account,
+            person_id: record_person,
             redeem_request_id: id.clone(),
             created_at: now.to_rfc3339(),
             last_attempt_at: None,
@@ -1086,6 +1166,19 @@ impl RedemptionJournal {
             if let Some(at) = recent_resolved_at(&records, provider, account_id, now)? {
                 return Ok(ManualReservation::RecentlyReset(at));
             }
+            // A request still pending for the merged row or another view of
+            // this seat is a spend that may have landed: it holds the bound too,
+            // as the seat's own pending record does below.
+            for record in records.iter().filter(|record| {
+                record.status == JournalStatus::Pending
+                    && record.spend_bound_covers(provider, account_id)
+                    && !record.is_for(provider, account_id)
+            }) {
+                let at = parse_record_latest_time(record)?;
+                if inside_spend_bound(at, now) {
+                    return Ok(ManualReservation::RecentlyReset(at));
+                }
+            }
             let pending = matching.or_else(|| {
                 records.iter().position(|record| {
                     record.is_for(provider, account_id) && record.status == JournalStatus::Pending
@@ -1141,8 +1234,10 @@ impl RedemptionJournal {
         } else {
             None
         };
+        let (record_account, record_person) = record_identity(provider, account_id);
         records.push(RedemptionRecord {
-            account_id: account_id.to_owned(),
+            account_id: record_account,
+            person_id: record_person,
             redeem_request_id: request_id.to_owned(),
             created_at: now.to_rfc3339(),
             last_attempt_at: None,
@@ -1412,8 +1507,10 @@ fn recent_resolved_at(
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, JournalError> {
     let mut latest = None;
+    // The bound overlaps across a workspace's merged row and its seats: an
+    // unknown person may be any seat (see `spend_bound_covers`).
     for record in records.iter().filter(|record| {
-        record.is_for(provider, account_id) && record.status == JournalStatus::Resolved
+        record.spend_bound_covers(provider, account_id) && record.status == JournalStatus::Resolved
     }) {
         let at = parse_record_latest_time(record)?;
         if inside_spend_bound(at, now) {
@@ -3045,7 +3142,7 @@ impl ResetCoordinator {
             match self.journal.records() {
                 Ok(records) => records
                     .into_iter()
-                    .map(|record| record.account_id)
+                    .map(|record| record.seat_key())
                     .collect(),
                 Err(_) => return,
             }
@@ -3603,6 +3700,7 @@ mod tests {
             codex_credit_id: None,
             reply_request_ids: Vec::new(),
             account_id: account.to_string(),
+            person_id: None,
             redeem_request_id: request.to_string(),
             created_at: "2026-08-20T12:00:00+00:00".to_string(),
             last_attempt_at: None,

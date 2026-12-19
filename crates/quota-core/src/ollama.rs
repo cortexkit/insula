@@ -1456,6 +1456,7 @@ pub(crate) mod tests {
         impl CredentialSource for Source {
             async fn get_scoped(&self, _: &str, _: u64) -> Result<VaultCredential, VaultGetError> {
                 Ok(VaultCredential {
+                    person_id: None,
                     payload: b"fixture_key".to_vec(),
                     expires_at_ms: None,
                     record_version: 7,

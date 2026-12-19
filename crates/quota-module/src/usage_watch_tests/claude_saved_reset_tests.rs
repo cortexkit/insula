@@ -28,11 +28,12 @@ impl UsageProvider for ClaudeLane {
         &self,
         handle: &CredentialHandle,
         account_id: &str,
+        person_id: Option<&str>,
         request_id: &str,
         kind: Option<&str>,
     ) -> SavedResetResult {
         self.0
-            .use_saved_reset(handle, account_id, request_id, kind)
+            .use_saved_reset(handle, account_id, person_id, request_id, kind)
             .await
     }
 }

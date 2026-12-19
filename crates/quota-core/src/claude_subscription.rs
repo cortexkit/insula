@@ -675,6 +675,7 @@ mod tests {
     }
     fn credential() -> VaultCredential {
         VaultCredential {
+            person_id: None,
             payload: b"usage-bearer".to_vec(),
             expires_at_ms: None,
             record_version: 1,

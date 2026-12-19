@@ -120,16 +120,21 @@ impl UsageWatches {
         Ok(())
     }
 
-    fn enqueue(&self, watch: &mut Watch, key: Option<(&str, Option<&str>)>) {
+    fn enqueue(&self, watch: &mut Watch, key: Option<(&str, Option<&str>, Option<&str>)>) {
         watch.seq = watch
             .seq
             .checked_add(1)
             .expect("usage watch sequence exhausted");
         let mut notice = json!({"kind":"changed", "epoch":self.epoch, "seq":watch.seq});
-        if let Some((provider, account)) = key {
+        if let Some((provider, account, person)) = key {
             notice["provider"] = json!(provider);
             if let Some(account) = account {
                 notice["account"] = json!(account);
+            }
+            // Names the seat of a workspace published one row per person;
+            // absent for every other row, whose notices keep their bytes.
+            if let Some(person) = person {
+                notice["personId"] = json!(person);
             }
         }
         if watch.queue.len() == NOTICE_CAPACITY {
@@ -139,10 +144,10 @@ impl UsageWatches {
         watch.queue.push_back(notice);
     }
 
-    pub fn changed(&self, provider: &str, account: Option<&str>) {
+    pub fn changed(&self, provider: &str, account: Option<&str>, person: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for watch in &mut state.streams {
-            self.enqueue(watch, Some((provider, account)));
+            self.enqueue(watch, Some((provider, account, person)));
         }
         self.wake.notify_one();
     }
@@ -266,8 +271,8 @@ mod tests {
             assert_eq!(watches.try_next().unwrap().header.corr, corr);
         }
 
-        watches.changed("synthetic", Some("one"));
-        watches.changed("synthetic", Some("two"));
+        watches.changed("synthetic", Some("one"), None);
+        watches.changed("synthetic", Some("two"), None);
         for (corr, seq) in [(91, 2), (92, 2), (91, 3), (92, 3)] {
             let frame = watches.try_next().unwrap();
             assert_eq!(
@@ -284,6 +289,28 @@ mod tests {
             assert_eq!(notice["seq"], seq);
         }
         assert!(watches.try_next().is_none());
+    }
+
+    /// A seat of a workspace published one row per person is named in its
+    /// notice; every other notice has no `personId` and keeps its bytes.
+    #[test]
+    fn a_seat_notice_names_its_person_and_others_do_not() {
+        let watches = UsageWatches::new("drops-epoch".into());
+        watches.subscribe(&request(5, 7, 91)).unwrap();
+        assert!(watches.try_next().is_some());
+        watches.changed("codex", Some("workspace-1"), Some("person-1"));
+        watches.changed("codex", Some("workspace-2"), None);
+        let seat: Value = serde_json::from_slice(&watches.try_next().unwrap().body).unwrap();
+        assert_eq!(
+            seat,
+            json!({"kind":"changed","epoch":"drops-epoch","seq":2,"provider":"codex",
+                "account":"workspace-1","personId":"person-1"})
+        );
+        let merged = watches.try_next().unwrap().body;
+        assert_eq!(
+            String::from_utf8(merged).unwrap(),
+            r#"{"account":"workspace-2","epoch":"drops-epoch","kind":"changed","provider":"codex","seq":3}"#
+        );
     }
 
     #[test]

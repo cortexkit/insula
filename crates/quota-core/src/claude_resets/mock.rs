@@ -173,6 +173,7 @@ impl CredentialSource for MockSource {
         _min_ttl_ms: u64,
     ) -> Result<VaultCredential, VaultGetError> {
         Ok(VaultCredential {
+            person_id: None,
             payload: BEARER.as_bytes().to_vec(),
             expires_at_ms: None,
             record_version: RECORD_VERSION,

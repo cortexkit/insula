@@ -517,6 +517,7 @@ mod tests {
             assert_eq!(id, "apikey:openai-session:fixture");
             assert_eq!(ttl, VAULT_READ_MIN_TTL_MS);
             Ok(VaultCredential {
+                person_id: None,
                 payload: b"sess-synthetic".to_vec(),
                 expires_at_ms: None,
                 record_version: 7,

@@ -3531,6 +3531,7 @@ mod tests {
             _: u64,
         ) -> Result<crate::credential_source::VaultCredential, VaultGetError> {
             Ok(crate::credential_source::VaultCredential {
+                person_id: None,
                 payload: b"mock-token".to_vec(),
                 expires_at_ms: None,
                 record_version: 1,

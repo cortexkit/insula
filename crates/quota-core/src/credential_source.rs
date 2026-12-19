@@ -19,6 +19,10 @@ pub struct VaultCredential {
     pub expires_at_ms: Option<i64>,
     pub record_version: u64,
     pub account_id: Option<String>,
+    /// The person inside `account_id` this credential signs in as, for
+    /// providers where one account (a shared ChatGPT workspace) holds several
+    /// people. `None` means the vault doesn't know the person yet.
+    pub person_id: Option<String>,
     pub project_id: Option<String>,
     pub email: Option<String>,
     pub org_name: Option<String>,
@@ -52,6 +56,7 @@ impl std::fmt::Debug for VaultCredential {
             .field("expires_at_ms", &self.expires_at_ms)
             .field("record_version", &self.record_version)
             .field("account_id", &self.account_id)
+            .field("person_id", &self.person_id)
             .field("project_id", &self.project_id)
             .field("email", &self.email)
             .field("org_name", &self.org_name)
@@ -180,6 +185,10 @@ pub struct ScopedRowState {
     /// The upstream account this row's credential belongs to, when the vault
     /// knows it. `None` means unknown, never "no account".
     pub account_id: Option<String>,
+    /// The person inside `account_id` this row signs in as, when the vault
+    /// knows it (ChatGPT workspace seats). `None` means not known yet, never
+    /// "the same person as another row".
+    pub person_id: Option<String>,
 }
 
 /// One complete scoped-enumeration result.
@@ -606,6 +615,7 @@ mod tests {
             expires_at_ms: Some(1_800_000),
             record_version: 7,
             account_id: Some("acct-1".to_string()),
+            person_id: None,
             project_id: None,
             email: None,
             org_name: None,

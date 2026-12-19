@@ -1862,6 +1862,7 @@ mod console_check_tests {
                 crate::credential_source::VaultGetError,
             > {
                 Ok(crate::credential_source::VaultCredential {
+                    person_id: None,
                     payload: b"auth=test; __Host-console_session=synthetic".to_vec(),
                     expires_at_ms: None,
                     record_version: 1,

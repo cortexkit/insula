@@ -4,7 +4,7 @@
 //! scoped-list call and installs its result here before asking any provider for
 //! handles. Reads never perform I/O and never clear the retained snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,66 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
     ("cookie:claude.ai", "claude"),
     ("cookie:dev.meta.ai", "muse"),
 ];
+
+/// What the vault's listing says about the people sharing one Codex workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexWorkspacePeople {
+    /// Some row of the workspace has no person yet, or the listing has no row
+    /// for it: the workspace is published as one merged row with no person.
+    NotKnown,
+    /// Every row names its person. The distinct persons, sorted; two or more
+    /// means the workspace is split into one row per person.
+    Known(BTreeSet<String>),
+}
+
+impl CodexWorkspacePeople {
+    /// Whether the workspace is published as more than one row.
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Known(people) if people.len() > 1)
+    }
+}
+
+/// The rows of the installed listing routed to Codex for the workspace
+/// `account_id`, compared after the same normalisation the provider applies.
+fn codex_workspace_rows<'a>(state: &'a LoaderState, account_id: &str) -> Vec<&'a ScopedRowState> {
+    let Some(account) = crate::codex::canonical_account_id(Some(account_id.to_string())) else {
+        return Vec::new();
+    };
+    let Some(snapshot) = state.snapshot.as_ref() else {
+        return Vec::new();
+    };
+    let mapped_ids: HashSet<&str> = state
+        .mapped
+        .for_provider(ProviderKind::Codex)
+        .iter()
+        .filter_map(CredentialHandle::vault_credential_id)
+        .collect();
+    snapshot
+        .rows
+        .iter()
+        .filter(|row| mapped_ids.contains(row.credential_id.as_str()))
+        .filter(|row| {
+            crate::codex::canonical_account_id(row.account_id.clone()).as_deref()
+                == Some(account.as_str())
+        })
+        .collect()
+}
+
+fn workspace_people(rows: &[&ScopedRowState]) -> CodexWorkspacePeople {
+    if rows.is_empty() {
+        return CodexWorkspacePeople::NotKnown;
+    }
+    let mut people = BTreeSet::new();
+    for row in rows {
+        match &row.person_id {
+            Some(person) => {
+                people.insert(person.clone());
+            }
+            None => return CodexWorkspacePeople::NotKnown,
+        }
+    }
+    CodexWorkspacePeople::Known(people)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ProviderKind {
@@ -265,6 +325,7 @@ impl VaultHandleLoader {
                 rows: rows
                     .iter()
                     .map(|(credential_id, credential_type)| ScopedRowState {
+                        person_id: None,
                         credential_id: (*credential_id).to_string(),
                         credential_type: (*credential_type).to_string(),
                         record_version: 1,
@@ -454,6 +515,50 @@ impl VaultHandleLoader {
             .filter(|row| mapped_ids.contains(row.credential_id.as_str()))
             .filter_map(|row| row.account_id.clone())
             .collect()
+    }
+
+    /// Who the people of the Codex workspace `account_id` are, as the vault's
+    /// listing says.
+    ///
+    /// THIS IS THE ONE PLACE A CHATGPT WORKSPACE IS SPLIT INTO SEATS. The rows
+    /// that decide are every row of the installed listing routed to Codex whose
+    /// account is `account_id`: signed-out, `needs_reauth` and shared-copy rows
+    /// included, retired rows not (they never reach the snapshot, see
+    /// [`Self::install_snapshot`]). Routing counts the same set, so a change
+    /// here must keep the two identical.
+    ///
+    /// The workspace is known only when every one of those rows names its
+    /// person. One row without a person, or no row at all, leaves the whole
+    /// workspace not known: one merged row, as before the vault sent persons.
+    /// The merged state is the cautious one, because it can never publish one
+    /// person's allowance as two.
+    pub fn codex_workspace_people(&self, account_id: &str) -> CodexWorkspacePeople {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rows = codex_workspace_rows(&state, account_id);
+        workspace_people(&rows)
+    }
+
+    /// The person the Codex vault credential `credential_id` speaks for, when
+    /// its workspace `account_id` is known (see [`Self::codex_workspace_people`]).
+    ///
+    /// `None` whenever the workspace is not known, and for a credential the
+    /// listing doesn't place in that workspace: such a slot is published in the
+    /// merged form, never as one seat of a split workspace.
+    pub fn codex_seat_person(&self, credential_id: &str, account_id: &str) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rows = codex_workspace_rows(&state, account_id);
+        if workspace_people(&rows) == CodexWorkspacePeople::NotKnown {
+            return None;
+        }
+        rows.iter()
+            .find(|row| row.credential_id == credential_id)
+            .and_then(|row| row.person_id.clone())
     }
 
     pub fn anthropic_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
@@ -925,6 +1030,7 @@ mod tests {
 
     fn row(id: &str, credential_type: &str) -> ScopedRowState {
         ScopedRowState {
+            person_id: None,
             credential_id: id.to_string(),
             credential_type: credential_type.to_string(),
             record_version: 1,

@@ -1356,6 +1356,10 @@ struct UsageParams {
     /// For `usage.use_saved_reset` on claude: which kind of saved reset to spend.
     #[serde(default)]
     kind: Option<String>,
+    /// For `usage.use_saved_reset` on codex: which person's seat to spend,
+    /// for a workspace published one row per person.
+    #[serde(default)]
+    person_id: Option<String>,
     /// A sequence from a previous drop page. Absent means "everything retained".
     #[serde(default)]
     since: Option<u64>,
@@ -1497,8 +1501,19 @@ async fn handle_usage_request(
                 .await;
             }
         }
+        // A Codex workspace published one row per person names the seat;
+        // Claude accounts have no seats and ignore it.
+        let person_id = params
+            .person_id
+            .filter(|_| provider == quota_core::codex::PROVIDER_NAME);
         return match registry
-            .use_saved_reset(&provider, &account, &request_id, kind.as_deref())
+            .use_saved_reset(
+                &provider,
+                &account,
+                person_id.as_deref(),
+                &request_id,
+                kind.as_deref(),
+            )
             .await
         {
             Ok((outcome, redeemed_at)) => {
@@ -1513,6 +1528,7 @@ async fn handle_usage_request(
                         outcome,
                         &request_id,
                         &quota_core::rfc3339_canonical(redeemed_at),
+                        person_id.as_deref(),
                     ))
                     .map_err(ModuleError::Json)?,
                 )
@@ -1757,12 +1773,19 @@ fn saved_reset_reply(
     outcome: quota_core::codex_resets::ConsumeOutcome,
     request_id: &str,
     redeemed_at: &str,
+    person_id: Option<&str>,
 ) -> serde_json::Value {
     // Wrapped in `result` like every other route reply (`usage.get`,
     // `usage.observe`): clients unwrap `result` before decoding, and a bare
     // body reads as a lost reply even though the reset was spent.
-    json!({"result": {"outcome": outcome.as_code(), "request_id": request_id,
-        "redeemed_at": redeemed_at}})
+    let mut result = json!({"outcome": outcome.as_code(), "request_id": request_id,
+        "redeemed_at": redeemed_at});
+    // Echoed only when the request named a person, so a reply to a request
+    // without one keeps its bytes.
+    if let Some(person_id) = person_id {
+        result["person_id"] = json!(person_id);
+    }
+    json!({ "result": result })
 }
 
 fn saved_reset_error_body(
@@ -1789,6 +1812,10 @@ fn saved_reset_error_body(
                 "no Codex credential matches this account"
             }
             .to_string(),
+        ),
+        PersonRequired => (
+            "person_required",
+            "this account has one row per person; name the person_id".to_string(),
         ),
         RecentlyReset(_) => (
             "recently_reset",

@@ -63,6 +63,11 @@ pub struct DropRecord {
     /// than be handed a fabricated discriminator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The person within `account` the decrease was observed for, for a
+    /// ChatGPT workspace published one row per person; the same `personId`
+    /// the `usage.get` row carries. Absent everywhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
     /// Whether the two readings either side were taken across a CONTINUOUS poll
     /// interval. False means the interval had a gap -- suspend, blackout, backoff
     /// -- and a gap hides magnitude: a drop plus later consumption reads smaller
@@ -563,14 +568,31 @@ impl SlotStore {
         }
     }
 
-    /// Record one observed decrease in an account's used percent.
-    ///
-    /// Both figures move from the same call, so the continuous count can never
-    /// exceed the total by construction rather than by discipline.
+    /// Record one observed decrease in an account's used percent, for an
+    /// account with no seats. Tests use it; production records through
+    /// `record_seat_quota_drop`.
+    #[cfg(test)]
     pub(crate) fn record_quota_drop(
         &mut self,
         provider: &str,
         account: Option<&str>,
+        observed_continuously: bool,
+    ) {
+        self.record_seat_quota_drop(provider, account, None, observed_continuously);
+    }
+
+    /// Record one observed decrease for one seat of an account: `person` is the
+    /// person within `account` for a ChatGPT workspace published one row per
+    /// person, and `None` everywhere else. Two seats are two allowances, so
+    /// their drops are never folded into one.
+    ///
+    /// Both figures move from the same call, so the continuous count can never
+    /// exceed the total by construction rather than by discipline.
+    pub(crate) fn record_seat_quota_drop(
+        &mut self,
+        provider: &str,
+        account: Option<&str>,
+        person: Option<&str>,
         observed_continuously: bool,
     ) {
         let now = Utc::now();
@@ -607,13 +629,14 @@ impl SlotStore {
             let already_seen = self.drop_log.iter().rev().any(|record| {
                 record.provider == provider
                     && record.account.as_deref() == Some(account)
+                    && record.person_id.as_deref() == person
                     && Self::within_sibling_window(&record.at, now)
             });
             if already_seen {
                 return;
             }
         }
-        self.push_drop_record(provider, account, observed_continuously);
+        self.push_drop_record(provider, account, person, observed_continuously);
         *self
             .quota_drops_by_provider
             .entry(provider.to_string())
@@ -643,6 +666,7 @@ impl SlotStore {
         &mut self,
         provider: &str,
         account: Option<&str>,
+        person: Option<&str>,
         observed_continuously: bool,
     ) {
         let record = DropRecord {
@@ -655,6 +679,7 @@ impl SlotStore {
             at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
             provider: provider.to_string(),
             account: account.map(str::to_string),
+            person_id: person.map(str::to_string),
             observed_continuously,
         };
         self.drop_log_next_seq = self.drop_log_next_seq.saturating_add(1);
@@ -709,6 +734,22 @@ impl SlotStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn drops_of_two_seats_of_one_workspace_are_two_events() {
+        let mut store = SlotStore::new(Instant::now());
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-1"), true);
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        // Two sign-ins of the same seat still fold.
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        assert_eq!(store.drop_log.len(), 2, "each seat has its own allowance");
+        let wire = serde_json::to_value(&store.drop_log).unwrap();
+        assert_eq!(wire[0]["personId"], "person-1");
+        assert_eq!(wire[1]["personId"], "person-2");
+        store.record_quota_drop("codex", Some("workspace-2"), true);
+        let merged = serde_json::to_value(store.drop_log.back().unwrap()).unwrap();
+        assert!(merged.get("personId").is_none(), "{merged}");
+    }
 
     /// A drop record names the account, so one reset counted twice is
     /// distinguishable from two accounts resetting.
