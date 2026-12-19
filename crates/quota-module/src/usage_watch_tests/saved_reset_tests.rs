@@ -48,6 +48,7 @@ impl UsageProvider for PhoneProvider {
         &self,
         handle: &CredentialHandle,
         account_id: &str,
+        _person_id: Option<&str>,
         request_id: &str,
         _kind: Option<&str>,
     ) -> SavedResetResult {

@@ -565,6 +565,7 @@ mod tests {
         async fn get_scoped(&self, id: &str, ttl: u64) -> Result<VaultCredential, VaultGetError> {
             assert_eq!(ttl, 120_000);
             Ok(VaultCredential {
+                person_id: None,
                 payload: format!("sessionKey=synthetic-{}", id.rsplit(':').next().unwrap())
                     .into_bytes(),
                 expires_at_ms: None,

@@ -5632,7 +5632,7 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
         "automatic spending is disabled"
     );
     let first = registry
-        .use_saved_reset("codex", "shared-account", "phone-request-0001", None)
+        .use_saved_reset("codex", "shared-account", None, "phone-request-0001", None)
         .await
         .unwrap();
     assert_eq!(first.0, ConsumeOutcome::Reset);
@@ -5663,7 +5663,7 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
     );
     assert_eq!(
         registry
-            .use_saved_reset("codex", "shared-account", "phone-request-0002", None)
+            .use_saved_reset("codex", "shared-account", None, "phone-request-0002", None)
             .await,
         Err(SavedResetError::UnknownAccount),
         "a stale row must not authorize a replacement identity"
@@ -5672,7 +5672,7 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
     // A completed retry is a journal read, even when the credential has rotated.
     assert_eq!(
         registry
-            .use_saved_reset("codex", "shared-account", "phone-request-0001", None)
+            .use_saved_reset("codex", "shared-account", None, "phone-request-0001", None)
             .await,
         Ok(first)
     );
@@ -6091,6 +6091,7 @@ impl SameAccountVaultSource {
         assert_eq!(min_ttl_ms, 120_000);
         self.gets.fetch_add(1, Ordering::SeqCst);
         Ok(VaultCredential {
+            person_id: None,
             payload: self.token.to_vec(),
             expires_at_ms: None,
             record_version: 8,
@@ -10644,6 +10645,7 @@ fn scoped_row(
     state: &str,
 ) -> ScopedRowState {
     ScopedRowState {
+        person_id: None,
         credential_id: credential_id.to_string(),
         credential_type: credential_type.to_string(),
         record_version,
@@ -10659,6 +10661,7 @@ fn scoped_row_for_account(
     account_id: &str,
 ) -> ScopedRowState {
     ScopedRowState {
+        person_id: None,
         account_id: Some(account_id.to_string()),
         ..scoped_row(credential_id, credential_type, 1, "active")
     }
@@ -12252,6 +12255,7 @@ impl CredentialSource for FlakyCodexVaultSource {
             return Err(VaultGetError::Transient);
         }
         Ok(VaultCredential {
+            person_id: None,
             payload: token.as_bytes().to_vec(),
             expires_at_ms: None,
             record_version: 3,
@@ -13578,6 +13582,7 @@ impl ReplacedCodexSource {
         scoped_snapshot(
             1,
             vec![ScopedRowState {
+                person_id: None,
                 account_id: Some(Self::ACCOUNT.to_string()),
                 ..scoped_row(Self::ID, "oauth", 7, "active")
             }],
@@ -13605,6 +13610,7 @@ impl CredentialSource for ReplacedCodexSource {
         self.gets.fetch_add(1, Ordering::SeqCst);
         let version = self.version.load(Ordering::SeqCst);
         Ok(VaultCredential {
+            person_id: None,
             payload: if version == 7 {
                 b"expired-vault-token".to_vec()
             } else {

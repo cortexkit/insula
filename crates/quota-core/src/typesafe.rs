@@ -421,6 +421,7 @@ mod tests {
             assert_eq!(id, format!("{COOKIE_FAMILY}:fixture"));
             assert_eq!(ttl, 120_000);
             Ok(VaultCredential {
+                person_id: None,
                 payload: COOKIE.as_bytes().to_vec(),
                 expires_at_ms: None,
                 record_version: 1,

@@ -28,7 +28,9 @@ pub const EVENTS_GET: &str = "events_get";
 const QUEUE_CAP: usize = 256;
 const BODY_CAP: usize = 1024;
 const PER_ACCOUNT_CAP: usize = 16;
-type Key = (String, Option<String>);
+/// (provider, account, person): a Codex workspace published one row per
+/// person is one row per seat, so its seats are sampled separately.
+type Key = (String, Option<String>, Option<String>);
 
 #[derive(Clone)]
 struct Sample {
@@ -109,6 +111,7 @@ impl QuotaSamples {
                 let key = (
                     value["provider"].as_str()?.to_owned(),
                     value["account"].as_str().map(str::to_owned),
+                    value["personId"].as_str().map(str::to_owned),
                 );
                 Some((key, value))
             })
@@ -126,7 +129,8 @@ impl QuotaSamples {
         pending.seen.retain(|key, _| {
             let present = current.contains_key(key);
             if !present {
-                self.watches.changed(&key.0, key.1.as_deref());
+                self.watches
+                    .changed(&key.0, key.1.as_deref(), key.2.as_deref());
             }
             present
         });
@@ -138,7 +142,8 @@ impl QuotaSamples {
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>();
         for (key, entry) in changed {
-            self.watches.changed(&key.0, key.1.as_deref());
+            self.watches
+                .changed(&key.0, key.1.as_deref(), key.2.as_deref());
             pending.seen.insert(key.clone(), entry.clone());
             self.enqueue(&mut pending, key, entry);
         }
@@ -159,6 +164,10 @@ impl QuotaSamples {
         if let Some(account) = &key.1 {
             identity.insert("account", json!(account));
         }
+        // Only present for a seat, so every other sample keeps its id.
+        if let Some(person) = &key.2 {
+            identity.insert("person", json!(person));
+        }
         // These keys are ASCII, values are strings or exact unsigned integers.
         // The sorted map is their JCS spelling, without float rounding
         // that would collapse adjacent process sequences above 2^53.
@@ -176,6 +185,9 @@ impl QuotaSamples {
         ]);
         if let Some(account) = &key.1 {
             headers.insert("account".into(), account.clone());
+        }
+        if let Some(person) = &key.2 {
+            headers.insert("person".into(), person.clone());
         }
         let sample = Sample {
             key,
@@ -761,7 +773,7 @@ mod tests {
             .observe(vec![entry(None, "2026-01-01T00:00:00Z")])
             .await;
         let first = samples.pop().unwrap();
-        assert_eq!(first.key, ("deepseek".into(), None));
+        assert_eq!(first.key, ("deepseek".into(), None, None));
         assert!(!first.headers.contains_key("account"));
         samples
             .observe(vec![entry(None, "2026-01-01T00:01:00Z")])

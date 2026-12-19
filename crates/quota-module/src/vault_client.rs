@@ -1284,11 +1284,33 @@ struct VaultSuccessResult {
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
+    person_id: Option<String>,
+    #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
     org_name: Option<String>,
+}
+
+/// The longest person id the vault may send, matching its own limit on
+/// provider identity ids.
+const MAX_PERSON_ID_BYTES: usize = 256;
+
+/// Read a vault `person_id` as a known person, or as not known.
+///
+/// The vault promises the field is either absent or a provider identity id
+/// (ASCII letters, digits, `-`, `_`, `.`, `:`). Anything else is read as "not
+/// known" rather than failing the reply: an unknown person keeps a ChatGPT
+/// workspace on one merged row, which is the cautious state, whereas failing
+/// the whole listing would take every vault lane dark over one field.
+fn person_id_from_wire(value: String) -> Option<String> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_PERSON_ID_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
+    valid.then_some(value)
 }
 
 /// `credential.list_scoped` request.
@@ -1418,6 +1440,10 @@ struct ScopedCredential {
     operations: Vec<String>,
     #[serde(default)]
     account_id: Option<String>,
+    /// The person this ChatGPT sign-in belongs to inside its workspace, when
+    /// the vault knows it. Absent means not known yet.
+    #[serde(default)]
+    person_id: Option<String>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -1787,6 +1813,7 @@ fn decode_get_response(body: &[u8]) -> Result<VaultCredential, VaultGetError> {
                 return Err(VaultGetError::EmptyPayload);
             }
             Ok(VaultCredential {
+                person_id: success.person_id.and_then(person_id_from_wire),
                 payload: success.payload,
                 expires_at_ms: success.expires_at_ms,
                 record_version: success.record_version,
@@ -2207,6 +2234,7 @@ fn snapshot_from_wire(result: CompleteScopedListResult) -> ScopedSnapshot {
             .credentials
             .into_iter()
             .map(|row| ScopedRowState {
+                person_id: row.person_id.and_then(person_id_from_wire),
                 credential_id: row.id,
                 credential_type: row.kind,
                 record_version: row.record_version,

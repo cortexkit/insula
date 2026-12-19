@@ -1079,6 +1079,21 @@ impl CodexProvider {
         self.codex_home_override.clone().or_else(codex_home)
     }
 
+    /// The reset coordinator's key for `account_id` read through `handle`.
+    ///
+    /// A vault sign-in that is one seat of a split (or single-person known)
+    /// ChatGPT workspace keys on its person as well; the local `auth.json`
+    /// lane and a merged workspace key on the account alone, as before seats.
+    fn seat_for(&self, handle: Option<&CredentialHandle>, account_id: &str) -> String {
+        let person = handle
+            .and_then(CredentialHandle::vault_credential_id)
+            .and_then(|credential_id| {
+                self.handle_loader
+                    .codex_seat_person(credential_id, account_id)
+            });
+        crate::codex_resets::seat_key(account_id, person.as_deref())
+    }
+
     /// True only when the local login file definitely does not exist.
     ///
     /// Anything short of a clean "not found" -- an unresolvable home directory,
@@ -1126,13 +1141,18 @@ impl CodexProvider {
             .canonical_account_id
             .as_deref()
             .filter(|account_id| context.is_oauth && !account_id.trim().is_empty());
+        // The reset rules key on the seat, not the workspace: two people in one
+        // ChatGPT workspace each have their own allowance and saved resets. The
+        // HTTP requests still name the workspace (`account_id`).
+        let seat =
+            account_id.map(|account_id| self.seat_for(context.vault_handle.as_ref(), account_id));
         if let Some(coordinator) = self.coordinator() {
             coordinator.observe_handle_identity(
                 &context
                     .vault_handle
                     .clone()
                     .unwrap_or_else(CredentialHandle::implicit),
-                account_id,
+                seat.as_deref(),
             );
         }
         // Read once here for the choices made before the network calls (the
@@ -1172,6 +1192,7 @@ impl CodexProvider {
         };
 
         let reset_request = self.reset_request(&context, base_url, account_id);
+        let seat = seat.as_deref().unwrap_or(account_id);
         let usage_timeout = if reset_eligible {
             ARMED_USAGE_TIMEOUT
         } else {
@@ -1192,7 +1213,7 @@ impl CodexProvider {
 
         let usage_snapshot = usage_http
             .and_then(|body| normalize_usage_snapshot(&body))
-            .map(|snapshot| self.settle_budget(account_id, snapshot));
+            .map(|snapshot| self.settle_budget(seat, snapshot));
         let local_now = Utc::now();
         let credits_snapshot = normalize_credits_tick(credits_http, local_now);
 
@@ -1203,7 +1224,7 @@ impl CodexProvider {
                 let credits = credits_snapshot.as_ref().ok().map(|(credits, _)| credits);
                 let earliest_expiry = credits.and_then(CreditsSnapshot::earliest_available_expiry);
                 self.reset_tick_logger.emit(
-                    Some(account_id),
+                    Some(seat),
                     None,
                     credits,
                     earliest_expiry,
@@ -1238,7 +1259,7 @@ impl CodexProvider {
                     .vault_handle
                     .clone()
                     .unwrap_or_else(CredentialHandle::implicit),
-                account_id,
+                seat,
                 &facts,
                 redeemable_credit,
                 account_wall_redemption_lift,
@@ -1249,16 +1270,10 @@ impl CodexProvider {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 eprintln!(
-                    "{LOG_TAG} warning: codex credits GET failed account_id={account_id}: {error}; usage metadata unavailable"
+                    "{LOG_TAG} warning: codex credits GET failed account_id={seat}: {error}; usage metadata unavailable"
                 );
-                self.reset_tick_logger.emit(
-                    Some(account_id),
-                    Some(&facts),
-                    None,
-                    None,
-                    false,
-                    false,
-                );
+                self.reset_tick_logger
+                    .emit(Some(seat), Some(&facts), None, None, false, false);
                 let account_info = context.account_info(usage_snapshot.plan_type.clone());
                 return usage_attempt(observed, source, usage_snapshot)
                     .with_account_info(account_info);
@@ -1280,12 +1295,12 @@ impl CodexProvider {
                     } else {
                         "the credit is inside the expiry safety margin"
                     };
-                    withheld_line(account_id, "not_redeemable_yet", detail)
+                    withheld_line(seat, "not_redeemable_yet", detail)
                 });
-                coordinator.announce_withheld(account_id, withheld.as_deref());
+                coordinator.announce_withheld(seat, withheld.as_deref());
             }
             self.reset_tick_logger.emit(
-                Some(account_id),
+                Some(seat),
                 Some(&facts),
                 Some(&credits),
                 None,
@@ -1300,7 +1315,7 @@ impl CodexProvider {
         let earliest_expiry = credit.expires_at;
         if !reset_eligible {
             self.reset_tick_logger.emit(
-                Some(account_id),
+                Some(seat),
                 Some(&facts),
                 Some(&credits),
                 Some(earliest_expiry),
@@ -1324,7 +1339,7 @@ impl CodexProvider {
                     );
                 }
                 self.reset_tick_logger.emit(
-                    Some(account_id),
+                    Some(seat),
                     Some(&facts),
                     Some(&credits),
                     Some(earliest_expiry),
@@ -1343,7 +1358,7 @@ impl CodexProvider {
         let reset_config = self.reset_config.codex();
         let result = coordinator
             .process_tick(
-                account_id,
+                seat,
                 ResetTickInput {
                     armed: reset_config.is_enabled(),
                     now,
@@ -1360,7 +1375,7 @@ impl CodexProvider {
             )
             .await;
         self.reset_tick_logger.emit(
-            Some(account_id),
+            Some(seat),
             Some(&facts),
             Some(&credits),
             Some(earliest_expiry),
@@ -1506,7 +1521,11 @@ impl UsageProvider for CodexProvider {
         if attempt.usage.is_err() {
             if let Some(coordinator) = self.coordinator() {
                 if let Some(observed) = &attempt.observed {
-                    coordinator.observe_handle_identity(handle, observed.account_id.as_deref());
+                    let seat = observed
+                        .account_id
+                        .as_deref()
+                        .map(|account_id| self.seat_for(Some(handle), account_id));
+                    coordinator.observe_handle_identity(handle, seat.as_deref());
                 }
                 coordinator.observe_handle_failure(handle);
             }
@@ -1518,11 +1537,15 @@ impl UsageProvider for CodexProvider {
         &self,
         handle: &CredentialHandle,
         account_id: &str,
+        person_id: Option<&str>,
         request_id: &str,
         // Codex states one kind of saved reset, so a requested kind is ignored.
         _kind: Option<&str>,
     ) -> crate::codex_resets::SavedResetResult {
         use crate::codex_resets::{SavedResetError, SavedResetResult, CONSUME_TIMEOUT};
+        // The journal keys the spend on the seat, so request-id replay and the
+        // spend bound are per person within a split workspace.
+        let seat = crate::codex_resets::seat_key(account_id, person_id);
         // Manual intent is independent of auto_use_resets, but both paths must
         // share this coordinator's journal lock for whole-file writes.
         let coordinator = match self.reset_coordinator.get_or_init(|| {
@@ -1537,7 +1560,7 @@ impl UsageProvider for CodexProvider {
                 ))
             }
         };
-        match coordinator.saved_reset_outcome(account_id, request_id) {
+        match coordinator.saved_reset_outcome(&seat, request_id) {
             Ok(Some(outcome)) => {
                 return SavedResetResult {
                     result: Ok(outcome),
@@ -1552,7 +1575,7 @@ impl UsageProvider for CodexProvider {
             }
         }
         let resolved = async {
-            let (context, base_url) = if handle.is_vault() {
+            let (context, base_url, served_person) = if handle.is_vault() {
                 let source = self
                     .credential_source
                     .as_ref()
@@ -1566,10 +1589,12 @@ impl UsageProvider for CodexProvider {
                 .map_err(|_| {
                     SavedResetError::ProviderUnavailable("credential unavailable".into())
                 })?;
+                let served_person = credential.person_id.clone();
                 (
                     ServedCodexContext::vault(handle.clone(), credential)
                         .map_err(|_| SavedResetError::UnknownAccount)?,
                     self.vault_base(),
+                    served_person,
                 )
             } else {
                 let home = self
@@ -1584,11 +1609,18 @@ impl UsageProvider for CodexProvider {
                         parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
                     ),
                     resolve_base_url(config_toml.as_deref()),
+                    None,
                 )
             };
             // A credential can rotate after the usage row was read. Never spend
             // on the replacement identity using the old row's account label.
             if !context.is_oauth || context.canonical_account_id.as_deref() != Some(account_id) {
+                return Err(SavedResetError::UnknownAccount);
+            }
+            // The same holds for the person: a seat's spend goes out only on a
+            // sign-in the vault says is still that person's, so another person
+            // signing in on the same record is never charged for it.
+            if person_id.is_some() && served_person.as_deref() != person_id {
                 return Err(SavedResetError::UnknownAccount);
             }
             Ok(self.reset_request(&context, base_url, account_id))
@@ -1600,7 +1632,7 @@ impl UsageProvider for CodexProvider {
         };
         coordinator
             .use_saved_reset(
-                account_id,
+                &seat,
                 request_id,
                 Utc::now(),
                 self.reset_transport.as_ref(),
@@ -2116,6 +2148,7 @@ mod tests {
                 _min_ttl_ms: u64,
             ) -> Result<VaultCredential, crate::credential_source::VaultGetError> {
                 Ok(VaultCredential {
+                    person_id: None,
                     payload: VAULT_BEARER.as_bytes().to_vec(),
                     expires_at_ms: None,
                     record_version: 1,
@@ -2296,6 +2329,7 @@ mod tests {
         let context = ServedCodexContext::vault(
             CredentialHandle::scoped("chatgpt:openai", "oauth"),
             VaultCredential {
+                person_id: None,
                 payload: token.into_bytes(),
                 expires_at_ms: None,
                 record_version: 17,

@@ -990,6 +990,7 @@ pub(crate) mod tests {
             _min_ttl_ms: u64,
         ) -> Result<VaultCredential, VaultGetError> {
             Ok(VaultCredential {
+                person_id: None,
                 payload: self.payload.clone(),
                 expires_at_ms: None,
                 record_version: 7,

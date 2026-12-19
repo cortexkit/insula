@@ -447,11 +447,13 @@ pub trait UsageProvider: Send + Sync {
     /// Redeem only through the selected account's credential lane. Providers
     /// without saved resets never perform a mutation through this hook.
     /// `kind` is the caller's requested saved-reset kind, for a provider that
-    /// has more than one.
+    /// has more than one. `person_id` is the person within the account, for
+    /// a Codex workspace split into seats; `None` for every other account.
     async fn use_saved_reset(
         &self,
         _handle: &CredentialHandle,
         _account_id: &str,
+        _person_id: Option<&str>,
         _request_id: &str,
         _kind: Option<&str>,
     ) -> crate::codex_resets::SavedResetResult {

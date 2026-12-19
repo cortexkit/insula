@@ -692,6 +692,7 @@ mod tests {
                 .get(credential_id)
                 .ok_or(VaultGetError::NotFound)?;
             Ok(VaultCredential {
+                person_id: None,
                 payload: payload.clone().into_bytes(),
                 expires_at_ms: None,
                 record_version: 1,

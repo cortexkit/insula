@@ -254,7 +254,7 @@ impl Fixture {
     async fn spend(&self, request_id: &str, kind: &str) -> SavedResetResult {
         let result = self
             .provider
-            .use_saved_reset(&handle(), ACCOUNT, request_id, Some(kind))
+            .use_saved_reset(&handle(), ACCOUNT, None, request_id, Some(kind))
             .await;
         // Let a dispatched vault auth-failure report reach the mock.
         tokio::task::yield_now().await;
@@ -296,7 +296,13 @@ async fn a_per_organization_account_spends_under_its_own_organization() {
     let fixture = Fixture::for_account(two_session_grants(), Some(&account)).await;
     let result = fixture
         .provider
-        .use_saved_reset(&handle(), &account, "phone-request-0001", Some("session"))
+        .use_saved_reset(
+            &handle(),
+            &account,
+            None,
+            "phone-request-0001",
+            Some("session"),
+        )
         .await;
     assert_eq!(
         result.result.map(|(outcome, _)| outcome),
@@ -327,7 +333,13 @@ async fn a_malformed_per_organization_account_spends_nothing() {
         let fixture = Fixture::for_account(two_session_grants(), Some(account)).await;
         let result = fixture
             .provider
-            .use_saved_reset(&handle(), account, "phone-request-0001", Some("session"))
+            .use_saved_reset(
+                &handle(),
+                account,
+                None,
+                "phone-request-0001",
+                Some("session"),
+            )
             .await;
         assert!(
             matches!(
@@ -402,7 +414,13 @@ async fn a_retried_request_id_replays_its_outcome_without_a_second_post() {
     // After a restart the journal alone still answers the retry.
     let restarted = Fixture::provider(&fixture.server, &fixture.source, &fixture.journal).await;
     let replay = restarted
-        .use_saved_reset(&handle(), ACCOUNT, "phone-request-0001", Some("session"))
+        .use_saved_reset(
+            &handle(),
+            ACCOUNT,
+            None,
+            "phone-request-0001",
+            Some("session"),
+        )
         .await;
     assert_eq!(
         replay.result.map(|(outcome, _)| outcome),
@@ -569,7 +587,13 @@ async fn external_audit_a_restarted_retry_names_the_grant_its_first_send_named()
     ])
     .await;
     let retry = restarted
-        .use_saved_reset(&handle(), ACCOUNT, "phone-request-0001", Some("session"))
+        .use_saved_reset(
+            &handle(),
+            ACCOUNT,
+            None,
+            "phone-request-0001",
+            Some("session"),
+        )
         .await;
     assert!(retry.consume_attempted);
     assert_eq!(
@@ -590,7 +614,13 @@ async fn external_audit_a_restarted_retry_without_inventory_resolves_its_pending
     )])
     .await;
     let retry = restarted
-        .use_saved_reset(&handle(), ACCOUNT, "phone-request-0001", Some("session"))
+        .use_saved_reset(
+            &handle(),
+            ACCOUNT,
+            None,
+            "phone-request-0001",
+            Some("session"),
+        )
         .await;
     let status = RedemptionJournal::new(fixture.journal.clone())
         .records()

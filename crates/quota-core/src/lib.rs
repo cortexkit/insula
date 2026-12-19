@@ -1037,6 +1037,36 @@ impl Registry {
             .collect()
     }
 
+    /// What the vault says about the people of the Codex workspace `account`.
+    /// Not known for every account when no vault is wired.
+    fn codex_workspace_people(&self, account: &str) -> vault_handles::CodexWorkspacePeople {
+        match self.vault_handle_loader.as_ref() {
+            Some(loader) => loader.codex_workspace_people(account),
+            None => vault_handles::CodexWorkspacePeople::NotKnown,
+        }
+    }
+
+    /// Whether `provider` is Codex and the vault knows every person of the
+    /// workspace `account`, so the workspace is published one row per person.
+    fn codex_people_known(&self, provider: &str, account: &str) -> bool {
+        provider == codex::PROVIDER_NAME
+            && self.codex_workspace_people(account) != vault_handles::CodexWorkspacePeople::NotKnown
+    }
+
+    /// The person the slot `key` publishes `account` for: its seat's person
+    /// for a Codex vault sign-in in a workspace whose people are known, `None`
+    /// for every other slot (other providers, the local lane, a merged
+    /// workspace).
+    fn codex_seat_person(&self, key: &SlotKey, account: &str) -> Option<String> {
+        if key.provider != codex::PROVIDER_NAME {
+            return None;
+        }
+        let credential_id = key.handle.vault_credential_id()?;
+        self.vault_handle_loader
+            .as_ref()?
+            .codex_seat_person(credential_id, account)
+    }
+
     /// Serve usage exclusively from active slot snapshots, discarding the
     /// completeness claim.
     ///
@@ -1054,10 +1084,17 @@ impl Registry {
     /// Codex and Claude spend saved resets. `kind` names which kind of Claude
     /// reset to spend (one of [`claude_resets::KINDS`]); Codex has one kind and
     /// ignores it.
+    ///
+    /// `person_id` names the seat of a Codex workspace published one row per
+    /// person. It is required when the workspace has two or more known people
+    /// ([`codex_resets::SavedResetError::PersonRequired`]), and a person the
+    /// account's rows don't carry is an unknown account: a named person is
+    /// never widened to the whole workspace. Ignored for Claude.
     pub async fn use_saved_reset(
         &self,
         provider: &str,
         account: &str,
+        person_id: Option<&str>,
         request_id: &str,
         kind: Option<&str>,
     ) -> Result<
@@ -1073,6 +1110,26 @@ impl Registry {
             .iter()
             .find(|p| p.name == provider)
             .ok_or(SavedResetError::UnknownAccount)?;
+        // Decided before any credential is read, so a refusal spends nothing.
+        let seat_person = if provider == codex::PROVIDER_NAME {
+            match self.codex_workspace_people(account) {
+                vault_handles::CodexWorkspacePeople::NotKnown => {
+                    if person_id.is_some() {
+                        return Err(SavedResetError::UnknownAccount);
+                    }
+                    None
+                }
+                vault_handles::CodexWorkspacePeople::Known(people) => match person_id {
+                    Some(person) if people.contains(person) => Some(person.to_string()),
+                    Some(_) => return Err(SavedResetError::UnknownAccount),
+                    None if people.len() > 1 => return Err(SavedResetError::PersonRequired),
+                    // One known person: the account is one row, as before seats.
+                    None => people.into_iter().next(),
+                },
+            }
+        } else {
+            None
+        };
         let selected = {
             let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
             let mut slots = store.snapshot();
@@ -1083,13 +1140,15 @@ impl Registry {
                 }
                 let entry = slot.entry.as_ref()?;
                 let id = slot.observation.as_ref()?.account_id.as_ref()?;
-                (entry.account.as_deref() == Some(account)).then(|| (key, id.clone()))
+                (entry.account.as_deref() == Some(account)
+                    && self.codex_seat_person(&key, id) == seat_person)
+                    .then(|| (key, id.clone()))
             })
         };
         let (key, id) = selected.ok_or(SavedResetError::UnknownAccount)?;
         let result = fetcher
             .fetcher
-            .use_saved_reset(&key.handle, &id, request_id, kind)
+            .use_saved_reset(&key.handle, &id, seat_person.as_deref(), request_id, kind)
             .await;
         if result.consume_attempted {
             self.store
@@ -1224,6 +1283,19 @@ impl Registry {
                         suppressed_accounts.extend(slot.account_id());
                         return false;
                     }
+                    // A workspace whose people the vault knows is published one
+                    // row per person, and the local lane carries no person: kept,
+                    // it would add a personless row beside the seats, a second
+                    // reading of an allowance a seat already publishes. So it
+                    // never speaks for such a workspace, serving or not.
+                    if !key.handle.is_vault()
+                        && slot
+                            .account_id()
+                            .is_some_and(|account| self.codex_people_known(name, account))
+                    {
+                        suppressed_accounts.extend(slot.account_id());
+                        return false;
+                    }
                     true
                 })
                 .collect();
@@ -1293,8 +1365,12 @@ impl Registry {
                 continue;
             }
 
-            let mut candidates: HashMap<String, (&SlotKey, &ProviderSlot)> = HashMap::new();
-            let mut contenders: HashMap<String, usize> = HashMap::new();
+            // Keyed by account and person: two seats of one ChatGPT workspace
+            // are two allowances and are never folded together, while two
+            // sign-ins of the same seat (a copy and its original) are.
+            let mut candidates: HashMap<(String, Option<String>), (&SlotKey, &ProviderSlot)> =
+                HashMap::new();
+            let mut contenders: HashMap<(String, Option<String>), usize> = HashMap::new();
             // Set by the emission walk itself. A slot that is skipped here is an
             // account this response does not mention, and a consumer cannot tell
             // that from the account having been removed -- so any skip forfeits
@@ -1403,8 +1479,12 @@ impl Registry {
                 // there is nothing left for fetch time to separate. Caught only
                 // because the test observed the flip through a fixture that gives
                 // the two handles different source labels.
-                *contenders.entry(account_id.to_string()).or_insert(0) += 1;
-                let should_replace = match candidates.get(account_id) {
+                let seat = (
+                    account_id.to_string(),
+                    self.codex_seat_person(key, account_id),
+                );
+                *contenders.entry(seat.clone()).or_insert(0) += 1;
+                let should_replace = match candidates.get(&seat) {
                     Some((current_key, current)) => {
                         let rank = service_rank(slot.status).cmp(&service_rank(current.status));
                         rank.then_with(|| current.last_success_wall.cmp(&slot.last_success_wall))
@@ -1418,7 +1498,7 @@ impl Registry {
                     None => true,
                 };
                 if should_replace {
-                    candidates.insert(account_id.to_string(), (key, slot));
+                    candidates.insert(seat, (key, slot));
                 }
             }
             // ATTRIBUTE THE WINNER, for identities more than one slot competed for.
@@ -1432,12 +1512,13 @@ impl Registry {
             // anomaly is the moment it CHANGES -- a `fetchedAt` that steps
             // backwards, or a drop flagged non-continuous, is this line's event
             // seen from the other side.
-            for (account_id, (key, slot)) in &candidates {
-                if contenders.get(account_id).copied().unwrap_or(0) < 2 {
+            for (seat, (key, slot)) in &candidates {
+                if contenders.get(seat).copied().unwrap_or(0) < 2 {
                     continue;
                 }
+                let account_id = codex_resets::seat_key(&seat.0, seat.1.as_deref());
                 let winner = format!("{} [{}]", key.handle.stable_id(), key.provider);
-                let Some(changed) = self.record_dedup_winner(account_id, &winner) else {
+                let Some(changed) = self.record_dedup_winner(&account_id, &winner) else {
                     continue;
                 };
                 // THE FIRST OBSERVATION IS ANNOUNCED TOO, unlike the per-lane
@@ -1464,12 +1545,16 @@ impl Registry {
                         .unwrap_or_else(|| "none".to_string()),
                 );
             }
-            let candidates_published: HashSet<String> = candidates.keys().cloned().collect();
+            let candidates_published: HashSet<String> = candidates
+                .keys()
+                .map(|(account, _)| account.clone())
+                .collect();
             let mut selected: Vec<_> = candidates.into_iter().collect();
             selected.sort_by(|(_, (left, _)), (_, (right, _))| left.handle.sort_cmp(&right.handle));
-            for (account_id, (key, slot)) in selected {
+            for ((account_id, person_id), (key, slot)) in selected {
                 if let Some(mut entry) = slot.entry.clone() {
                     entry.account = Some(account_id);
+                    entry.person_id = person_id;
                     entry.api_provider = api_provider_for_slot(key);
                     entry.credential_ref = credential_ref(key);
                     relax_usage_for_read(&mut entry, slot, read_now);
@@ -1964,11 +2049,17 @@ impl Registry {
             ),
         };
         match observation {
-            quota_drop::DropObservation::Drop(drop) => store.record_quota_drop(
-                &key.provider,
-                next.account_id(),
-                drop.observed_continuously,
-            ),
+            quota_drop::DropObservation::Drop(drop) => {
+                let person = next
+                    .account_id()
+                    .and_then(|account| self.codex_seat_person(key, account));
+                store.record_seat_quota_drop(
+                    &key.provider,
+                    next.account_id(),
+                    person.as_deref(),
+                    drop.observed_continuously,
+                )
+            }
             quota_drop::DropObservation::NoDrop => store.record_comparable_no_drop(),
             quota_drop::DropObservation::NotComparable(reason) => {
                 store.record_not_comparable(reason)

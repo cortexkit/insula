@@ -1668,6 +1668,7 @@ mod vault_lane_tests {
 
     fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
         VaultCredential {
+            person_id: None,
             payload: payload.to_vec(),
             expires_at_ms: None,
             record_version,
