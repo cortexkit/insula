@@ -291,6 +291,28 @@ mod tests {
         assert!(watches.try_next().is_none());
     }
 
+    /// A seat of a workspace published one row per person is named in its
+    /// notice; every other notice has no `personId` and keeps its bytes.
+    #[test]
+    fn a_seat_notice_names_its_person_and_others_do_not() {
+        let watches = UsageWatches::new("drops-epoch".into());
+        watches.subscribe(&request(5, 7, 91)).unwrap();
+        assert!(watches.try_next().is_some());
+        watches.changed("codex", Some("workspace-1"), Some("person-1"));
+        watches.changed("codex", Some("workspace-2"), None);
+        let seat: Value = serde_json::from_slice(&watches.try_next().unwrap().body).unwrap();
+        assert_eq!(
+            seat,
+            json!({"kind":"changed","epoch":"drops-epoch","seq":2,"provider":"codex",
+                "account":"workspace-1","personId":"person-1"})
+        );
+        let merged = watches.try_next().unwrap().body;
+        assert_eq!(
+            String::from_utf8(merged).unwrap(),
+            r#"{"account":"workspace-2","epoch":"drops-epoch","kind":"changed","provider":"codex","seq":3}"#
+        );
+    }
+
     #[test]
     fn cancel_and_route_close_remove_only_matching_pending_terminals() {
         let watches = UsageWatches::new("drops-epoch".into());

@@ -690,6 +690,48 @@ mod tests {
         assert!(!s.headers.values().any(|v| v.contains("private")));
     }
 
+    /// Two seats of one workspace are two samples, each carrying a `person`
+    /// header; a row without a person carries none and keeps its sample id.
+    #[tokio::test]
+    async fn each_seat_is_sampled_with_its_person_and_a_merged_row_without_one() {
+        let samples = QuotaSamples::new("epoch".into());
+        let seat = |person: Option<&str>| {
+            let mut entry = entry(Some("workspace-1"), "2026-01-01T00:00:00Z");
+            entry.person_id = person.map(str::to_string);
+            entry
+        };
+        samples
+            .observe(vec![seat(Some("person-1")), seat(Some("person-2"))])
+            .await;
+        let first = samples.pop().unwrap();
+        let second = samples.pop().unwrap();
+        assert!(samples.pop().is_none());
+        assert_eq!(
+            first.headers.get("person").map(String::as_str),
+            Some("person-1")
+        );
+        assert_eq!(
+            second.headers.get("person").map(String::as_str),
+            Some("person-2")
+        );
+        assert_eq!(first.body["personId"], "person-1");
+        assert_ne!(first.id, second.id);
+
+        let merged_samples = QuotaSamples::new("epoch".into());
+        let plain = QuotaSamples::new("epoch".into());
+        merged_samples.observe(vec![seat(None)]).await;
+        plain
+            .observe(vec![entry(Some("workspace-1"), "2026-01-01T00:00:00Z")])
+            .await;
+        let merged = merged_samples.pop().unwrap();
+        let plain = plain.pop().unwrap();
+        assert!(merged.headers.get("person").is_none());
+        assert_eq!(
+            (merged.id, merged.headers, merged.body),
+            (plain.id, plain.headers, plain.body)
+        );
+    }
+
     #[tokio::test]
     async fn unchanged_turn_emits_nothing_and_changed_reading_advances_per_key() {
         let samples = QuotaSamples::new("epoch".into());
