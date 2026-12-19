@@ -1,0 +1,755 @@
+//! One Codex row per person for ChatGPT workspace seats.
+//!
+//! Two people in one ChatGPT workspace each have their own allowance, but the
+//! vault names both sign-ins by the workspace. Once the vault names every
+//! sign-in's person, the workspace is published one row per person and its
+//! saved-reset rules apply per person; until then it stays one merged row.
+
+use super::*;
+use crate::codex_resets::{seat_key, ManualReservation, SavedResetError};
+use crate::vault_handles::CodexWorkspacePeople;
+
+const WORKSPACE: &str = "workspace-synthetic-shared";
+const FIRST: &str = "person-synthetic-first";
+const SECOND: &str = "person-synthetic-second";
+const ORIGINAL: &str = "chatgpt:openai:first";
+const OTHER_SEAT: &str = "chatgpt:openai:second";
+const COPY: &str = "chatgpt:openai:first-copy";
+const UNSETTLED: &str = "chatgpt:openai:unsettled";
+
+/// A ChatGPT row of the shared workspace as the vault lists it.
+fn seat_row(credential_id: &str, person: Option<&str>, state: &str) -> ScopedRowState {
+    ScopedRowState {
+        credential_id: credential_id.to_string(),
+        credential_type: "oauth".to_string(),
+        record_version: 1,
+        state: state.to_string(),
+        account_id: Some(WORKSPACE.to_string()),
+        person_id: person.map(str::to_string),
+    }
+}
+
+fn listed(rows: Vec<ScopedRowState>) -> Arc<VaultHandleLoader> {
+    let loader = Arc::new(VaultHandleLoader::default());
+    loader.install_snapshot(ScopedSnapshot { grants: 1, rows }, Instant::now());
+    loader
+}
+
+/// A Codex stand-in that reads its sign-ins from the vault listing and reports
+/// every one as the shared workspace. `failing` sign-ins answer like a
+/// signed-out login; `local_lane` adds the `~/.codex` lane for the workspace.
+struct SeatProvider {
+    loader: Arc<VaultHandleLoader>,
+    failing: HashSet<&'static str>,
+    local_lane: bool,
+    used_percent: Arc<Mutex<f64>>,
+}
+
+impl SeatProvider {
+    fn new(loader: Arc<VaultHandleLoader>) -> Self {
+        Self {
+            loader,
+            failing: HashSet::new(),
+            local_lane: false,
+            used_percent: Arc::new(Mutex::new(50.0)),
+        }
+    }
+}
+
+#[async_trait]
+impl UsageProvider for SeatProvider {
+    fn name(&self) -> &str {
+        crate::codex::PROVIDER_NAME
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        let mut handles = self.loader.codex_handles()?;
+        if self.local_lane {
+            handles.push(CredentialHandle::implicit());
+        }
+        Ok(handles)
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let id = handle.vault_credential_id().unwrap_or("local");
+        if self.failing.contains(id) {
+            return FetchAttempt::failure(
+                observed(Some(WORKSPACE)),
+                None,
+                FetchError::NoSession("signed out".into()),
+            );
+        }
+        let used_percent = *self.used_percent.lock().unwrap();
+        let mut attempt = FetchAttempt::success(
+            observed(Some(WORKSPACE)),
+            if handle.is_vault() { "vault" } else { "oauth" },
+            Usage {
+                primary: Some(RateWindow {
+                    window_kind: None,
+                    used_percent,
+                    raw_used_percent: None,
+                    resets_at: Some("2026-07-14T17:00:00Z".to_string()),
+                    window_minutes: Some(300),
+                    used_count: None,
+                    total_count: None,
+                    regeneration: None,
+                    breakdown: None,
+                    model_scope: None,
+                }),
+                ..Usage::default()
+            },
+        );
+        attempt.account_info = Some(AccountInfo {
+            email: Some(format!("{}@example.com", id.replace(':', "-"))),
+            ..AccountInfo::default()
+        });
+        // Every sign-in read in one turn describes the same moment, so two
+        // sign-ins of one seat tie and the row's winner is the stable one.
+        let minutes_after = if used_percent < 50.0 { 1 } else { 0 };
+        attempt.value_observed_at = Some(reset_now() + chrono::Duration::minutes(minutes_after));
+        attempt
+    }
+}
+
+fn seat_registry(provider: SeatProvider) -> Registry {
+    let loader = Arc::clone(&provider.loader);
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader);
+    registry
+}
+
+/// The published Codex rows as (account, personId, email), and whether Codex
+/// claims a complete account set.
+async fn published(registry: &Registry) -> (Vec<(String, Option<String>, String)>, bool) {
+    tick(registry).await;
+    let snapshot = registry.usage_snapshot(Some("codex")).await;
+    let mut rows: Vec<_> = snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.account.clone().unwrap_or_default(),
+                entry.person_id.clone(),
+                entry
+                    .account_info
+                    .as_ref()
+                    .and_then(|info| info.email.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    rows.sort();
+    let complete = snapshot
+        .complete_providers
+        .iter()
+        .any(|name| name == "codex");
+    (rows, complete)
+}
+
+fn persons(rows: &[(String, Option<String>, String)]) -> Vec<Option<&str>> {
+    rows.iter().map(|row| row.1.as_deref()).collect()
+}
+
+#[tokio::test]
+async fn two_seats_named_by_their_people_publish_one_row_each() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)], "{rows:?}");
+    assert!(rows.iter().all(|row| row.0 == WORKSPACE));
+    // Each seat's label comes from its own sign-in.
+    assert_eq!(rows[0].2, "chatgpt-openai-first@example.com");
+    assert_eq!(rows[1].2, "chatgpt-openai-second@example.com");
+    assert!(complete, "a split workspace is still a known account set");
+}
+
+#[tokio::test]
+async fn one_seat_without_a_person_keeps_the_workspace_on_one_merged_row() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, None, "active"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [None], "{rows:?}");
+    assert_eq!(rows[0].0, WORKSPACE);
+    assert!(complete);
+}
+
+#[tokio::test]
+async fn a_shared_copy_folds_into_the_seat_of_its_original() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(COPY, Some(FIRST), "active"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST)], "{rows:?}");
+    assert!(complete);
+}
+
+#[tokio::test]
+async fn a_needs_reauth_seat_without_a_person_keeps_the_workspace_merged() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+        seat_row(UNSETTLED, None, "needs_reauth"),
+    ]);
+    let mut provider = SeatProvider::new(loader);
+    provider.failing.insert(UNSETTLED);
+    let registry = seat_registry(provider);
+    let (rows, _) = published(&registry).await;
+    assert_eq!(persons(&rows), [None], "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_retired_row_without_a_person_does_not_block_the_split() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+        seat_row(UNSETTLED, None, "retired"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)], "{rows:?}");
+    assert!(complete);
+}
+
+#[tokio::test]
+async fn one_known_person_publishes_one_row_with_that_person() {
+    let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST)], "{rows:?}");
+    assert!(complete);
+}
+
+/// The local `~/.codex` login carries no person, so beside the seats of a
+/// split workspace it would publish a third, personless reading of an
+/// allowance a seat already shows.
+#[tokio::test]
+async fn the_local_lane_never_speaks_for_a_split_workspace() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ]);
+    let mut provider = SeatProvider::new(loader);
+    provider.local_lane = true;
+    let registry = seat_registry(provider);
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)], "{rows:?}");
+    assert!(
+        complete,
+        "the seats publish the account the local lane names"
+    );
+}
+
+#[test]
+fn the_split_decision_reads_every_codex_row_of_the_workspace() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "needs_reauth"),
+        ScopedRowState {
+            account_id: Some("workspace-synthetic-other".to_string()),
+            ..seat_row(UNSETTLED, None, "active")
+        },
+    ]);
+    // A personless row of ANOTHER workspace does not hold this one back.
+    assert_eq!(
+        loader.codex_workspace_people(&format!(" {WORKSPACE} ")),
+        CodexWorkspacePeople::Known([FIRST, SECOND].map(str::to_string).into())
+    );
+    assert_eq!(
+        loader.codex_seat_person(OTHER_SEAT, WORKSPACE).as_deref(),
+        Some(SECOND)
+    );
+    assert_eq!(
+        loader.codex_workspace_people("workspace-synthetic-other"),
+        CodexWorkspacePeople::NotKnown
+    );
+    assert_eq!(loader.codex_seat_person(UNSETTLED, WORKSPACE), None);
+}
+
+/// The Codex provider keys its reset rules on the seat for a vault sign-in of
+/// a known workspace, and on the account alone for the local lane.
+#[test]
+fn the_codex_provider_keys_resets_on_the_seat() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ]);
+    let provider = crate::codex::CodexProvider::new_with_handle_loader(
+        crate::config::CodexConfig::default(),
+        None,
+        loader,
+    );
+    let seat = CredentialHandle::scoped(ORIGINAL, "oauth");
+    assert_eq!(
+        provider.seat_for(Some(&seat), WORKSPACE),
+        seat_key(WORKSPACE, Some(FIRST))
+    );
+    assert_eq!(
+        provider.seat_for(Some(&CredentialHandle::implicit()), WORKSPACE),
+        WORKSPACE
+    );
+    assert_eq!(provider.seat_for(None, WORKSPACE), WORKSPACE);
+}
+
+// ---- Saved-reset rules per seat ----
+
+fn first_seat() -> String {
+    seat_key(WORKSPACE, Some(FIRST))
+}
+
+fn second_seat() -> String {
+    seat_key(WORKSPACE, Some(SECOND))
+}
+
+/// Seat one is at its limit while seat two of the same workspace has room:
+/// seat one keeps its banked reset, exactly as two separate accounts would.
+#[tokio::test]
+async fn a_walled_seat_keeps_its_reset_while_another_seat_has_room() {
+    let temp = ResetTempDir::new("seat-sibling-room");
+    let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+    coordinator.observe_headroom(
+        &second_seat(),
+        &reset_facts(44.0, false),
+        false,
+        None,
+        Instant::now(),
+    );
+    let result = coordinator
+        .process_tick(
+            &first_seat(),
+            walled_tick_far_from_expiry(reset_now()),
+            &transport,
+            &request_for(WORKSPACE),
+        )
+        .await;
+    assert_eq!(
+        transport.posts.load(Ordering::SeqCst),
+        0,
+        "a seat's banked reset was spent while another seat had room"
+    );
+    assert!(!result.trigger.exhaustion_trigger);
+}
+
+#[test]
+fn the_spend_bound_on_one_seat_does_not_hold_another_seat() {
+    let temp = ResetTempDir::new("seat-spend-bound");
+    let journal = temp.journal();
+    let now = reset_now();
+    spend(&journal, &first_seat(), "seat-one-0001", now);
+    assert!(
+        matches!(
+            journal
+                .reserve_manual(
+                    &second_seat(),
+                    "seat-two-0001",
+                    now + chrono::Duration::minutes(1)
+                )
+                .unwrap(),
+            ManualReservation::Pending { .. }
+        ),
+        "the other seat has its own 30-minute bound"
+    );
+    assert!(matches!(
+        journal
+            .reserve_manual(
+                &first_seat(),
+                "seat-one-0002",
+                now + chrono::Duration::minutes(1)
+            )
+            .unwrap(),
+        ManualReservation::RecentlyReset(_)
+    ));
+}
+
+/// Reserve, attempt and resolve one manual spend for `key` at `at`.
+fn spend(journal: &RedemptionJournal, key: &str, request_id: &str, at: chrono::DateTime<Utc>) {
+    let ManualReservation::Pending { request_id: id, .. } =
+        journal.reserve_manual(key, request_id, at).unwrap()
+    else {
+        panic!("expected a new reservation for {key}");
+    };
+    journal.record_attempt(key, &id, at).unwrap();
+    journal.resolve(key, &id, ConsumeOutcome::Reset).unwrap();
+}
+
+/// A merged-row spend went out with whichever seat's sign-in served the row,
+/// so after the workspace splits it holds every seat for the bound.
+#[test]
+fn a_merged_row_spend_holds_every_seat_after_the_split() {
+    let temp = ResetTempDir::new("merged-then-split");
+    let journal = temp.journal().with_resolution_time(reset_now());
+    spend(&journal, WORKSPACE, "merged-0001", reset_now());
+    for seat in [first_seat(), second_seat()] {
+        assert!(
+            matches!(
+                journal
+                    .reserve_manual(
+                        &seat,
+                        "seat-0001",
+                        reset_now() + chrono::Duration::minutes(5)
+                    )
+                    .unwrap(),
+                ManualReservation::RecentlyReset(_)
+            ),
+            "{seat} must be held by the merged-row spend"
+        );
+    }
+    assert!(matches!(
+        journal
+            .reserve_manual(
+                &first_seat(),
+                "seat-0002",
+                reset_now() + chrono::Duration::minutes(31)
+            )
+            .unwrap(),
+        ManualReservation::Pending { .. }
+    ));
+}
+
+/// And back: a seat's spend holds the merged row when the workspace merges
+/// again, because the merged row may be served by that seat's sign-in.
+#[test]
+fn a_seat_spend_holds_the_merged_row_after_a_merge() {
+    let temp = ResetTempDir::new("split-then-merged");
+    let journal = temp.journal().with_resolution_time(reset_now());
+    spend(&journal, &first_seat(), "seat-0001", reset_now());
+    assert!(matches!(
+        journal
+            .reserve_manual(
+                WORKSPACE,
+                "merged-0001",
+                reset_now() + chrono::Duration::minutes(5)
+            )
+            .unwrap(),
+        ManualReservation::RecentlyReset(_)
+    ));
+}
+
+/// A journal written before seats existed: its records carry no person and
+/// are the merged form of their account.
+#[test]
+fn an_old_journal_record_without_a_person_loads_as_the_merged_form() {
+    let temp = ResetTempDir::new("old-journal-record");
+    let journal = temp.journal();
+    let resolved = reset_now() - chrono::Duration::minutes(5);
+    std::fs::write(
+        journal.path(),
+        serde_json::to_vec(&serde_json::json!([{
+            "account_id": WORKSPACE,
+            "redeem_request_id": "phone-request-0001",
+            "created_at": resolved.to_rfc3339(),
+            "last_attempt_at": resolved.to_rfc3339(),
+            "attempt_count": 1,
+            "status": "resolved",
+            "outcome": "reset",
+            "resolved_at": resolved.to_rfc3339(),
+            "manual": true
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let records = journal.records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].person_id, None);
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    assert_eq!(
+        coordinator
+            .saved_reset_outcome(WORKSPACE, "phone-request-0001")
+            .unwrap()
+            .map(|(outcome, _)| outcome),
+        Some(ConsumeOutcome::Reset),
+        "the merged row replays its own request id"
+    );
+    assert_eq!(
+        coordinator
+            .saved_reset_outcome(&first_seat(), "phone-request-0001")
+            .unwrap(),
+        None,
+        "request-id replay is per seat"
+    );
+    assert!(matches!(
+        journal
+            .reserve_manual(&first_seat(), "seat-0001", reset_now())
+            .unwrap(),
+        ManualReservation::RecentlyReset(_)
+    ));
+}
+
+// ---- usage.use_saved_reset through the real Codex provider ----
+
+struct SeatVaultSource {
+    persons: HashMap<&'static str, Option<&'static str>>,
+}
+
+#[async_trait]
+impl CredentialSource for SeatVaultSource {
+    async fn get_scoped(
+        &self,
+        credential_id: &str,
+        _min_ttl_ms: u64,
+    ) -> Result<VaultCredential, VaultGetError> {
+        let person = self
+            .persons
+            .get(credential_id)
+            .copied()
+            .ok_or(VaultGetError::NotFound)?;
+        Ok(VaultCredential {
+            payload: format!("token-{credential_id}").into_bytes(),
+            expires_at_ms: None,
+            record_version: 1,
+            account_id: Some(WORKSPACE.to_string()),
+            person_id: person.map(str::to_string),
+            project_id: None,
+            email: None,
+            org_name: None,
+        })
+    }
+}
+
+struct RealSeats {
+    registry: Registry,
+    transport: Arc<MockResetTransport>,
+    journal: RedemptionJournal,
+    _temp: ResetTempDir,
+}
+
+/// A registry over the real Codex provider whose vault holds one sign-in per
+/// `(credential id, person)`, read once with resets disarmed.
+async fn real_seats(seats: &[(&'static str, Option<&'static str>)]) -> RealSeats {
+    let temp = ResetTempDir::new("seat-manual-reset");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_walled_usage_server(listener, seats.len());
+    // No local login: the vault seats are the only lanes.
+    let home = temp.dir.join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let loader = listed(
+        seats
+            .iter()
+            .map(|(id, person)| seat_row(id, *person, "active"))
+            .collect(),
+    );
+    let transport = Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
+        ConsumeOutcome::Reset,
+    )));
+    let journal = temp.journal().with_resolution_time(reset_now());
+    let provider = crate::codex::CodexProvider::new_for_test(
+        crate::config::CodexConfig {
+            auto_use_resets: 0,
+            ..crate::config::CodexConfig::default()
+        },
+        Some(Arc::new(SeatVaultSource {
+            persons: seats.iter().copied().collect(),
+        })),
+        transport.clone(),
+        Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
+        Arc::clone(&loader),
+        home,
+    )
+    .with_vault_base_for_test(format!("http://{address}/backend-api"));
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader);
+    tick(&registry).await;
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("every seat must be read")
+        .unwrap();
+    RealSeats {
+        registry,
+        transport,
+        journal,
+        _temp: temp,
+    }
+}
+
+const SPLIT: &[(&str, Option<&str>)] = &[(ORIGINAL, Some(FIRST)), (OTHER_SEAT, Some(SECOND))];
+
+#[tokio::test]
+async fn a_split_workspace_refuses_a_spend_that_names_no_person() {
+    let seats = real_seats(SPLIT).await;
+    assert_eq!(
+        seats
+            .registry
+            .use_saved_reset("codex", WORKSPACE, None, "phone-request-0001", None)
+            .await,
+        Err(SavedResetError::PersonRequired)
+    );
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+    assert!(seats.journal.records().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_person_named_for_a_merged_row_is_an_unknown_account() {
+    let seats = real_seats(&[(ORIGINAL, Some(FIRST)), (OTHER_SEAT, None)]).await;
+    assert_eq!(
+        seats
+            .registry
+            .use_saved_reset("codex", WORKSPACE, Some(FIRST), "phone-request-0001", None)
+            .await,
+        Err(SavedResetError::UnknownAccount),
+        "a named person is never widened to the workspace"
+    );
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_person_the_workspace_does_not_have_is_an_unknown_account() {
+    let seats = real_seats(SPLIT).await;
+    assert_eq!(
+        seats
+            .registry
+            .use_saved_reset(
+                "codex",
+                WORKSPACE,
+                Some("person-synthetic-stranger"),
+                "phone-request-0001",
+                None
+            )
+            .await,
+        Err(SavedResetError::UnknownAccount)
+    );
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_seat_spend_is_journaled_per_person_and_replays_per_seat() {
+    let seats = real_seats(SPLIT).await;
+    let first = seats
+        .registry
+        .use_saved_reset("codex", WORKSPACE, Some(FIRST), "phone-request-0001", None)
+        .await
+        .unwrap();
+    assert_eq!(first.0, ConsumeOutcome::Reset);
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 1);
+    let records = seats.journal.records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].account_id, WORKSPACE);
+    assert_eq!(records[0].person_id.as_deref(), Some(FIRST));
+
+    // The same request id and person replays without a second POST.
+    assert_eq!(
+        seats
+            .registry
+            .use_saved_reset("codex", WORKSPACE, Some(FIRST), "phone-request-0001", None)
+            .await,
+        Ok(first)
+    );
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 1);
+
+    // The other seat has its own request ids and its own spend bound.
+    seats
+        .registry
+        .use_saved_reset("codex", WORKSPACE, Some(SECOND), "phone-request-0001", None)
+        .await
+        .unwrap();
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 2);
+}
+
+/// The served sign-in must still be the named person's: another person signing
+/// in on the same vault record is never charged for the seat.
+#[tokio::test]
+async fn a_seat_spend_refuses_a_sign_in_that_changed_person() {
+    let seats = real_seats(SPLIT).await;
+    // The listing still says the first person, but the record now serves
+    // nobody the vault can name.
+    let replaced = CredentialHandle::scoped(ORIGINAL, "oauth");
+    let provider = crate::codex::CodexProvider::new_for_test(
+        crate::config::CodexConfig::default(),
+        Some(Arc::new(SeatVaultSource {
+            persons: [(ORIGINAL, Some("person-synthetic-relogin"))].into(),
+        })),
+        seats.transport.clone(),
+        Arc::new(ResetCoordinator::new(seats.journal.clone()).unwrap()),
+        VaultHandleLoader::default(),
+        seats._temp.dir.join("codex-home"),
+    );
+    let result = provider
+        .use_saved_reset(
+            &replaced,
+            WORKSPACE,
+            Some(FIRST),
+            "phone-request-0001",
+            None,
+        )
+        .await;
+    assert_eq!(result.result, Err(SavedResetError::UnknownAccount));
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+}
+
+// ---- Nothing changes until the vault sends a person ----
+
+/// With no person anywhere, every output is what it is with no vault listing
+/// at all, which is the path that existed before seats: the usage rows, the
+/// completeness claim, the drop ring, the journal and the reset reply.
+#[tokio::test]
+async fn nothing_changes_until_the_vault_sends_a_person() {
+    let personless = listed(vec![
+        seat_row(ORIGINAL, None, "active"),
+        seat_row(OTHER_SEAT, None, "active"),
+    ]);
+    let with_listing = SeatProvider::new(Arc::clone(&personless));
+    let percent_with = Arc::clone(&with_listing.used_percent);
+    let with_listing = seat_registry(with_listing);
+    // The same sign-ins, with the registry given no listing to read people from.
+    let without = SeatProvider::new(personless);
+    let percent_without = Arc::clone(&without.used_percent);
+    let without = Registry::new(vec![Box::new(without)]);
+
+    let mut outputs = Vec::new();
+    for (registry, percent) in [(&with_listing, &percent_with), (&without, &percent_without)] {
+        tick(registry).await;
+        // A second reading lower than the first is a drop.
+        *percent.lock().unwrap() = 10.0;
+        force_due(registry, "codex");
+        tick(registry).await;
+        let snapshot = registry.usage_snapshot(Some("codex")).await;
+        let mut usage = serde_json::to_value(&snapshot.entries).unwrap();
+        for entry in usage.as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("fetchedAt");
+        }
+        let mut drops = serde_json::to_value(registry.drop_page(None).await.drops).unwrap();
+        for drop in drops.as_array_mut().unwrap() {
+            drop.as_object_mut().unwrap().remove("at");
+        }
+        outputs.push((usage, snapshot.complete_providers, drops));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let (usage, _, drops) = &outputs[0];
+    assert_eq!(
+        usage.as_array().unwrap().len(),
+        1,
+        "one merged row: {usage}"
+    );
+    assert_eq!(
+        drops.as_array().unwrap().len(),
+        1,
+        "one folded drop: {drops}"
+    );
+    for text in [usage.to_string(), drops.to_string()] {
+        assert!(!text.contains("personId"), "{text}");
+    }
+
+    // The coordinator key of a merged row is the account itself, so journal
+    // records keep their bytes.
+    assert_eq!(seat_key(WORKSPACE, None), WORKSPACE);
+    let temp = ResetTempDir::new("personless-journal");
+    let journal = temp.journal().with_resolution_time(reset_now());
+    spend(
+        &journal,
+        &seat_key(WORKSPACE, None),
+        "phone-request-0001",
+        reset_now(),
+    );
+    let bytes = std::fs::read_to_string(journal.path()).unwrap();
+    assert!(!bytes.contains("person"), "{bytes}");
+}

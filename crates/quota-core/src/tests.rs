@@ -31,6 +31,8 @@ use crate::refresh::{
 };
 use crate::vault_handles::VaultHandleLoader;
 
+mod codex_seats;
+
 fn handle(id: &str) -> CredentialHandle {
     CredentialHandle::new(id)
 }

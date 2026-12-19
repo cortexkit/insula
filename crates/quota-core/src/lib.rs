@@ -939,6 +939,18 @@ impl Registry {
         self.vault_handle_loader = Some(loader);
     }
 
+    /// Give this registry a vault listing without a vault behind it, so a test
+    /// in another crate can stage what the vault says about its sign-ins (for
+    /// example the people of a ChatGPT workspace). Providers keep enumerating
+    /// their own handles; only the registry reads this listing.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn install_vault_listing_for_test(&mut self, snapshot: credential_source::ScopedSnapshot) {
+        let loader = Arc::new(vault_handles::VaultHandleLoader::default());
+        loader.install_snapshot(snapshot, std::time::Instant::now());
+        self.vault_handle_loader = Some(loader);
+    }
+
     /// The slot store, for diagnostics that must stage a specific slot state.
     ///
     /// A few states this module must answer for are reachable only through a

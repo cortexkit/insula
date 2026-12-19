@@ -1015,11 +1015,11 @@ impl CodexProvider {
         credential_source: Option<Arc<dyn CredentialSource>>,
         reset_transport: Arc<dyn ResetTransport>,
         reset_coordinator: Arc<ResetCoordinator>,
-        handle_loader: VaultHandleLoader,
+        handle_loader: impl Into<Arc<VaultHandleLoader>>,
         codex_home_override: PathBuf,
     ) -> Self {
         let mut provider =
-            Self::new_with_handle_loader(reset_config, credential_source, Arc::new(handle_loader));
+            Self::new_with_handle_loader(reset_config, credential_source, handle_loader.into());
         provider.reset_transport = reset_transport;
         provider.reset_coordinator = std::sync::OnceLock::from(Ok(reset_coordinator));
         provider.codex_home_override = Some(codex_home_override);
@@ -1084,7 +1084,7 @@ impl CodexProvider {
     /// A vault sign-in that is one seat of a split (or single-person known)
     /// ChatGPT workspace keys on its person as well; the local `auth.json`
     /// lane and a merged workspace key on the account alone, as before seats.
-    fn seat_for(&self, handle: Option<&CredentialHandle>, account_id: &str) -> String {
+    pub(crate) fn seat_for(&self, handle: Option<&CredentialHandle>, account_id: &str) -> String {
         let person = handle
             .and_then(CredentialHandle::vault_credential_id)
             .and_then(|credential_id| {

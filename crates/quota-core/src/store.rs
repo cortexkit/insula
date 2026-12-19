@@ -735,6 +735,22 @@ impl SlotStore {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn drops_of_two_seats_of_one_workspace_are_two_events() {
+        let mut store = SlotStore::new(Instant::now());
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-1"), true);
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        // Two sign-ins of the same seat still fold.
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        assert_eq!(store.drop_log.len(), 2, "each seat has its own allowance");
+        let wire = serde_json::to_value(&store.drop_log).unwrap();
+        assert_eq!(wire[0]["personId"], "person-1");
+        assert_eq!(wire[1]["personId"], "person-2");
+        store.record_quota_drop("codex", Some("workspace-2"), true);
+        let merged = serde_json::to_value(store.drop_log.back().unwrap()).unwrap();
+        assert!(merged.get("personId").is_none(), "{merged}");
+    }
+
     /// A drop record names the account, so one reset counted twice is
     /// distinguishable from two accounts resetting.
     ///
