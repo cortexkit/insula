@@ -14,6 +14,24 @@ register it in the daemon's config, and restart the module. Use them rather
 than copying a binary by hand: a running executable cannot be replaced in
 place on Windows, and the daemon's config folder differs per platform.
 
+### Going back to a version before 0.8.0
+
+From 0.8.0, a saved-reset record for one person of a shared ChatGPT
+workspace carries that person. Versions before 0.8.0 don't know about
+persons. They read such a record as belonging to the whole workspace, and
+can continue one person's unfinished reset with another person's sign-in.
+Before you go back to a version before 0.8.0:
+
+1. Stop the module, and check that the saved-reset journal
+   (`$XDG_STATE_HOME/cortexkit/insula/redemptions.json`) has no record with
+   `"status": "pending"`.
+2. If any record has a `person_id`, wait until its newest time is more than
+   30 minutes old, then move the journal aside before you start the older
+   version.
+
+Automatic resets are off unless you turned them on, and a journal with no
+`person_id` record is safe for any version.
+
 ## Verify
 
 ```sh
