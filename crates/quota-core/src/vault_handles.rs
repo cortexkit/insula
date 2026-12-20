@@ -154,11 +154,18 @@ fn workspace_people(rows: &[&ScopedRowState]) -> CodexWorkspacePeople {
     }
     let mut people = BTreeSet::new();
     for row in rows {
+        // A listing supplied directly by a credential source may not have
+        // passed the wire decoder. Do not put separator characters in a seat key.
         match &row.person_id {
-            Some(person) => {
+            Some(person)
+                if !person.is_empty()
+                    && !person
+                        .bytes()
+                        .any(|b| matches!(b, b' ' | b'\t'..=b'\r' | b'=')) =>
+            {
                 people.insert(person.clone());
             }
-            None => return CodexWorkspacePeople::NotKnown,
+            _ => return CodexWorkspacePeople::NotKnown,
         }
     }
     CodexWorkspacePeople::Known(people)

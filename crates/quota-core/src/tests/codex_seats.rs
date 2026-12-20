@@ -6,7 +6,7 @@
 //! saved-reset rules apply per person; until then it stays one merged row.
 
 use super::*;
-use crate::codex_resets::{seat_key, ManualReservation, SavedResetError};
+use crate::codex_resets::{seat_key, ManualReservation, Reservation, SavedResetError};
 use crate::vault_handles::CodexWorkspacePeople;
 
 const WORKSPACE: &str = "workspace-synthetic-shared";
@@ -298,6 +298,14 @@ fn the_codex_provider_keys_resets_on_the_seat() {
     assert_eq!(provider.seat_for(None, WORKSPACE), WORKSPACE);
 }
 
+#[test]
+fn malformed_person_ids_in_a_direct_listing_keep_the_workspace_merged() {
+    for malformed in ["person with spaces", "person=x"] {
+        let loader = listed(vec![seat_row(ORIGINAL, Some(malformed), "active")]);
+        assert_eq!(loader.codex_seat_person(ORIGINAL, WORKSPACE), None);
+    }
+}
+
 // ---- Saved-reset rules per seat ----
 
 fn first_seat() -> String {
@@ -433,6 +441,78 @@ fn a_seat_spend_holds_the_merged_row_after_a_merge() {
     ));
 }
 
+async fn leave_a_pending_attempt_and_check_the_automatic_bound(
+    journal: &RedemptionJournal,
+    pending_key: &str,
+    next_key: &str,
+) {
+    let now = Utc::now();
+    // Outside the ten-minute provider-wide floor but inside the seat's bound.
+    let attempted_at = now - chrono::Duration::minutes(20);
+    let Reservation::New(id) = journal.reserve(pending_key, attempted_at).unwrap() else {
+        panic!("expected a new reservation for {pending_key}");
+    };
+    journal
+        .record_attempt(pending_key, &id, attempted_at)
+        .unwrap();
+    let before = journal.records().unwrap();
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+    let result = coordinator
+        .process_tick(
+            next_key,
+            reset_tick_input(now, reset_facts(50.0, false)),
+            &transport,
+            &request_for(WORKSPACE),
+        )
+        .await;
+    assert!(result.journal_ok && result.trigger.expiry_trigger);
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+    assert_eq!(journal.records().unwrap(), before);
+    assert_eq!(
+        journal.reserve(next_key, now).unwrap(),
+        Reservation::SpendBound
+    );
+    assert_eq!(
+        journal.reserve(pending_key, now).unwrap(),
+        Reservation::ExistingPending(id)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_merged_spend_blocks_automatic_spend_on_a_seat() {
+    let temp = ResetTempDir::new("pending-merged-then-split");
+    let journal = temp.journal();
+    leave_a_pending_attempt_and_check_the_automatic_bound(&journal, WORKSPACE, &first_seat()).await;
+
+    // The pending request must not stop an unrelated workspace from spending.
+    let other = "workspace-synthetic-other";
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+    let result = coordinator
+        .process_tick(
+            other,
+            reset_tick_input(Utc::now(), reset_facts(50.0, false)),
+            &transport,
+            &request_for(other),
+        )
+        .await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(result.outcome, Some(ConsumeOutcome::Reset));
+    assert_eq!(journal.records().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_pending_seat_spend_blocks_automatic_spend_on_the_merged_row() {
+    let temp = ResetTempDir::new("pending-split-then-merged");
+    leave_a_pending_attempt_and_check_the_automatic_bound(
+        &temp.journal(),
+        &first_seat(),
+        WORKSPACE,
+    )
+    .await;
+}
+
 /// A journal written before seats existed: its records carry no person and
 /// are the merged form of their account.
 #[test]
@@ -486,7 +566,20 @@ fn an_old_journal_record_without_a_person_loads_as_the_merged_form() {
 // ---- usage.use_saved_reset through the real Codex provider ----
 
 struct SeatVaultSource {
-    persons: HashMap<&'static str, Option<&'static str>>,
+    sign_ins: Mutex<HashMap<&'static str, (u64, Option<&'static str>)>>,
+}
+
+impl SeatVaultSource {
+    fn new(seats: &[(&'static str, Option<&'static str>)]) -> Self {
+        Self {
+            sign_ins: Mutex::new(
+                seats
+                    .iter()
+                    .map(|(id, person)| (*id, (1, *person)))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -496,15 +589,17 @@ impl CredentialSource for SeatVaultSource {
         credential_id: &str,
         _min_ttl_ms: u64,
     ) -> Result<VaultCredential, VaultGetError> {
-        let person = self
-            .persons
+        let (version, person) = self
+            .sign_ins
+            .lock()
+            .unwrap()
             .get(credential_id)
             .copied()
             .ok_or(VaultGetError::NotFound)?;
         Ok(VaultCredential {
             payload: format!("token-{credential_id}").into_bytes(),
             expires_at_ms: None,
-            record_version: 1,
+            record_version: version,
             account_id: Some(WORKSPACE.to_string()),
             person_id: person.map(str::to_string),
             project_id: None,
@@ -548,9 +643,7 @@ async fn real_seats(seats: &[(&'static str, Option<&'static str>)]) -> RealSeats
             auto_use_resets: 0,
             ..crate::config::CodexConfig::default()
         },
-        Some(Arc::new(SeatVaultSource {
-            persons: seats.iter().copied().collect(),
-        })),
+        Some(Arc::new(SeatVaultSource::new(seats))),
         transport.clone(),
         Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
         Arc::clone(&loader),
@@ -660,14 +753,11 @@ async fn a_seat_spend_is_journaled_per_person_and_replays_per_seat() {
 #[tokio::test]
 async fn a_seat_spend_refuses_a_sign_in_that_changed_person() {
     let seats = real_seats(SPLIT).await;
-    // The listing still says the first person, but the record now serves
-    // nobody the vault can name.
+    // The listing still says the first person, but the record now serves the second.
     let replaced = CredentialHandle::scoped(ORIGINAL, "oauth");
     let provider = crate::codex::CodexProvider::new_for_test(
         crate::config::CodexConfig::default(),
-        Some(Arc::new(SeatVaultSource {
-            persons: [(ORIGINAL, Some("person-synthetic-relogin"))].into(),
-        })),
+        Some(Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(SECOND))]))),
         seats.transport.clone(),
         Arc::new(ResetCoordinator::new(seats.journal.clone()).unwrap()),
         VaultHandleLoader::default(),
@@ -684,6 +774,97 @@ async fn a_seat_spend_refuses_a_sign_in_that_changed_person() {
         .await;
     assert_eq!(result.result, Err(SavedResetError::UnknownAccount));
     assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed_seat() {
+    use crate::config::{CodexConfig, LiveQuotaConfig, QuotaConfig};
+
+    let temp = ResetTempDir::new("seat-automatic-identity");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_walled_usage_server(listener, 4);
+    let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
+    let source = Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(FIRST))]));
+    let config = LiveQuotaConfig::daemon_managed();
+    let journal = temp.journal();
+    let transport = Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
+        ConsumeOutcome::Reset,
+    )));
+    let provider = crate::codex::CodexProvider::new_for_test(
+        config.clone(),
+        Some(source.clone()),
+        transport.clone(),
+        Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
+        loader.clone(),
+        temp.dir.join("absent-codex-home"),
+    )
+    .with_vault_base_for_test(format!("http://{address}/backend-api"));
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader.clone());
+
+    let (rows, _) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST)]);
+    config.apply_managed(Ok(QuotaConfig {
+        codex: CodexConfig {
+            auto_use_resets: 60,
+            ..CodexConfig::default()
+        },
+        ..QuotaConfig::default()
+    }));
+
+    for (version, person) in [(2, Some(SECOND)), (3, None)] {
+        source
+            .sign_ins
+            .lock()
+            .unwrap()
+            .insert(ORIGINAL, (version, person));
+        force_due(&registry, "codex");
+        tick(&registry).await;
+        let snapshot = registry.usage_snapshot(Some("codex")).await;
+        let usage_rows = snapshot
+            .entries
+            .iter()
+            .filter(|row| row.usage.is_some())
+            .count();
+        assert_eq!(
+            (transport.posts.load(Ordering::SeqCst), usage_rows),
+            (0, 0),
+            "a credential that does not confirm the listed person must not spend or serve usage",
+        );
+        assert!(!snapshot
+            .complete_providers
+            .iter()
+            .any(|name| name == "codex"));
+        assert!(journal.records().unwrap().is_empty());
+    }
+
+    source
+        .sign_ins
+        .lock()
+        .unwrap()
+        .insert(ORIGINAL, (4, Some(SECOND)));
+    let mut updated = seat_row(ORIGINAL, Some(SECOND), "active");
+    updated.record_version = 4;
+    loader.install_snapshot(
+        ScopedSnapshot {
+            grants: 1,
+            rows: vec![updated],
+        },
+        Instant::now(),
+    );
+    force_due(&registry, "codex");
+    let (rows, complete) = published(&registry).await;
+    assert!(complete);
+    assert_eq!(persons(&rows), [Some(SECOND)]);
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        journal.records().unwrap()[0].person_id.as_deref(),
+        Some(SECOND)
+    );
+    server.abort();
 }
 
 // ---- Nothing changes until the vault sends a person ----

@@ -543,10 +543,8 @@ pub struct RedemptionRecord {
 const CODEX_PROVIDER: &str = "codex";
 const CLAUDE_PROVIDER: &str = crate::anthropic::PROVIDER_NAME;
 
-/// Separates a Codex account from its person in a coordinator key. Person ids
-/// are provider identity ids (letters, digits, `-`, `_`, `.`, `:`), so they
-/// never contain the space this starts with, and the key reads naturally in
-/// the log lines that print it as `account_id=<key>`.
+/// Separates a validated Codex account from its person in a coordinator key.
+/// Neither identifier can contain the space that starts the separator.
 const SEAT_PERSON_SEPARATOR: &str = " person=";
 
 /// The key the reset coordinator and the redemption journal use for one Codex
@@ -620,13 +618,11 @@ impl RedemptionRecord {
     /// Whether this record holds back a spend for `key` under the 30-minute
     /// spend bound.
     ///
-    /// Looser than [`Self::is_for`] on purpose. A record without a person was
-    /// spent while its workspace was one merged row, with whichever seat's
-    /// sign-in served that row, so it may have been any seat: it counts
-    /// against every seat of its account. For the same reason a seat's record
-    /// counts against the merged row. Without this, a workspace splitting
-    /// right after a merged-row spend could spend again on a seat inside the
-    /// bound.
+    /// A merged-row request may have used any seat's sign-in, so it counts
+    /// against every seat of its account. A seat's request also counts against
+    /// the merged row. Both apply even if the request is still pending: the
+    /// provider may already have accepted it. Only [`Self::is_for`] may match
+    /// a record for request-id reuse.
     fn spend_bound_covers(&self, provider: &str, key: &str) -> bool {
         if self.provider != provider {
             return false;
@@ -961,9 +957,9 @@ impl RedemptionJournal {
         self.save(&records)
     }
 
-    /// Prune old resolved records and report pending state. Pending ids are never
-    /// abandoned automatically: even an old record remains the only id for its
-    /// logical redemption until the server supplies a resolvable outcome.
+    /// Report the spend bound and the exact seat's pending id. Pending ids are
+    /// never abandoned automatically: even an old record remains the only id
+    /// for its logical redemption until the server supplies a resolvable outcome.
     pub fn inspect_account(
         &self,
         account_id: &str,
@@ -986,23 +982,8 @@ impl RedemptionJournal {
             }
         }
         let pending_id = pending.map(|record| record.redeem_request_id.clone());
-        // OUTCOME-BLIND ON PURPOSE. Any resolved redemption starts the cooldown,
-        // including `nothing_to_reset` and `no_credit`, which burn no credit at
-        // all. That reads like a bug -- why should a no-op block a real spend? --
-        // and the "fix" would remove the only rate limit on a mutation endpoint.
-        //
-        // The cooldown is a SPEND-RATE fence, not a credit ledger. Its job is to
-        // bound how fast this module can hit consume when something upstream of
-        // it is wrong, and a trigger misfiring in a loop produces exactly the
-        // no-op outcomes that an outcome-aware version would stop counting. The
-        // failure it prevents is hammering, which needs no credit to be spent.
-        //
-        // The cost of keeping it blind is small and self-limiting: a no-op means
-        // the server just said nothing needed resetting, so an account that
-        // becomes genuinely walled inside the next half hour waits at most that
-        // long. The cost of the tidy version is unbounded.
         let spend_bound_allows =
-            recent_resolved_at(&records, CODEX_PROVIDER, account_id, now)?.is_none();
+            recent_spend_bound_at(&records, CODEX_PROVIDER, account_id, now)?.is_none();
         // The cross-account fence. Any record counts, pending or resolved and
         // whatever its outcome, for the reason the spend bound above is
         // outcome-blind; and a record dated in the future counts too, so a
@@ -1163,21 +1144,8 @@ impl RedemptionJournal {
                     ));
                 }
             }
-            if let Some(at) = recent_resolved_at(&records, provider, account_id, now)? {
+            if let Some(at) = recent_spend_bound_at(&records, provider, account_id, now)? {
                 return Ok(ManualReservation::RecentlyReset(at));
-            }
-            // A request still pending for the merged row or another view of
-            // this seat is a spend that may have landed: it holds the bound too,
-            // as the seat's own pending record does below.
-            for record in records.iter().filter(|record| {
-                record.status == JournalStatus::Pending
-                    && record.spend_bound_covers(provider, account_id)
-                    && !record.is_for(provider, account_id)
-            }) {
-                let at = parse_record_latest_time(record)?;
-                if inside_spend_bound(at, now) {
-                    return Ok(ManualReservation::RecentlyReset(at));
-                }
             }
             let pending = matching.or_else(|| {
                 records.iter().position(|record| {
@@ -1500,6 +1468,33 @@ fn inside_spend_bound(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now.signed_duration_since(at).num_seconds() < SPEND_BOUND_SECS
 }
 
+/// A pending request for the other form of a workspace may already have landed.
+/// It blocks a POST just like a resolved request, but its id cannot be reused.
+/// An exact pending match is handled separately by each caller so it can retry.
+fn recent_spend_bound_at(
+    records: &[RedemptionRecord],
+    provider: &str,
+    account_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, JournalError> {
+    if let Some(at) = recent_resolved_at(records, provider, account_id, now)? {
+        return Ok(Some(at));
+    }
+    for record in records.iter().filter(|record| {
+        record.status == JournalStatus::Pending
+            && record.spend_bound_covers(provider, account_id)
+            && !record.is_for(provider, account_id)
+    }) {
+        let at = parse_record_latest_time(record)?;
+        if inside_spend_bound(at, now) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Count all outcomes, even when no credit was used: the bound limits the rate
+/// of consume requests, not just the rate at which they spend credit.
 fn recent_resolved_at(
     records: &[RedemptionRecord],
     provider: &str,
@@ -3163,6 +3158,30 @@ mod saved_reset_tests;
 mod tests {
     use super::*;
     use crate::model::{RateWindow, Usage};
+
+    #[test]
+    fn seat_keys_round_trip_without_an_ambiguous_account() {
+        use crate::codex::canonical_account_id;
+
+        for account in [
+            "00000000-0000-4000-8000-000000000001",
+            "workspace-2",
+            "person=x",
+        ] {
+            let canonical = canonical_account_id(Some(format!(" {account}\t"))).unwrap();
+            for person in [None, Some("A2"), Some("person-2_3.4:5")] {
+                assert_eq!(
+                    split_seat_key(&seat_key(&canonical, person)),
+                    (account, person)
+                );
+            }
+        }
+        for whitespace in [' ', '\t', '\n', '\x0b', '\x0c', '\r'] {
+            let key = canonical_account_id(Some(format!("acct{whitespace}person=x")))
+                .map(|account| seat_key(&account, None));
+            assert_eq!(key, None);
+        }
+    }
 
     /// Facts describing an account with room left and no wall reported.
     fn relaxable_facts() -> UsageFacts {

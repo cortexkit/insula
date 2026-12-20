@@ -142,6 +142,7 @@ impl std::fmt::Debug for AuthTokens {
 struct ServedCodexContext {
     bearer: String,
     canonical_account_id: Option<String>,
+    person_id: Option<String>,
     record_version: Option<u64>,
     email: Option<String>,
     org_name: Option<String>,
@@ -167,13 +168,15 @@ impl std::fmt::Debug for ServedCodexContext {
 }
 
 /// The one normalisation every codex account id goes through before it is
-/// published or compared: surrounding whitespace is dropped, and an empty id is
-/// no id. The registry applies it to vault-reported ids too, so an id the vault
-/// spells with padding still matches the id this provider publishes.
+/// published or compared. Ignore padding, but reject empty IDs and IDs with
+/// embedded ASCII whitespace. The seat key joins account and person with a
+/// space-bearing separator, and real ChatGPT account IDs are UUIDs.
 pub(crate) fn canonical_account_id(account_id: Option<String>) -> Option<String> {
     account_id
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.is_empty() && !value.bytes().any(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+        })
 }
 
 fn chatgpt_account_id(token: &str) -> Option<String> {
@@ -233,7 +236,8 @@ fn id_token_email(token: &str) -> Option<String> {
 impl ServedCodexContext {
     fn local(credentials: CodexCredentials) -> Self {
         Self {
-            canonical_account_id: credentials.account_id,
+            canonical_account_id: canonical_account_id(credentials.account_id),
+            person_id: None,
             bearer: credentials.bearer,
             record_version: None,
             email: canonical_label(credentials.email),
@@ -258,6 +262,7 @@ impl ServedCodexContext {
         Ok(Self {
             bearer,
             canonical_account_id,
+            person_id: credential.person_id.take(),
             record_version: Some(credential.record_version),
             email,
             org_name,
@@ -265,6 +270,12 @@ impl ServedCodexContext {
             is_oauth: true,
             source: "vault",
         })
+    }
+
+    /// Only a named seat requires proof of a person. A merged workspace can
+    /// be served by any of its sign-ins.
+    fn matches_seat_person(&self, expected: Option<&str>) -> bool {
+        expected.is_none() || self.person_id.as_deref() == expected
     }
 
     fn credentials(&self) -> CodexCredentials {
@@ -1086,13 +1097,21 @@ impl CodexProvider {
     /// ChatGPT workspace keys on its person as well; the local `auth.json`
     /// lane and a merged workspace key on the account alone, as before seats.
     pub(crate) fn seat_for(&self, handle: Option<&CredentialHandle>, account_id: &str) -> String {
-        let person = handle
+        let person = self.seat_person_for(handle, account_id);
+        crate::codex_resets::seat_key(account_id, person.as_deref())
+    }
+
+    fn seat_person_for(
+        &self,
+        handle: Option<&CredentialHandle>,
+        account_id: &str,
+    ) -> Option<String> {
+        handle
             .and_then(CredentialHandle::vault_credential_id)
             .and_then(|credential_id| {
                 self.handle_loader
                     .codex_seat_person(credential_id, account_id)
-            });
-        crate::codex_resets::seat_key(account_id, person.as_deref())
+            })
     }
 
     /// True only when the local login file definitely does not exist.
@@ -1145,8 +1164,19 @@ impl CodexProvider {
         // The reset rules key on the seat, not the workspace: two people in one
         // ChatGPT workspace each have their own allowance and saved resets. The
         // HTTP requests still name the workspace (`account_id`).
-        let seat =
-            account_id.map(|account_id| self.seat_for(context.vault_handle.as_ref(), account_id));
+        let person = account_id
+            .and_then(|account_id| self.seat_person_for(context.vault_handle.as_ref(), account_id));
+        if !context.matches_seat_person(person.as_deref()) {
+            // A credential can change before the vault listing does. Do not
+            // attribute usage or a reset to the listed seat until the
+            // credential confirms it.
+            eprintln!("{LOG_TAG} codex vault credential person does not match the listed seat; skipping usage and saved resets");
+            return FetchAttempt::unverified_vault_failure(
+                crate::credential_source::VaultGetError::Transient,
+            );
+        }
+        let seat = account_id
+            .map(|account_id| crate::codex_resets::seat_key(account_id, person.as_deref()));
         if let Some(coordinator) = self.coordinator() {
             coordinator.observe_handle_identity(
                 &context
@@ -1576,7 +1606,7 @@ impl UsageProvider for CodexProvider {
             }
         }
         let resolved = async {
-            let (context, base_url, served_person) = if handle.is_vault() {
+            let (context, base_url) = if handle.is_vault() {
                 let source = self
                     .credential_source
                     .as_ref()
@@ -1590,12 +1620,10 @@ impl UsageProvider for CodexProvider {
                 .map_err(|_| {
                     SavedResetError::ProviderUnavailable("credential unavailable".into())
                 })?;
-                let served_person = credential.person_id.clone();
                 (
                     ServedCodexContext::vault(handle.clone(), credential)
                         .map_err(|_| SavedResetError::UnknownAccount)?,
                     self.vault_base(),
-                    served_person,
                 )
             } else {
                 let home = self
@@ -1610,7 +1638,6 @@ impl UsageProvider for CodexProvider {
                         parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
                     ),
                     resolve_base_url(config_toml.as_deref()),
-                    None,
                 )
             };
             // A credential can rotate after the usage row was read. Never spend
@@ -1621,7 +1648,7 @@ impl UsageProvider for CodexProvider {
             // The same holds for the person: a seat's spend goes out only on a
             // sign-in the vault says is still that person's, so another person
             // signing in on the same record is never charged for it.
-            if person_id.is_some() && served_person.as_deref() != person_id {
+            if !context.matches_seat_person(person_id) {
                 return Err(SavedResetError::UnknownAccount);
             }
             Ok(self.reset_request(&context, base_url, account_id))
@@ -2022,6 +2049,7 @@ mod tests {
                 ServedCodexContext {
                     bearer: "oauth-token".to_string(),
                     canonical_account_id: Some("acct-credits-failure".to_string()),
+                    person_id: None,
                     record_version: None,
                     email: None,
                     org_name: None,
@@ -2070,6 +2098,7 @@ mod tests {
                 ServedCodexContext {
                     bearer: "vault-secret".to_string(),
                     canonical_account_id: None,
+                    person_id: None,
                     email: None,
                     org_name: None,
                     record_version: Some(4),
@@ -2102,6 +2131,7 @@ mod tests {
                 ServedCodexContext {
                     bearer: "vault-secret".to_string(),
                     canonical_account_id: None,
+                    person_id: None,
                     email: None,
                     org_name: None,
                     record_version: Some(44),
@@ -2272,6 +2302,7 @@ mod tests {
                 ServedCodexContext {
                     bearer: BEARER.to_string(),
                     canonical_account_id: None,
+                    person_id: None,
                     email: None,
                     org_name: None,
                     record_version: Some(1),
@@ -2367,6 +2398,7 @@ mod tests {
         let context = ServedCodexContext {
             bearer: "secret".to_string(),
             canonical_account_id: Some("acct".to_string()),
+            person_id: None,
             email: None,
             org_name: None,
             record_version: Some(23),
@@ -2621,6 +2653,13 @@ mod tests {
         let creds = parse_credentials(raw).unwrap();
         assert_eq!(creds.account_id, None);
         assert!(creds.is_oauth);
+    }
+
+    #[test]
+    fn a_local_account_id_containing_the_seat_separator_has_no_identity() {
+        let raw = br#"{"tokens":{"access_token":"synthetic-token","account_id":"acct person=x"}}"#;
+        let context = ServedCodexContext::local(parse_credentials(raw).unwrap());
+        assert_eq!(context.observation().account_id, None);
     }
 
     #[test]
