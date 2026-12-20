@@ -1377,7 +1377,7 @@ pay-as-you-go". Such pools are listed in `usage.unmeteredPools`:
 | field | meaning |
 | --- | --- |
 | `id` | stable id, unique in the entry (`gemini`, `3p` for Antigravity) |
-| `title` | display name, when the provider gives one |
+| `title` | display name for the kind of pool (for Antigravity, insula's own fixed names, never copied from the provider) |
 | `charge` | `included` (covered by the plan, usage unknown) or `pay_as_you_go` (every use is billed). Open: read an unknown value as `pay_as_you_go` |
 | `modelScope` | as on a window |
 

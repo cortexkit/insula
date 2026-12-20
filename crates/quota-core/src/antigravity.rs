@@ -1864,25 +1864,49 @@ fn resolve_window(group: &QuotaGroup, bucket: &QuotaBucket) -> Option<ResolvedWi
     })
 }
 
-/// Log, once per distinct shape, which tier `loadCodeAssist` reports and whether
-/// it names a project. Tier ids are Google's plan names, not identities; the
-/// project id itself is never logged.
-fn note_code_assist_shape(code_assist: &LoadCodeAssistResponse) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let tier = code_assist
+/// The tier `loadCodeAssist` reports, as a value safe to log.
+///
+/// Google's tier ids are short lowercase plan names ending in `-tier`
+/// (`free-tier`, `standard-tier`). Anything else is logged as `other`, never
+/// copied: provider text can carry tokens, and this line reaches stderr.
+fn classified_tier(code_assist: &LoadCodeAssistResponse) -> &str {
+    let Some(tier) = code_assist
         .current_tier
         .as_ref()
         .and_then(|tier| tier.get("id"))
         .and_then(Value::as_str)
-        .unwrap_or("none");
-    let shape = format!(
-        "current tier {tier:?}, project {}",
+    else {
+        return "none";
+    };
+    let plan_name = tier.len() <= 32
+        && tier.ends_with("-tier")
+        && tier
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if plan_name {
+        tier
+    } else {
+        "other"
+    }
+}
+
+fn code_assist_shape(code_assist: &LoadCodeAssistResponse) -> String {
+    format!(
+        "current tier {}, project {}",
+        classified_tier(code_assist),
         if code_assist.project().is_some() {
             "named"
         } else {
             "not named"
         }
-    );
+    )
+}
+
+/// Log, once per distinct shape, which tier `loadCodeAssist` reports and whether
+/// it names a project. The project id itself is never logged.
+fn note_code_assist_shape(code_assist: &LoadCodeAssistResponse) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let shape = code_assist_shape(code_assist);
     let Ok(mut seen) = SEEN.lock() else {
         return;
     };
@@ -1933,18 +1957,28 @@ pub fn parse_quota_summary(body: &str) -> Result<Usage, FetchError> {
 fn unmetered_pool(group: &QuotaGroup) -> Option<UnmeteredPool> {
     let name = group.display_name.trim();
     let description = group.description.as_deref().unwrap_or("");
-    let (id, charge) = if name.starts_with("Third-Party") {
+    // The title is our constant for the kind, not the group's own name:
+    // provider text is not copied onto a published row.
+    let (id, title, charge) = if name.starts_with("Third-Party") {
         // Third-party models cost money on such an account whatever the
         // description says, so this group is always pay-as-you-go.
-        ("3p", cortexkit_provider_usage::charge::PAY_AS_YOU_GO)
+        (
+            "3p",
+            "Third-Party Models",
+            cortexkit_provider_usage::charge::PAY_AS_YOU_GO,
+        )
     } else if name.starts_with("Gemini") && description.contains("draws from your quota") {
-        ("gemini", cortexkit_provider_usage::charge::INCLUDED)
+        (
+            "gemini",
+            "Gemini Models",
+            cortexkit_provider_usage::charge::INCLUDED,
+        )
     } else {
         return None;
     };
     Some(UnmeteredPool {
         id: id.to_string(),
-        title: (!name.is_empty()).then(|| name.to_string()),
+        title: Some(title.to_string()),
         charge: charge.to_string(),
         model_scope: Some(cortexkit_provider_usage::model_scope::SUBSET.to_string()),
     })
@@ -1975,27 +2009,12 @@ fn normalize_quota_summary(summary: QuotaSummary) -> Result<Usage, FetchError> {
         // Say what came back: no bucket at all is a different answer from
         // buckets that are all disabled or lack a fraction, and the
         // process-wide dedup of skipped notes can hide the second from the log.
-        let detail = match first_skipped {
-            None => format!(
-                "no buckets in groups {}",
-                summary
-                    .groups
-                    .iter()
-                    .map(|group| format!(
-                        "{:?}: {:?}",
-                        group.display_name.trim(),
-                        group
-                            .description
-                            .as_deref()
-                            .unwrap_or("")
-                            .chars()
-                            .take(120)
-                            .collect::<String>()
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-            Some(note) => format!("{skipped_count} skipped, first {note}"),
+        // Counts only: group names, descriptions and bucket ids are provider
+        // text, and this message is published to every usage.get reader.
+        let detail = if first_skipped.is_none() {
+            format!("{} groups, none with buckets", summary.groups.len())
+        } else {
+            format!("{skipped_count} buckets disabled or without a fraction")
         };
         return Err(FetchError::Decode(format!(
             "antigravity: no quota buckets with a known fraction ({detail})"
@@ -3167,6 +3186,46 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(pool.charge, "pay_as_you_go");
+    }
+
+    /// A token-shaped value anywhere in Google's text never reaches stderr,
+    /// a published error or a row (issue #52).
+    #[test]
+    fn provider_text_never_reaches_a_log_line_an_error_or_a_row() {
+        const SECRET: &str = "ya29.SYNTHETIC-token-value";
+        let code_assist: LoadCodeAssistResponse = serde_json::from_value(serde_json::json!({
+            "currentTier": {"id": SECRET},
+            "cloudaicompanionProject": "p"
+        }))
+        .unwrap();
+        let shape = code_assist_shape(&code_assist);
+        assert!(!shape.contains(SECRET), "{shape}");
+        assert!(shape.contains("current tier other"), "{shape}");
+        let plain: LoadCodeAssistResponse =
+            serde_json::from_value(serde_json::json!({"currentTier": {"id": "standard-tier"}}))
+                .unwrap();
+        assert!(code_assist_shape(&plain).contains("current tier standard-tier"));
+
+        let pools = format!(
+            r#"{{"response":{{"groups":[
+                {{"displayName":"Gemini {SECRET}","description":"draws from your quota {SECRET}"}},
+                {{"displayName":"Third-Party {SECRET}","description":"{SECRET}"}}]}}}}"#
+        );
+        let usage = parse_quota_summary(&pools).unwrap();
+        let row = serde_json::to_string(&usage).unwrap();
+        assert!(!row.contains(SECRET), "{row}");
+
+        for body in [
+            format!(
+                r#"{{"response":{{"groups":[{{"displayName":"{SECRET}","description":"{SECRET}"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"response":{{"groups":[{{"displayName":"{SECRET}","buckets":[{{"bucketId":"{SECRET}","disabled":true}}]}}]}}}}"#
+            ),
+        ] {
+            let error = parse_quota_summary(&body).unwrap_err().to_string();
+            assert!(!error.contains(SECRET), "{error}");
+        }
     }
 
     #[test]
