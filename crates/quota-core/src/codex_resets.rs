@@ -982,6 +982,21 @@ impl RedemptionJournal {
             }
         }
         let pending_id = pending.map(|record| record.redeem_request_id.clone());
+        // OUTCOME-BLIND ON PURPOSE. Any resolved redemption starts the cooldown,
+        // including `nothing_to_reset` and `no_credit`, which burn no credit at
+        // all. That reads like a bug -- why should a no-op block a real spend? --
+        // and the "fix" would remove the only rate limit on a mutation endpoint.
+        //
+        // The cooldown is a SPEND-RATE fence, not a credit ledger. Its job is to
+        // bound how fast this module can hit consume when something upstream of
+        // it is wrong, and a trigger misfiring in a loop produces exactly the
+        // no-op outcomes that an outcome-aware version would stop counting. The
+        // failure it prevents is hammering, which needs no credit to be spent.
+        //
+        // The cost of keeping it blind is small and self-limiting: a no-op means
+        // the server just said nothing needed resetting, so an account that
+        // becomes genuinely walled inside the next half hour waits at most that
+        // long. The cost of the tidy version is unbounded.
         let spend_bound_allows =
             recent_spend_bound_at(&records, CODEX_PROVIDER, account_id, now)?.is_none();
         // The cross-account fence. Any record counts, pending or resolved and
