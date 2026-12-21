@@ -72,6 +72,9 @@ repo_check "prepush orchestration" python3 scripts/prepush-tests.py
 step "Linux release glibc floor tests"
 repo_check "Linux release glibc floor" python3 scripts/check-glibc-floor-tests.py
 
+step "Windows release import tests"
+repo_check "Windows release imports" python3 scripts/check-windows-imports.py --self-test
+
 # Cargo commands without --locked can rewrite Cargo.lock after a local manifest
 # edit. Announce any write so it is reviewed as a dependency change rather than
 # swept into an unrelated commit. Deliberate upgrades use cargo update -p <crate>
