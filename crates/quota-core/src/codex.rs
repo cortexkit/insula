@@ -174,9 +174,13 @@ impl std::fmt::Debug for ServedCodexContext {
 pub(crate) fn canonical_account_id(account_id: Option<String>) -> Option<String> {
     account_id
         .map(|value| value.trim().to_string())
-        .filter(|value| {
-            !value.is_empty() && !value.bytes().any(|b| matches!(b, b' ' | b'\t'..=b'\r'))
-        })
+        .filter(|value| !value.is_empty() && !account_id_has_ascii_whitespace(value))
+}
+
+pub(crate) fn account_id_has_ascii_whitespace(account_id: &str) -> bool {
+    account_id
+        .bytes()
+        .any(|b| matches!(b, b' ' | b'\t'..=b'\r'))
 }
 
 fn chatgpt_account_id(token: &str) -> Option<String> {
@@ -1152,7 +1156,6 @@ impl CodexProvider {
         base_url: String,
         attempt_started: Instant,
     ) -> FetchAttempt {
-        let observed = Some(context.observation());
         let source = context.source;
         let credentials = context.credentials();
         let preserve_provider_status = context.vault_handle.is_some();
@@ -1177,6 +1180,10 @@ impl CodexProvider {
         }
         let seat = account_id
             .map(|account_id| crate::codex_resets::seat_key(account_id, person.as_deref()));
+        let observed = Some(AccountObservation {
+            person_id: person,
+            ..context.observation()
+        });
         if let Some(coordinator) = self.coordinator() {
             coordinator.observe_handle_identity(
                 &context

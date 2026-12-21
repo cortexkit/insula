@@ -80,8 +80,12 @@ impl UsageProvider for SeatProvider {
             );
         }
         let used_percent = *self.used_percent.lock().unwrap();
+        let observation = AccountObservation {
+            person_id: self.loader.codex_seat_person(id, WORKSPACE),
+            ..AccountObservation::new(Some(WORKSPACE.to_string()), None)
+        };
         let mut attempt = FetchAttempt::success(
-            observed(Some(WORKSPACE)),
+            Some(observation),
             if handle.is_vault() { "vault" } else { "oauth" },
             Usage {
                 primary: Some(RateWindow {
@@ -563,6 +567,66 @@ fn an_old_journal_record_without_a_person_loads_as_the_merged_form() {
     ));
 }
 
+#[test]
+fn a_legacy_account_with_a_seat_suffix_counts_for_bounds_but_never_replays() {
+    let temp = ResetTempDir::new("ambiguous-legacy-journal-record");
+    let journal = temp.journal();
+    let now = reset_now();
+    let colliding_key = first_seat();
+    let pending = |account: &str, id: &str| {
+        serde_json::json!({
+            "account_id": account,
+            "redeem_request_id": id,
+            "created_at": now.to_rfc3339(),
+            "last_attempt_at": now.to_rfc3339(),
+            "attempt_count": 1,
+            "status": "pending"
+        })
+    };
+    let write = |account: &str, id: &str| {
+        std::fs::write(
+            journal.path(),
+            serde_json::to_vec(&[pending(account, id)]).unwrap(),
+        )
+        .unwrap();
+    };
+    write(&colliding_key, "old-request-0001");
+    assert_eq!(
+        journal
+            .inspect_account(&colliding_key, now)
+            .unwrap()
+            .pending_id,
+        None,
+        "a legacy account spelling must not replay as a different account's seat"
+    );
+    assert!(matches!(
+        journal.reserve(&colliding_key, now).unwrap(),
+        Reservation::ProviderFloor(_)
+    ));
+    assert!(matches!(
+        journal
+            .reserve(
+                &seat_key(&colliding_key, Some(SECOND)),
+                now + chrono::Duration::minutes(11)
+            )
+            .unwrap(),
+        Reservation::SpendBound
+    ));
+
+    let malformed = "legacy\tworkspace";
+    write(malformed, "old-request-0001");
+    assert!(matches!(
+        journal.reserve(malformed, now).unwrap(),
+        Reservation::SpendBound
+    ));
+
+    write(WORKSPACE, "old-request-0001");
+    assert!(matches!(
+        journal.reserve(&seat_key(WORKSPACE, None), now).unwrap(),
+        Reservation::ExistingPending(id) if id == "old-request-0001"
+    ));
+}
+
 // ---- usage.use_saved_reset through the real Codex provider ----
 
 struct SeatVaultSource {
@@ -865,6 +929,54 @@ async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed
         Some(SECOND)
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_reading_waits_for_a_fetch_after_the_listing_changes_person() {
+    let temp = ResetTempDir::new("seat-listing-changed-before-fetch");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_walled_usage_server(listener, 1);
+    let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
+    let provider = crate::codex::CodexProvider::new_for_test(
+        crate::config::CodexConfig::default(),
+        Some(Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(FIRST))]))),
+        Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
+            ConsumeOutcome::Reset,
+        ))),
+        Arc::new(ResetCoordinator::new(temp.journal()).unwrap()),
+        loader.clone(),
+        temp.dir.join("absent-codex-home"),
+    )
+    .with_vault_base_for_test(format!("http://{address}/backend-api"));
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader.clone());
+
+    tick(&registry).await;
+    server.await.unwrap();
+    let unchanged = registry.usage_snapshot(Some("codex")).await;
+    assert_eq!(unchanged.entries.len(), 1);
+    assert_eq!(unchanged.entries[0].person_id.as_deref(), Some(FIRST));
+    assert!(unchanged.entries[0].usage.is_some());
+    assert_eq!(unchanged.complete_providers, ["codex"]);
+
+    let mut updated = seat_row(ORIGINAL, Some(SECOND), "active");
+    updated.record_version = 2;
+    loader.install_snapshot(
+        ScopedSnapshot {
+            grants: 1,
+            rows: vec![updated],
+        },
+        Instant::now(),
+    );
+    let changed = registry.usage_snapshot(Some("codex")).await;
+    assert!(
+        changed.entries.is_empty(),
+        "no cached usage may be served for the newly listed person"
+    );
+    assert!(changed.complete_providers.is_empty());
 }
 
 // ---- Nothing changes until the vault sends a person ----

@@ -166,6 +166,9 @@ impl std::error::Error for HandlesError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountObservation {
     pub account_id: Option<String>,
+    /// The person confirmed for a named Codex seat at fetch time. A merged
+    /// workspace has no seat label, even if its credential names a person.
+    pub person_id: Option<String>,
     pub record_version: Option<u64>,
 }
 
@@ -173,6 +176,7 @@ impl AccountObservation {
     pub fn new(account_id: Option<String>, record_version: Option<u64>) -> Self {
         Self {
             account_id,
+            person_id: None,
             record_version,
         }
     }

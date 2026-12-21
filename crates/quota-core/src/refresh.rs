@@ -557,9 +557,7 @@ fn healthy_entry(
         api_provider: None,
         credential_ref: None,
         account: observation.and_then(|value| value.account_id.clone()),
-        // Set by the registry when it publishes, from the vault's listing at
-        // that moment, so every seat of one workspace is decided together.
-        person_id: None,
+        person_id: observation.and_then(|value| value.person_id.clone()),
         source,
         account_info: account_info.filter(|info| !info.is_empty()),
         fetched_at: None,
@@ -597,7 +595,7 @@ pub fn observations_differ(
     match (before, after) {
         (Some(old), Some(new)) => {
             if old.account_id.is_some() || new.account_id.is_some() {
-                old.account_id != new.account_id
+                old.account_id != new.account_id || old.person_id != new.person_id
             } else {
                 // Neither observation carries an account id, so a change of
                 // account cannot be seen directly. Some credential records are
