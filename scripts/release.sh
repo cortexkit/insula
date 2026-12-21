@@ -4,6 +4,8 @@ set -euo pipefail
 
 finished=0
 scratch=""
+# 1 while the version bump sits uncommitted in the working tree.
+bump_uncommitted=0
 tag=""
 tag_state="not created"
 landed="not landed"
@@ -29,6 +31,18 @@ on_exit() {
             echo 'release: no rollback performed; never move or replace a published tag.' >&2
         else
             echo 'release: no release tag or GitHub release was published by this command.' >&2
+        fi
+        if [ "$bump_uncommitted" = 1 ]; then
+            # A refusal before the bump commit must leave the checkout as it
+            # found it; otherwise the next attempt refuses it as dirty.
+            if git reset -q -- Cargo.lock crates/quota-core/Cargo.toml crates/quota-module/Cargo.toml &&
+                cp "$scratch/Cargo.lock.before" Cargo.lock &&
+                cp "$scratch/quota-core.before" crates/quota-core/Cargo.toml &&
+                cp "$scratch/quota-module.before" crates/quota-module/Cargo.toml; then
+                echo 'release: restored the uncommitted version bump.' >&2
+            else
+                echo 'release: could not restore the version bump; check git status before retrying.' >&2
+            fi
         fi
         [ -z "$scratch" ] || rm -rf "$scratch"
         exit 2
@@ -99,6 +113,9 @@ core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch") || refu
 
 if [ "$dry_run" = 0 ]; then
     cp Cargo.lock "$scratch/Cargo.lock.before"
+    cp crates/quota-core/Cargo.toml "$scratch/quota-core.before"
+    cp crates/quota-module/Cargo.toml "$scratch/quota-module.before"
+    bump_uncommitted=1
     "$python" "$helper" bump "$version" || refuse "crate version bump failed"
     cargo update --workspace --offline || refuse "offline workspace lock refresh failed"
     "$python" "$helper" check-lock "$scratch/Cargo.lock.before" Cargo.lock "$version" || refuse "lock refresh was not workspace-only"
@@ -134,6 +151,7 @@ then
     refuse "cannot commit version bump"
 fi
 release_sha=$(git rev-parse HEAD)
+bump_uncommitted=0
 scripts/train.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
 git fetch origin '+refs/heads/master:refs/remotes/origin/master' || refuse "cannot verify landed master"
 [ "$(git rev-parse origin/master)" = "$release_sha" ] || refuse "origin/master is not the release commit $release_sha"
