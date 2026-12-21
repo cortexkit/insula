@@ -52,6 +52,9 @@ impl ResetTransport for CountingTransport {
 struct SeatLanes {
     coordinator: ResetCoordinator,
     transport: Arc<CountingTransport>,
+    /// The person each sign-in's fetch confirms, as the real provider stamps
+    /// it: only when the workspace is split into seats.
+    seat_persons: [Option<String>; 2],
 }
 
 #[async_trait::async_trait]
@@ -85,7 +88,10 @@ impl UsageProvider for SeatLanes {
             kinds: vec![],
         });
         let mut attempt = FetchAttempt::from_provider_usage(Ok(entry));
-        attempt.observed = Some(AccountObservation::new(Some(WORKSPACE.into()), Some(1)));
+        attempt.observed = Some(AccountObservation {
+            person_id: self.seat_persons[usize::from(!first)].clone(),
+            ..AccountObservation::new(Some(WORKSPACE.into()), Some(1))
+        });
         attempt.account_info = Some(quota_core::model::AccountInfo {
             email: Some(
                 if first {
@@ -171,6 +177,10 @@ pub(super) async fn seat_fixture(persons: Option<[Option<&str>; 2]>) -> SeatFixt
         )
         .unwrap(),
         transport: Arc::clone(&transport),
+        seat_persons: match persons {
+            Some([Some(a), Some(b)]) if a != b => [Some(a.to_string()), Some(b.to_string())],
+            _ => [None, None],
+        },
     };
     let mut registry = Registry::new(vec![Box::new(provider)]);
     if let Some(persons) = persons {
