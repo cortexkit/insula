@@ -147,6 +147,37 @@ struct CodingPools {
     monthly: Option<KimiRatioPool>,
 }
 
+/// The pool names [`decode_pools`] reads, used only to notice the others.
+///
+/// `usages` is decoded as a loose value so that a malformed pool cannot cost the
+/// required windows, which also hides new pool names from the unread-key report.
+/// A limit Kimi enforces under a name missing here would otherwise go unseen.
+#[derive(Deserialize)]
+struct PoolNamesResponse {
+    #[allow(dead_code)]
+    usages: Option<PoolNames>,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct PoolNames {
+    limit_5h: Option<serde_json::Value>,
+    limit_7d: Option<serde_json::Value>,
+    limit_month_total: Option<serde_json::Value>,
+}
+
+/// Names inside `usages` that insula does not read.
+fn unread_pool_names(body: &[u8]) -> Vec<String> {
+    let (result, unread) = crate::unread_keys::decode_collecting_unread::<PoolNamesResponse>(body);
+    if result.is_err() {
+        return Vec::new();
+    }
+    unread
+        .into_iter()
+        .filter(|name| name.starts_with("usages."))
+        .collect()
+}
+
 fn decode_pool(
     value: Option<&serde_json::Value>,
     field: &'static str,
@@ -400,6 +431,7 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body)
             .map_err(|e| FetchError::Decode(format!("kimi coding usage not decodable: {e}")))?;
 
+    crate::unread_keys::report_unread(PROVIDER_NAME, unread_pool_names(body));
     let (pools, refusals) = decode_pools(response.usages.as_ref());
     let weekly = response.usage.as_ref();
     let primary = resolved_ratio_window(
@@ -1186,6 +1218,19 @@ mod tests {
                 .used_percent,
             133.33
         );
+    }
+
+    #[test]
+    fn a_new_pool_name_is_reported_and_known_names_are_not() {
+        let body = br#"{"usage":{"limit":"100","used":"3"},
+            "usages":{"limit_5h":{"used_ratio":0.1},"limit_7d":{"used_ratio":0.03},
+                "limit_month_total":null,"limit_cycle_probe":{"used_ratio":1.0}}}"#;
+        assert_eq!(unread_pool_names(body), ["usages.limit_cycle_probe"]);
+        normalize_usage(body).unwrap();
+        assert!(crate::unread_keys::was_reported(
+            PROVIDER_NAME,
+            "usages.limit_cycle_probe"
+        ));
     }
 
     #[test]
