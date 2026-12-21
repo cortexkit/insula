@@ -22,12 +22,18 @@ persons. They read such a record as belonging to the whole workspace, and
 can continue one person's unfinished reset with another person's sign-in.
 Before you go back to a version before 0.8.0:
 
-1. Stop the module, and check that the saved-reset journal
-   (`$XDG_STATE_HOME/cortexkit/insula/redemptions.json`) has no record with
-   `"status": "pending"`.
-2. If any record has a `person_id`, wait until its newest time is more than
-   30 minutes old, then move the journal aside before you start the older
-   version.
+1. Stop the module, and find the saved-reset journal. It is
+   `redemptions.json` in the directory named by `CK_QUOTA_STATE_DIR` when
+   that is set, and otherwise in the `cortexkit/insula` folder of your state
+   directory (`$XDG_STATE_HOME`, by default `~/.local/state` on macOS and
+   Linux and `%LOCALAPPDATA%` on Windows).
+2. Check that it has no record with `"status": "pending"`.
+3. If any record has a `person_id`, wait until every record, with or
+   without a person, is more than 30 minutes old. Then remove only the
+   records that carry `person_id` and keep the rest. Don't delete or move the
+   whole file: the records without a person still guard the older version
+   against a second reset, and with the file gone an older version may
+   adopt a journal from its old `cortexkit/ck-quota` folder instead.
 
 Automatic resets are off unless you turned them on, and a journal with no
 `person_id` record is safe for any version.
