@@ -627,6 +627,58 @@ fn a_legacy_account_with_a_seat_suffix_counts_for_bounds_but_never_replays() {
     ));
 }
 
+/// A legacy account can be spelled like a real seat of another workspace. Its
+/// redemption is still another account's, and that seat's own reading says
+/// nothing about it, so it fences the seat for the whole cross-account bound.
+#[tokio::test]
+async fn a_legacy_account_spelled_like_a_seat_still_fences_that_seat() {
+    let seat = first_seat();
+    for (account, expected_posts) in [
+        (seat.as_str(), 0),
+        // Control: a real account read after its reset releases the fence.
+        ("other-workspace", 1),
+    ] {
+        let temp = ResetTempDir::new("legacy-account-cross-account-fence");
+        let journal = temp.journal();
+        // Past the provider-wide floor, inside the cross-account bound.
+        let at = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
+        std::fs::write(
+            journal.path(),
+            serde_json::to_vec(&serde_json::json!([{
+                "account_id": account,
+                "redeem_request_id": "old-request-0001",
+                "created_at": at,
+                "last_attempt_at": at,
+                "attempt_count": 1,
+                "status": "resolved",
+                "outcome": "reset",
+                "resolved_at": at
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let coordinator = ResetCoordinator::new(journal).unwrap();
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        if account != seat {
+            observe_walled(&coordinator, account, lifts_in_days(2));
+        }
+        observe_walled(&coordinator, &seat, lifts_in_days(5));
+        tick_account(
+            &coordinator,
+            &transport,
+            &seat,
+            exhaustion_tick(lifts_in_days(5)),
+        )
+        .await;
+        assert_eq!(
+            transport.posts.load(Ordering::SeqCst),
+            expected_posts,
+            "earlier reset recorded for {account:?}"
+        );
+    }
+}
+
 // ---- usage.use_saved_reset through the real Codex provider ----
 
 struct SeatVaultSource {

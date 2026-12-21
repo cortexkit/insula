@@ -751,6 +751,8 @@ pub struct RecentRedemption {
     pub account_id: String,
     /// The record's latest time: its last attempt, or its creation.
     pub at: DateTime<Utc>,
+    /// Resolved, and for an account whose later reading can be trusted to
+    /// release the cross-account fence.
     pub resolved: bool,
 }
 
@@ -1021,14 +1023,18 @@ impl RedemptionJournal {
         let mut recent_elsewhere = Vec::new();
         for record in records
             .iter()
-            .filter(|record| record.is_codex() && record.seat_key() != account_id)
+            .filter(|record| record.is_codex() && !record.is_for(CODEX_PROVIDER, account_id))
         {
             let at = parse_record_latest_time(record)?;
             if now.signed_duration_since(at).num_seconds() < CROSS_ACCOUNT_BOUND_SECS {
                 recent_elsewhere.push(RecentRedemption {
                     account_id: record.seat_key(),
                     at,
-                    resolved: record.status == JournalStatus::Resolved,
+                    // A malformed legacy account can spell another account's
+                    // seat key, so a reading under that key is no proof about
+                    // the account that redeemed. It fences for the whole bound.
+                    resolved: record.status == JournalStatus::Resolved
+                        && !record.has_ambiguous_codex_account(),
                 });
             }
         }
