@@ -164,6 +164,10 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo build --locked --release -p quota-module --target ${{ matrix.target }}
 
+      - name: Verify Windows release imports
+        if: runner.os == 'Windows'
+        run: python scripts/check-windows-imports.py "target/${{ matrix.target }}/release/ck-insula.exe"
+
       # RUN THE BINARY, DO NOT ASSUME IT RUNS. An asset that cannot execute on
       # the platform it is named for is indistinguishable from a good one until a
       # user installs it, and `--version` is the first thing the installer asks --
