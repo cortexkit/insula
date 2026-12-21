@@ -1280,6 +1280,7 @@ impl Registry {
             // both sides of the comparison.
             let vault_accounts = self.vault_held_accounts(name);
             let mut suppressed_accounts: Vec<&str> = Vec::new();
+            let mut skipped_a_slot = false;
             let slots: Vec<_> = slots
                 .into_iter()
                 .filter(|(key, slot)| {
@@ -1306,6 +1307,19 @@ impl Registry {
                             .is_some_and(|account| self.codex_people_known(name, account))
                     {
                         suppressed_accounts.extend(slot.account_id());
+                        return false;
+                    }
+                    // A listing can change the seat before the next fetch. Do
+                    // not serve that credential's earlier reading in the gap.
+                    if name == codex::PROVIDER_NAME
+                        && slot.entry.as_ref().is_some_and(|entry| {
+                            entry.usage.is_some()
+                                && slot.account_id().is_some_and(|account| {
+                                    entry.person_id != self.codex_seat_person(key, account)
+                                })
+                        })
+                    {
+                        skipped_a_slot = true;
                         return false;
                     }
                     true
@@ -1368,6 +1382,7 @@ impl Registry {
                 if let Some((primary_key, primary)) = primary {
                     if let Some(mut entry) = primary.entry.clone() {
                         entry.account = None;
+                        entry.person_id = None;
                         entry.api_provider = api_provider_for_slot(primary_key);
                         entry.credential_ref = credential_ref(primary_key);
                         relax_usage_for_read(&mut entry, primary, read_now);
@@ -1383,17 +1398,16 @@ impl Registry {
             let mut candidates: HashMap<(String, Option<String>), (&SlotKey, &ProviderSlot)> =
                 HashMap::new();
             let mut contenders: HashMap<(String, Option<String>), usize> = HashMap::new();
-            // Set by the emission walk itself. A slot that is skipped here is an
+            // A slot that is skipped is an
             // account this response does not mention, and a consumer cannot tell
             // that from the account having been removed -- so any skip forfeits
             // the completeness claim.
-            let mut skipped_a_slot = false;
             let mut unidentified: Vec<(&SlotKey, &ProviderSlot)> = Vec::new();
             for (key, slot) in slots {
-                if slot.entry.is_none() {
+                let Some(entry) = slot.entry.as_ref() else {
                     skipped_a_slot = true;
                     continue;
-                }
+                };
                 if slot.label_in_flux {
                     // Identity is unverified, so this slot never contributes a
                     // LABELED entry and never counts toward completeness.
@@ -1412,11 +1426,7 @@ impl Registry {
                     // (insula#8). It joins the unlabeled representatives below,
                     // which is where an entry with a real error and no identity
                     // already belongs.
-                    if slot
-                        .entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.usage.is_none())
-                    {
+                    if entry.usage.is_none() {
                         unidentified.push((key, slot));
                     }
                     continue;
@@ -1491,10 +1501,12 @@ impl Registry {
                 // there is nothing left for fetch time to separate. Caught only
                 // because the test observed the flip through a fixture that gives
                 // the two handles different source labels.
-                let seat = (
-                    account_id.to_string(),
-                    self.codex_seat_person(key, account_id),
-                );
+                let person = if entry.usage.is_some() {
+                    entry.person_id.clone()
+                } else {
+                    self.codex_seat_person(key, account_id)
+                };
+                let seat = (account_id.to_string(), person);
                 *contenders.entry(seat.clone()).or_insert(0) += 1;
                 let should_replace = match candidates.get(&seat) {
                     Some((current_key, current)) => {

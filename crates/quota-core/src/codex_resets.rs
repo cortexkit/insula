@@ -606,8 +606,20 @@ impl RedemptionRecord {
         is_codex_provider(&self.provider)
     }
 
-    fn is_for(&self, provider: &str, account_id: &str) -> bool {
-        self.provider == provider && self.seat_key() == account_id
+    fn is_for(&self, provider: &str, key: &str) -> bool {
+        if self.provider != provider || self.has_ambiguous_codex_account() {
+            return false;
+        }
+        let (account, person) = if self.is_codex() {
+            split_seat_key(key)
+        } else {
+            (key, None)
+        };
+        self.account_id == account && self.person_id.as_deref() == person
+    }
+
+    fn has_ambiguous_codex_account(&self) -> bool {
+        self.is_codex() && crate::codex::account_id_has_ascii_whitespace(&self.account_id)
     }
 
     /// The coordinator key this record belongs to (see [`seat_key`]).
@@ -631,11 +643,14 @@ impl RedemptionRecord {
             return self.account_id == key;
         }
         let (account, person) = split_seat_key(key);
+        // A malformed legacy account never replays, but still binds its whole
+        // stored account. Do not reinterpret it as a different account's seat.
         self.account_id == account
-            && match (self.person_id.as_deref(), person) {
-                (Some(recorded), Some(requested)) => recorded == requested,
-                _ => true,
-            }
+            && (self.has_ambiguous_codex_account()
+                || match (self.person_id.as_deref(), person) {
+                    (Some(recorded), Some(requested)) => recorded == requested,
+                    _ => true,
+                })
     }
 
     fn answers(&self, request_id: &str) -> bool {
@@ -1366,8 +1381,14 @@ impl RedemptionJournal {
         let records: Vec<RedemptionRecord> = serde_json::from_slice(&body).map_err(|error| {
             JournalError::new(format!("decoding {}: {error}", self.path.display()))
         })?;
+        static WARNED_ABOUT_AMBIGUOUS_ACCOUNT: std::sync::Once = std::sync::Once::new();
         for record in &records {
             parse_record_latest_time(record)?;
+            if record.has_ambiguous_codex_account() {
+                WARNED_ABOUT_AMBIGUOUS_ACCOUNT.call_once(|| {
+                    eprintln!("{LOG_TAG} codex reset journal has an account id with ASCII whitespace; keeping it for cooldowns only");
+                });
+            }
             if record.provider != CLAUDE_PROVIDER && record.claude_grant_id.is_some() {
                 return Err(JournalError::new(
                     "Claude grant stored for a different provider",
