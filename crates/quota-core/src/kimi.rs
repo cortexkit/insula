@@ -6,6 +6,8 @@
 //! adds the monthly and Code 7-day windows to `extra_rate_windows`. A lapsed
 //! Code plan, whose GetUsages reply has no FEATURE_CODING usage, publishes
 //! those membership windows alone; with none of them it is a decode error.
+//! The monthly window's `breakdown` is Kimi Code's part of what was used, from
+//! `kimiCodeUsedRatio` (CodexBar v0.88.0 `KimiModels.swift` `KimiCreditBalance`).
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
 //! `KIMI_AUTH_TOKEN` on this machine. Endpoint, headers, body, and response
@@ -87,6 +89,9 @@ struct KimiSubscriptionBalance {
     #[serde(rename = "type")]
     balance_type: Option<String>,
     amount_used_ratio: Option<f64>,
+    /// Kept as a loose value so that an unreadable share cannot cost the
+    /// monthly window it describes.
+    kimi_code_used_ratio: Option<serde_json::Value>,
     expire_time: Option<String>,
 }
 
@@ -359,7 +364,9 @@ fn subscription_balance_to_window(balance: KimiSubscriptionBalance) -> Option<Ex
         title: Some("Monthly".to_string()),
         id: Some("kimi-monthly".to_string()),
         window: Some(RateWindow {
-            window_kind: None,
+            // Kimi's API-key usage endpoint calls this same total
+            // `limit_month_total`; neither states its length in days.
+            window_kind: Some(cortexkit_provider_usage::window_kind::MONTHLY.to_string()),
             used_percent: (ratio * 100.0).clamp(0.0, 100.0),
             raw_used_percent: None,
             resets_at: parse_reset_time(balance.expire_time.as_deref()),
@@ -367,7 +374,13 @@ fn subscription_balance_to_window(balance: KimiSubscriptionBalance) -> Option<Ex
             used_count: None,
             total_count: None,
             regeneration: None,
-            breakdown: None,
+            breakdown: crate::kimi_for_coding::monthly_breakdown(
+                Some(ratio),
+                balance
+                    .kimi_code_used_ratio
+                    .as_ref()
+                    .and_then(serde_json::Value::as_f64),
+            ),
             model_scope: Some(cortexkit_provider_usage::model_scope::ALL.to_string()),
         }),
     })
@@ -723,6 +736,7 @@ pub(crate) mod tests {
             Some("2026-07-23T00:00:00Z")
         );
         assert_eq!(monthly_window.window_minutes, None);
+        assert_eq!(monthly_window.window_kind.as_deref(), Some("monthly"));
 
         let code_weekly = &windows[1];
         assert_eq!(code_weekly.id.as_deref(), Some("kimi-code-7d"));
@@ -735,6 +749,47 @@ pub(crate) mod tests {
         );
         assert_eq!(code_weekly_window.window_kind.as_deref(), Some("weekly"));
         assert_eq!(code_weekly_window.window_minutes, Some(10_080));
+    }
+
+    /// The one `kimi-monthly` window of a membership reply holding `balance`.
+    fn only_monthly_window(balance: serde_json::Value) -> RateWindow {
+        let body = serde_json::to_vec(&json!({ "subscriptionBalance": balance })).unwrap();
+        let mut windows = normalize_subscription_stats(&body).unwrap().unwrap();
+        assert_eq!(windows.len(), 1, "a router reads every window as a limit");
+        assert_eq!(windows[0].id.as_deref(), Some("kimi-monthly"));
+        windows.remove(0).window.unwrap()
+    }
+
+    /// Ratios from CodexBar v0.88.0
+    /// `Tests/CodexBarTests/KimiMonthlyBreakdownTests.swift`.
+    #[test]
+    fn the_membership_code_share_is_a_breakdown_and_never_a_window() {
+        let window = only_monthly_window(json!({
+            "feature": "FEATURE_OMNI",
+            "type": "SUBSCRIPTION",
+            "amountUsedRatio": 0.5761,
+            "kimiCodeUsedRatio": 0.0426,
+            "expireTime": "2026-10-22T00:00:00Z"
+        }));
+        let rows = window.breakdown.expect("Kimi Code share").rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "limit_month_code");
+        // 0.0426 of the 0.5761 consumed, not 4.26% of the limit.
+        assert_eq!(rows[0].share_percent, Some(7.39));
+    }
+
+    #[test]
+    fn an_unusable_membership_code_share_leaves_the_monthly_window_alone() {
+        for share in [json!(null), json!("x"), json!(-0.1)] {
+            let window = only_monthly_window(json!({
+                "amountUsedRatio": 0.5,
+                "kimiCodeUsedRatio": share
+            }));
+            assert_eq!(window.used_percent, 50.0, "{share}");
+            assert_eq!(window.breakdown, None, "{share}");
+        }
+        let without_share = only_monthly_window(json!({ "amountUsedRatio": 0.5 }));
+        assert_eq!(without_share.breakdown, None);
     }
 
     #[test]

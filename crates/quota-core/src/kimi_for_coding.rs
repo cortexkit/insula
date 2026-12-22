@@ -35,6 +35,12 @@
 //!     Reliable counters win only when more exhausted and describing the same
 //!     duration and reset (within two seconds, inclusive). Optional malformed
 //!     pools are skipped without discarding usable counters or sibling pools.
+//!   - Kimi Code's part of the monthly total comes from the source that supplied
+//!     the total: `limit_month_code` from the usage endpoint, or
+//!     `kimiCodeUsedRatio` from the web console (CodexBar v0.88.0
+//!     `KimiModels.swift` `KimiCreditBalance`, `KimiUsageSnapshot.swift`
+//!     `monthlyPool`). It is published as a share of what was used, so its
+//!     numbers differ from CodexBar's, which are percents of the whole limit.
 //!
 //! Window: primary, `window_minutes: Some(10080)` (weekly per CodexBar's
 //! `weekly:` naming), `resets_at`: RFC3339 passthrough when the reset field is
@@ -264,6 +270,10 @@ struct SubscriptionBalance {
     balance_type: Option<String>,
     #[serde(rename = "amountUsedRatio")]
     amount_used_ratio: Option<f64>,
+    /// Kept as a loose value so that an unreadable share cannot cost the
+    /// monthly window it describes.
+    #[serde(rename = "kimiCodeUsedRatio")]
+    kimi_code_used_ratio: Option<serde_json::Value>,
     #[serde(rename = "expireTime")]
     expire_time: Option<String>,
 }
@@ -454,12 +464,17 @@ fn resolved_ratio_window(
 /// Kimi's own CLI shows `limit_month_code` as the "code" part of the monthly
 /// row. A full slice never blocks calls by itself, so it must not become a
 /// window: a router would stop at it.
-fn monthly_breakdown(
-    total: &KimiRatioPool,
-    code: Option<&KimiRatioPool>,
+///
+/// Both arguments are used fractions of the same monthly limit and must come
+/// from one reply. The web console names the same slice `kimiCodeUsedRatio`; it
+/// is published under the usage endpoint's key so that a consumer reads one
+/// shape whichever source supplied the total.
+pub(crate) fn monthly_breakdown(
+    total: Option<f64>,
+    code: Option<f64>,
 ) -> Option<cortexkit_provider_usage::UsageBreakdown> {
-    let total = total.used_ratio.filter(|ratio| *ratio > 0.0)?;
-    let code = code?.used_ratio?;
+    let total = total.filter(|ratio| ratio.is_finite() && *ratio > 0.0)?;
+    let code = code.filter(|ratio| ratio.is_finite() && *ratio >= 0.0)?;
     Some(cortexkit_provider_usage::UsageBreakdown {
         as_of: None,
         window_started_at: None,
@@ -517,7 +532,10 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         let mut window = ratio_window(pool, None);
         // The wire key explicitly names a month, but states no duration in days.
         window.window_kind = Some(cortexkit_provider_usage::window_kind::MONTHLY.to_string());
-        window.breakdown = monthly_breakdown(pool, pools.monthly_code.as_ref());
+        window.breakdown = monthly_breakdown(
+            pool.used_ratio,
+            pools.monthly_code.as_ref().and_then(|code| code.used_ratio),
+        );
         crate::model::ExtraWindow {
             id: Some("kimi-monthly".to_string()),
             title: Some("Total usage".to_string()),
@@ -574,7 +592,11 @@ fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
                         id: Some("kimi-monthly".to_string()),
                         title: Some("Monthly".to_string()),
                         window: Some(RateWindow {
-                            window_kind: None,
+                            // The same monthly total the usage endpoint names
+                            // `limit_month_total`; no length in days is stated.
+                            window_kind: Some(
+                                cortexkit_provider_usage::window_kind::MONTHLY.to_string(),
+                            ),
                             used_percent: round_2dp(used_percent),
                             raw_used_percent: None,
                             resets_at,
@@ -582,7 +604,13 @@ fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
                             used_count: None,
                             total_count: None,
                             regeneration: None,
-                            breakdown: None,
+                            breakdown: monthly_breakdown(
+                                Some(ratio),
+                                balance
+                                    .kimi_code_used_ratio
+                                    .as_ref()
+                                    .and_then(serde_json::Value::as_f64),
+                            ),
                             model_scope: Some(
                                 cortexkit_provider_usage::model_scope::ALL.to_string(),
                             ),
@@ -1477,6 +1505,86 @@ mod tests {
         assert_eq!(extras[1].id.as_deref(), Some("kimi-code-7d"));
     }
 
+    /// The one `kimi-monthly` window of a web console reply holding `balance`.
+    fn web_monthly(balance: &str) -> RateWindow {
+        let extras =
+            parse_subscription_extras(format!(r#"{{"subscriptionBalance":{balance}}}"#).as_bytes());
+        let ids: Vec<_> = extras
+            .iter()
+            .filter_map(|extra| extra.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["kimi-monthly"], "{balance}");
+        extras.into_iter().next().unwrap().window.unwrap()
+    }
+
+    #[test]
+    fn the_web_monthly_window_names_its_period() {
+        let window = web_monthly(r#"{"amountUsedRatio":0.5761}"#);
+        assert_eq!(window.window_kind.as_deref(), Some("monthly"));
+        assert_eq!(window.window_minutes, None);
+    }
+
+    /// The ratios are those of CodexBar v0.88.0
+    /// `Tests/CodexBarTests/KimiMonthlyBreakdownTests.swift`, which states the
+    /// same reading once in each source's form.
+    #[test]
+    fn the_web_code_share_has_the_api_form_and_is_never_a_window() {
+        let web = web_monthly(
+            r#"{"feature":"FEATURE_OMNI","type":"SUBSCRIPTION","amountUsedRatio":0.5761,"kimiCodeUsedRatio":0.0426,"expireTime":"2026-10-22T00:00:00Z"}"#,
+        );
+        assert_eq!(web.used_percent, 57.61);
+        let breakdown = web.breakdown.expect("Kimi Code share");
+        assert_eq!(breakdown.rows.len(), 1);
+        assert_eq!(breakdown.rows[0].key, "limit_month_code");
+        // 0.0426 of the 0.5761 consumed, not 4.26% of the limit.
+        assert_eq!(breakdown.rows[0].share_percent, Some(7.39));
+
+        let api = normalize_usage(
+            br#"{"usages":{"limit_month_total":{"used_ratio":0.5761},"limit_month_code":{"used_ratio":0.0426}}}"#,
+        )
+        .unwrap()
+        .extra_rate_windows
+        .unwrap();
+        assert_eq!(api[0].window.as_ref().unwrap().breakdown, Some(breakdown));
+    }
+
+    /// A share that is missing, unreadable or impossible, or a total with
+    /// nothing used, publishes no split and still publishes the window.
+    #[test]
+    fn an_unusable_web_code_share_leaves_the_monthly_window_alone() {
+        for (balance, used_percent) in [
+            (r#"{"amountUsedRatio":0.5}"#, 50.0),
+            (r#"{"amountUsedRatio":0.5,"kimiCodeUsedRatio":null}"#, 50.0),
+            (r#"{"amountUsedRatio":0.5,"kimiCodeUsedRatio":"x"}"#, 50.0),
+            (r#"{"amountUsedRatio":0.5,"kimiCodeUsedRatio":-0.1}"#, 50.0),
+            (r#"{"amountUsedRatio":0,"kimiCodeUsedRatio":0}"#, 0.0),
+        ] {
+            let window = web_monthly(balance);
+            assert_eq!(window.used_percent, used_percent, "{balance}");
+            assert_eq!(window.breakdown, None, "{balance}");
+        }
+    }
+
+    /// The two sources can read the pool at different moments, so a web share
+    /// must not be joined to a total the usage endpoint supplied. CodexBar
+    /// v0.88.0 tests the same case in `KimiMonthlyBreakdownTests.swift`.
+    #[test]
+    fn the_api_monthly_total_never_borrows_the_web_code_share() {
+        let mut usage =
+            normalize_usage(br#"{"usages":{"limit_month_total":{"used_ratio":0.42}}}"#).unwrap();
+        merge_extras(
+            &mut usage,
+            parse_subscription_extras(
+                br#"{"subscriptionBalance":{"amountUsedRatio":0.5761,"kimiCodeUsedRatio":0.0426}}"#,
+            ),
+        );
+        let extras = usage.extra_rate_windows.unwrap();
+        assert_eq!(extras.len(), 1);
+        let window = extras[0].window.as_ref().unwrap();
+        assert_eq!(window.used_percent, 42.0);
+        assert_eq!(window.breakdown, None);
+    }
+
     #[test]
     fn normalizes_with_number_numerics_and_reset_at() {
         // `resetAt` is the second-priority field per CodexBar's reset fallbacks.
@@ -1586,6 +1694,9 @@ mod tests {
         let monthly = extras[0].window.as_ref().expect("monthly window");
         assert_eq!(monthly.used_percent, 19.15);
         assert_eq!(monthly.resets_at.as_deref(), Some("2026-08-23T18:08:35Z"));
+        // This account used the monthly pool through Kimi Code alone.
+        let rows = &monthly.breakdown.as_ref().expect("Kimi Code share").rows;
+        assert_eq!(rows[0].share_percent, Some(100.0));
 
         let code_7d = extras[1].window.as_ref().expect("7d window");
         assert_eq!(code_7d.used_percent, 16.21);

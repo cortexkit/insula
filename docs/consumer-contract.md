@@ -1153,6 +1153,16 @@ unchanged and do not carry `modelScope`.
   Any other reply, a trial, a reset already past, or a failed read publishes
   the monthly window exactly as before, and never changes the entry's error
   class.
+- **`kimi-for-coding`** and **`kimi`** publish the membership's monthly total as
+  the named extra `kimi-monthly`, with `windowKind: "monthly"` and no
+  `windowMinutes`, whether an API key or a web session supplied it. For
+  `kimi-for-coding`, the API key's reading wins when both have one.
+  **A missing `kimi-monthly` means the monthly total is unknown, not free.** With
+  only an API key, Kimi can leave the monthly total out of its reply while it
+  refuses calls because that limit is reached, so the five-hour and weekly
+  windows can show room that is not usable. A `cookie:kimi.com` deposit can
+  supply the total; when that optional request fails, the total is missing again
+  and the entry carries no error.
 - **`vercel-budget`** publishes one `primary` window for the user's personal AI
   Gateway budget, including a cumulative budget with no reset, length or kind;
   see [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
@@ -1174,20 +1184,28 @@ unchanged and do not carry `modelScope`.
 `a_monthly_window_beside_the_rolling_windows_is_an_extra`,
 `an_x_subscription_account_publishes_the_weekly_pool_as_primary`,
 `an_account_without_the_unified_flag_keeps_its_monthly_window_byte_for_byte`,
-`unified_readings_that_are_not_a_current_paid_pool_are_ignored`.
+`unified_readings_that_are_not_a_current_paid_pool_are_ignored`,
+`the_web_monthly_window_names_its_period`,
+`normalizes_subscription_stats_into_two_extra_windows`,
+`monthly_ratio_pool_decodes_upstream_fixture`,
+`web_enrichment_cannot_duplicate_or_replace_coding_monthly_pool`,
+`no_usages_retains_complete_legacy_fixture`.
 
 <a id="breakdown-who-consumed-a-window"></a>
 
 ### 6.5 `breakdown`: who consumed a window
 
-`breakdown` is optional on every window. Two windows carry it today:
+`breakdown` is optional on every window. These windows carry it today:
 
 - `claude`'s weekly all-models window (`secondary`, `windowMinutes: 10080`),
   read from `seven_day_breakdown` on Anthropic's `/api/oauth/usage`.
-- `kimi-for-coding`'s monthly total (`kimi-monthly`), with one row,
-  `limit_month_code`: the part Kimi Code used. The rest was used by other
+- the monthly total (`kimi-monthly`) of `kimi-for-coding` and `kimi`, with one
+  row, `limit_month_code`: the part Kimi Code used. The rest was used by other
   benefits of the same Kimi membership, so this row alone does not sum to 100.
-  It is not a limit of its own.
+  It is not a limit of its own. The row has the same key and meaning whether the
+  total came from the API key's reply (`limit_month_code`) or from a kimi.com web
+  session (`kimiCodeUsedRatio`), and always comes from the reply that supplied
+  the total.
 
 The Claude form:
 
@@ -1222,7 +1240,13 @@ The Claude form:
   your own traffic.
 
 **Proven by:** `a_breakdown_row_without_a_percent_publishes_no_share_not_zero`,
-`a_malformed_breakdown_publishes_no_split_and_leaves_the_windows_alone`.
+`a_malformed_breakdown_publishes_no_split_and_leaves_the_windows_alone`,
+`the_code_part_of_the_monthly_total_is_a_breakdown_and_never_a_window`,
+`the_web_code_share_has_the_api_form_and_is_never_a_window`,
+`an_unusable_web_code_share_leaves_the_monthly_window_alone`,
+`the_api_monthly_total_never_borrows_the_web_code_share`,
+`the_membership_code_share_is_a_breakdown_and_never_a_window`,
+`an_unusable_membership_code_share_leaves_the_monthly_window_alone`.
 
 <a id="100-used-does-not-mean-requests-are-being-refused"></a>
 
