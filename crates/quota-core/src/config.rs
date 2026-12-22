@@ -758,4 +758,17 @@ mod tests {
         assert_eq!(parses.load(Ordering::SeqCst), 2);
         assert_eq!(reloader.live().codex().auto_use_resets, 7200);
     }
+
+    #[test]
+    fn a_failed_managed_view_resets_all_providers_to_defaults() {
+        let live = LiveQuotaConfig::daemon_managed();
+        let good = parse(
+            r#"{"codex":{"auto_use_resets":3600},"muse":{"team_id":"team"},"litellm":{"base_url":"https://proxy.example"}}"#,
+        );
+        live.apply_managed(Ok(good.clone()));
+        assert_eq!(live.current(), good);
+
+        live.apply_managed(Err("test refusal".into()));
+        assert_eq!(live.current(), QuotaConfig::default());
+    }
 }

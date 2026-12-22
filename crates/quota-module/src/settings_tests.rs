@@ -564,3 +564,166 @@ async fn health_reports_daemon_and_file_sources() {
     let mut legacy = Wire::start(false, &home.file).await;
     assert_eq!(legacy.health().await["source"], "file");
 }
+
+#[test]
+fn migration_without_a_legacy_file_is_a_no_op() {
+    let home = ConfigHome::new();
+    settings_file::migrate(&home.file).unwrap();
+    assert!(!home.file.exists());
+    assert!(!home.backup.exists());
+}
+
+#[test]
+fn migration_refuses_an_existing_archive_without_changing_either_copy() {
+    let home = ConfigHome::new();
+    fs::write(&home.old, b"// legacy\n{}").unwrap();
+    fs::write(&home.backup, b"// archive\n{}").unwrap();
+    let error = settings_file::migrate(&home.file).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&home.old).unwrap(), b"// legacy\n{}");
+    assert_eq!(fs::read(&home.backup).unwrap(), b"// archive\n{}");
+    assert!(!home.file.exists());
+}
+
+#[tokio::test]
+async fn the_file_poller_applies_an_edit_to_the_live_settings() {
+    let home = ConfigHome::new();
+    fs::write(&home.file, br#"{"muse":{"team_id":"old"}}"#).unwrap();
+    let (live, reloader) = load_quota_config_file(&home.file);
+    assert_eq!(live.muse().team_id.as_deref(), Some("old"));
+    fs::write(&home.file, br#"{"muse":{"team_id":"new"}}"#).unwrap();
+
+    let cancel = CancellationToken::new();
+    let reload = spawn_config_reloader(Some(reloader), cancel.clone()).unwrap();
+    let _cancel_on_exit = cancel.clone().drop_guard();
+    let updated = timeout(CONFIG_RELOAD_INTERVAL * 2, async {
+        while live.muse().team_id.as_deref() != Some("new") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    reload.await.unwrap();
+    updated.expect("file edit must reach the existing live config handle");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_get_disarms_and_reports_a_timeout() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let active = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(active), None),
+    )
+    .await;
+    let good = wire.health().await;
+    assert_eq!(good["codexResetsArmed"], true);
+
+    let _unanswered = wire.get_after_hint(2).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let timed_out = wire.health().await;
+    assert_eq!(timed_out["codexResetsArmed"], false);
+    assert_eq!(timed_out["loadedAt"], good["loadedAt"]);
+    assert_eq!(timed_out["lastError"], "config.get: request timed out");
+}
+
+async fn assert_settings_reject_route(channel: u16, epoch: u32) {
+    let (writer, mut sent) = mpsc::channel(4);
+    let live = LiveQuotaConfig::daemon_managed();
+    let mut delivery = managed_settings::Delivery::new(MODULE, live, PROTOCOL_VERSION);
+    delivery.declare("fixture.jsonc", &writer).await.unwrap();
+    let declaration = sent.try_recv().unwrap();
+    let deadline = delivery.deadline().unwrap();
+
+    let mut reply = Frame::build(
+        FrameType::Response,
+        control_flags(),
+        0,
+        0,
+        declaration.header.corr,
+        serde_json::to_vec(&ConfigDeclareReply::new()).unwrap(),
+    )
+    .unwrap();
+    reply.header.channel = channel;
+    reply.header.epoch = epoch;
+    assert!(!delivery.handle(&reply, &writer).await.unwrap());
+    assert_eq!(delivery.deadline(), Some(deadline));
+    assert!(matches!(
+        sent.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn settings_reject_replies_on_a_nonzero_channel() {
+    assert_settings_reject_route(1, 0).await;
+}
+
+#[tokio::test]
+async fn settings_reject_replies_on_a_nonzero_epoch() {
+    assert_settings_reject_route(0, 1).await;
+}
+
+#[tokio::test]
+async fn a_reply_with_the_wrong_correlation_leaves_the_get_outstanding() {
+    let (writer, mut sent) = mpsc::channel(4);
+    let live = LiveQuotaConfig::daemon_managed();
+    let mut delivery = managed_settings::Delivery::new(MODULE, live.clone(), PROTOCOL_VERSION);
+    delivery.declare("fixture.jsonc", &writer).await.unwrap();
+    let declare = sent.try_recv().unwrap();
+    let reply =
+        |corr, body| Frame::build(FrameType::Response, control_flags(), 0, 0, corr, body).unwrap();
+    let declared = reply(
+        declare.header.corr,
+        serde_json::to_vec(&ConfigDeclareReply::new()).unwrap(),
+    );
+    assert!(delivery.handle(&declared, &writer).await.unwrap());
+    let get = sent.try_recv().unwrap();
+    let deadline = delivery.deadline().unwrap();
+    let before = live.status();
+
+    let stale_view = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    let stale = reply(
+        declare.header.corr,
+        serde_json::to_vec(&ConfigGetReply::new(Some(stale_view), None)).unwrap(),
+    );
+    delivery.handle(&stale, &writer).await.unwrap();
+    assert_eq!(delivery.deadline(), Some(deadline));
+    assert_eq!(live.status(), before);
+
+    let active = view(1, None, json!({}));
+    let matched = reply(
+        get.header.corr,
+        serde_json::to_vec(&ConfigGetReply::new(Some(active), None)).unwrap(),
+    );
+    assert!(delivery.handle(&matched, &writer).await.unwrap());
+    assert!(delivery.deadline().is_none());
+    assert!(live.status().loaded_at.is_some());
+}
+
+#[tokio::test]
+async fn config_review_without_config_gate_keeps_the_file_path() {
+    let home = ConfigHome::new();
+    fs::write(&home.file, br#"{"muse":{"team_id":"fixture"}}"#).unwrap();
+    let ack: ModuleHelloAckBody = serde_json::from_value(json!({
+        "negotiated_ver": PROTOCOL_VERSION,
+        "subc_ops": [],
+        "subc_capabilities": [CONFIG_REVIEW_OP],
+    }))
+    .unwrap();
+    let (writer, mut sent) = mpsc::channel(4);
+    let (live, reloader, delivery) = start_quota_settings(&ack, MODULE, Some(&home.file), &writer)
+        .await
+        .unwrap();
+    assert_eq!(live.status().source, ConfigSource::File);
+    assert_eq!(live.muse().team_id.as_deref(), Some("fixture"));
+    assert!(reloader.is_some());
+    assert!(delivery.is_none());
+    assert!(matches!(
+        sent.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
