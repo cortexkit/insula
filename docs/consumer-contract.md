@@ -1679,7 +1679,9 @@ git diff cortexkit-provider-usage-v<yours>..cortexkit-provider-usage-v<latest> \
 
 - `spend` **absent**: nothing to report about pools, either because the
   provider has none or because the pool fetch failed. Silence.
-- `spend: []`: the provider was asked and reports none. A statement.
+- `spend: []`: the provider was asked and reports none. A statement, except
+  that a `codex` workspace row may still lack its credit limit
+  ([7.9](#codex-the-workspace-credit-limit-as-the-individual_limit-pool)).
 - **A pool with no `remaining`**: the pool exists and the provider did not say
   how much is in it; its `basis` is `unstated`. Read it as "credits exist,
   amount unknown", never as zero. `codex` publishes this shape for an account
@@ -1765,8 +1767,28 @@ and beside any `credits` pool:
   floats with up to 14 places of noise, so a longer fraction is cut toward a
   floor: `remaining` is never overstated. A negative amount smaller than one
   minor unit floors to `minor: -1`, not zero.
-- **No pool means no limit**: the account has none (`individual_limit: null`)
-  or sends no `spend_control`. Clear a remembered budget only then.
+- **A workspace seat whose usage reply states no limit** (`spend_control` is
+  present without one, and the plan isn't a personal one) is asked about
+  separately: `GET /backend-api/accounts/{id}/spend-controls/current-user/monthly-usage`,
+  at most once every 15 minutes per account and person. The answer appears on
+  the next poll as this same pool, with two differences: `basis` is `derived`,
+  because the provider states the limit and the amount used but not what is
+  left, and there is no `resetsAt`, because it states no reset. The amount used
+  is rounded up at nine decimal places and an overspent limit has `remaining`
+  zero, so what is left is never overstated. A failed request changes nothing
+  else in the row, and the last readable limit stays until a later answer
+  replaces it.
+- **What a missing pool means** depends on the plan:
+  - On a personal plan (`guest`, `free`, `go`, `plus`, `pro`, `prolite`, `pro_lite`), no
+    pool means no limit, and a remembered budget can be cleared. The same holds
+    for a workspace plan whose usage reply states a readable limit: the pool is
+    there for as long as the limit is.
+  - On a workspace plan whose usage reply states no readable limit, a missing
+    pool means either that the seat has no limit, or that the limit hasn't been
+    read yet (the first poll after a restart) or couldn't be. The row doesn't
+    say which, even after a readable answer has said "no limit". Don't clear a
+    remembered budget on a missing pool alone.
+- **Use without a limit isn't published.** It is spend, not capacity.
 - **A limit that is stated but can't be read** (a field missing or not a plain
   decimal) never drops the pool. It republishes the account's last readable
   pool, or, with nothing remembered (a first reading, or after a restart), a
@@ -1777,7 +1799,13 @@ and beside any `credits` pool:
 `a_reached_limit_marks_the_pool_unspendable`,
 `an_unreadable_reset_publishes_the_pool_without_one`,
 `an_over_long_wham_fraction_publishes_the_limit_floored`,
-`an_unreadable_first_budget_publishes_an_unstated_pool`.
+`an_unreadable_first_budget_publishes_an_unstated_pool`,
+`only_a_workspace_reply_without_a_usable_limit_asks_for_the_monthly_one`,
+`a_capped_seat_publishes_its_limit_from_one_request`,
+`what_is_left_is_never_overstated`,
+`a_seat_is_asked_about_at_most_once_in_fifteen_minutes`,
+`the_last_readable_limit_stays_until_a_reply_says_there_is_none`,
+`a_refused_monthly_request_changes_nothing_and_is_not_reported_to_the_vault`.
 
 <a id="jetbrains-the-purchased-top-up-as-the-topupquota-pool"></a>
 
