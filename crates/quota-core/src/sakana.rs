@@ -597,8 +597,11 @@ impl SakanaProvider {
             .map_err(|error| match error {
                 // The numeric status is kept because the vault report depends
                 // on it. The refusal text is replaced: it is never published.
-                FetchError::ProviderStatus(status @ (401 | 403), _) => {
-                    FetchError::ProviderStatus(status, "Sakana refused the API key".to_string())
+                FetchError::ProviderStatus(401, _) => {
+                    FetchError::ProviderStatus(401, "Sakana refused the API key".to_string())
+                }
+                FetchError::ProviderStatus(403, _) => {
+                    FetchError::ProviderStatus(403, "Sakana refused the API key".to_string())
                 }
                 FetchError::ProviderStatus(status, _) => {
                     FetchError::Upstream(format!("Sakana usage API returned HTTP {status}"))
