@@ -326,11 +326,15 @@ fn overage_pool(
     let spend_limit_reached = extra_usage
         .and_then(|value| serde_json::from_value::<ExtraUsage>(value).ok())
         .and_then(|extra| extra.spend_limit_reached);
-    // Read from the provider's own switches, never from `remaining`: a pool with
-    // money left can still be switched off. When either switch is missing the
-    // answer is left unstated rather than guessed.
+    // Any one sign that overage is closed is enough. A used-up limit is such a
+    // sign because `spend_limit_reached` can stay false after the limit is used
+    // up, while Claude already refuses paid requests. Money left never opens the
+    // pool: it can still be switched off, so without both switches the answer is
+    // left unstated rather than guessed.
+    let closed = spend.enabled == Some(false) || spend_limit_reached == Some(true) || used >= limit;
     let spendable = match (spend.enabled, spend_limit_reached) {
-        (Some(enabled), Some(reached)) => Some(enabled && !reached),
+        _ if closed => Some(false),
+        (Some(_), Some(_)) => Some(true),
         _ => None,
     };
     Ok(Some(Pool {
@@ -3243,6 +3247,32 @@ mod tests {
         let extra_usage = CAPTURED_EXTRA_USAGE.replace(r#""spend_limit_reached":false,"#, "");
         let pool = pool_beside_windows(&overage_body(&extra_usage, Some(CAPTURED_SPEND))).unwrap();
         assert_eq!(pool.spendable, None);
+    }
+
+    #[test]
+    fn a_used_up_overage_limit_is_not_spendable_whatever_the_switches_say() {
+        let unstated = CAPTURED_EXTRA_USAGE.replace(r#""spend_limit_reached":false,"#, "");
+        for (used, spendable) in [
+            (9_999, Some(true)),
+            (10_000, Some(false)),
+            (12_500, Some(false)),
+        ] {
+            let spend = CAPTURED_SPEND.replace(
+                r#""used":{"amount_minor":1277"#,
+                &format!(r#""used":{{"amount_minor":{used}"#),
+            );
+            assert_ne!(spend, CAPTURED_SPEND);
+            let pool =
+                pool_beside_windows(&overage_body(CAPTURED_EXTRA_USAGE, Some(&spend))).unwrap();
+            assert_eq!(pool.spendable, spendable, "used {used}");
+            // Without the switch, only the closed case can be told.
+            let pool = pool_beside_windows(&overage_body(&unstated, Some(&spend))).unwrap();
+            assert_eq!(
+                pool.spendable,
+                spendable.filter(|open| !open),
+                "used {used}"
+            );
+        }
     }
 
     #[test]

@@ -1643,7 +1643,9 @@ which makes a per-pool remainder underivable.
 ### 7.4 `spendable`, and what absence means
 
 `spendable` is read from the provider, never inferred from `remaining > 0`: a
-pool can be non-empty and closed. When it is absent the provider did not say:
+pool can be non-empty and closed. The reverse is allowed: for Claude's extra
+usage, a used-up limit makes it `false`. When it is absent the provider did not
+say:
 
 | Reader | Treat absent as | Why |
 | --- | --- | --- |
@@ -1723,9 +1725,11 @@ windows and bills the overage, published as one pool beside the windows:
 - `total` is the stated overage limit; `remaining` is that limit minus the
   overage used, never below zero. `basis: derived`, because the provider states
   a limit and a usage figure, not a remainder.
-- `spendable: true` means overage is switched on **and** has not reached its
-  limit; `false` means one of the two stopped it, which can happen while
-  `remaining` is above zero. Absent when the provider did not state both.
+- `spendable: true` means overage is switched on, Claude doesn't report the
+  limit as reached, **and** the overage used is below it. `false` means one of
+  the three stopped it, which can happen while `remaining` is above zero. The
+  amounts count because Claude can keep reporting an open limit after it is used
+  up. Absent when none of them closes it and a switch is not stated.
 - `funding: unknown` here means post-paid: billed after use. Spending it costs
   money, which is what the conservative reading of `unknown` already assumes.
 - No reset: the provider states no period.
@@ -1734,7 +1738,8 @@ windows and bills the overage, published as one pool beside the windows:
   or scales. The windows are published as usual.
 
 **Proven by:** `captured_overage_account_publishes_one_extra_usage_pool`,
-`disabled_overage_is_not_spendable`.
+`disabled_overage_is_not_spendable`,
+`a_used_up_overage_limit_is_not_spendable_whatever_the_switches_say`.
 
 <a id="codex-the-workspace-credit-limit-as-the-individual_limit-pool"></a>
 
