@@ -37,6 +37,10 @@ person, and it still answers a repeated request without a new reset. A missing
 or empty journal is what's unsafe, because an older version can then take over
 an old journal from an earlier location, with a reset that never finished.
 
+Before you go back to a version without `claude.auto_use_resets`, remove that
+setting from the managed settings. An older version refuses settings with a key
+that it does not know, and then uses its defaults.
+
 ## Verify
 
 ```sh
@@ -136,15 +140,39 @@ original scheduled reset. An invalid value (anything other than a nonnegative
 integer) disables the exception and is reported as a config error without
 changing `auto_use_resets`.
 
-Redemption spends real Codex credit; see [`SECURITY.md`](../SECURITY.md) and
+Claude saved resets have a setting of their own:
+
+```jsonc
+{
+  "claude": {
+    // Seconds before a Claude saved reset ends at which insula may use it.
+    // 0 (the default) never uses one. Clamped to 30 days.
+    "auto_use_resets": 86400
+  }
+}
+```
+
+It is off by default. When it is on, insula uses a saved reset that would
+otherwise end unused. It does so only when Claude says that the reset can be
+used now and the limit it restores is at least 1% used. The account does not
+have to be at its limit. At most one reset is used per account in 30 minutes,
+and a manual use counts too. `usedPercent` is never changed. insula checks after
+each Claude poll. Two polls can be 15 minutes apart, so set at least an hour
+(`3600`). The value must be a whole number of seconds. Managed settings refuse
+anything else, and in the file of an older daemon anything else means `0`. When
+a reset that ends soon is not used, the log
+[says why](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).
+
+Each use spends one of the account's Claude saved resets. Codex redemption
+spends real Codex credit; see [`SECURITY.md`](../SECURITY.md) and
 [`consumer-contract.md`](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).
 Arm one host per account: the redemption journal is per host, so two hosts
-armed for the same Codex account do not coordinate.
+armed for the same Codex or Claude account do not coordinate.
 
 ## Remove
 
 Delete the `insula` entry from `subc.jsonc` (or set `"enabled": false`) and
 restart the daemon. insula leaves one file behind:
-`$XDG_STATE_HOME/cortexkit/insula/redemptions.json`, the Codex redemption
+`$XDG_STATE_HOME/cortexkit/insula/redemptions.json`, the redemption
 journal. Keep it if the module may be reinstalled: a pending redemption in it
 is what stops a reinstalled module from spending the same credit twice.

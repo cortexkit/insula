@@ -1335,8 +1335,53 @@ relaxation is applied at read time and only to a fresh, healthy entry.
   out or the conditions stop holding. That is a correct reading.
 
 Claude also publishes a `savedResets` inventory. This module spends a Claude
-saved reset only when a caller asks through `usage.use_saved_reset`, never
-automatically, and Claude windows are never relaxed.
+saved reset when a caller asks through `usage.use_saved_reset`. When
+[`claude.auto_use_resets`](installing.md#configuration) is above zero (it is off
+by default), it also spends one that ends within that many seconds. Claude must
+say that the reset can be used now, and a window that it restores must be at
+least 1% used:
+
+- `session`: the 5-hour window;
+- `weekly`: the weekly window for all models;
+- `full`: either of these two;
+- `model_weekly`: a weekly window of one model (`extraRateWindows`).
+
+If several resets meet these conditions, the one that Claude names as its next
+reset is used first. If Claude names none, the one that ends first is used. If
+Claude names one that does not meet the conditions, nothing is sent. A reset in
+its last 60 seconds is not used, because the request could arrive too late.
+
+Anything unknown means that nothing is used: an end time that cannot be read, a
+missing `usable_now`, settings that cannot be read or applied, or an organization
+that cannot be determined.
+
+An earlier request comes first. If Claude has not decided it, it is repeated
+under its own id and grant, unless Claude still lists that grant in a form that
+cannot be read. If Claude declined it (`ineligible` or
+`unavailable`), it is repeated only for the same grant. For another grant it is
+marked abandoned and the new request starts. Either way at least 30 minutes pass
+between two requests.
+
+When a reset inside the time limit is not used, the log says why, once until the
+reason changes:
+`claude reset withheld for account_id=<id> reason=<code>: ...`. The codes are:
+
+| Code | Meaning |
+|---|---|
+| `window_not_used` | no window that the reset restores is at least 1% used |
+| `not_usable_now` | Claude does not say that the reset can be used now |
+| `not_next_grant` | Claude names another reset as the next one |
+| `spend_bound` | a request for this account was sent in the last 30 minutes |
+| `backoff` | the last automatic request failed; it waits until the cooldown that Claude stated ends, or for 30 minutes |
+| `pending` | an earlier request is not finished, and its own reset does not meet the conditions or cannot be read |
+| `already_answered` | Claude has already answered the request for this use |
+| `account_changed` | the credential now belongs to another account; tried again after 5 minutes |
+| `lookup_failed` | the credential or the organization could not be read; tried again after 5 minutes |
+| `journal_unusable` | the redemption journal could not be read or written |
+
+The account does not have to be at its limit. Both ways to spend share the
+30-minute bound and the journal. Claude windows are never relaxed: `usedPercent`
+is always what Claude reported.
 
 **Proven by:** `relaxation_is_read_time_only_and_expires_at_the_freshness_horizon`,
 `degraded_slots_and_other_providers_never_relax`,
@@ -1345,7 +1390,24 @@ automatically, and Claude windows are never relaxed.
 `a_walled_account_withholds_when_sibling_is_stale_or_unaffirmed`,
 `account_wall_policy_live_reload_posts_once_with_a_roomy_sibling`,
 `the_expiry_trigger_still_spends_on_an_account_not_at_its_wall`,
-`redemption_journal_reuses_pending_id_after_restart`.
+`redemption_journal_reuses_pending_id_after_restart`,
+`an_expiring_weekly_grant_is_used_once_under_its_deterministic_id`,
+`of_two_qualifying_grants_the_one_named_next_is_used_first`,
+`nothing_is_sent_while_the_grant_named_next_does_not_qualify`,
+`automatic_use_is_off_by_default_and_at_zero`,
+`the_time_window_opens_at_the_setting_and_not_before`,
+`the_time_window_closes_sixty_seconds_before_the_end`,
+`the_time_window_includes_the_setting_and_excludes_sixty_seconds`,
+`a_pending_request_whose_grant_is_unreadable_is_not_repeated`,
+`a_failed_lookup_is_tried_again_after_five_minutes`,
+`no_spend_when_the_end_time_is_unreadable`,
+`no_spend_when_usable_now_is_missing`,
+`no_spend_when_the_settings_cannot_be_read_or_applied`,
+`no_spend_when_the_organization_cannot_be_determined`,
+`a_declined_request_is_not_repeated_for_a_different_grant`,
+`a_declined_request_for_the_same_grant_is_repeated_once_in_30_minutes`,
+`a_manual_and_an_automatic_use_block_each_other_for_30_minutes`,
+`the_published_reading_is_the_same_with_the_setting_on_and_off`.
 
 <a id="an-exhausted-window-may-carry-no-reset-at-all"></a>
 
@@ -2741,8 +2803,10 @@ fixture-verified only.
 provider says what each credit restores, `kinds`. Credits are granted to one
 account, never to a provider. Codex credits can be redeemed by this module
 automatically ([6.6](#usedpercent-can-be-lower-than-what-the-provider-reported))
-and on request; Claude credits only on request, through
-[`usage.use_saved_reset`](#usageuse_saved_reset-explicit-phone-redemption).
+and on request, through
+[`usage.use_saved_reset`](#usageuse_saved_reset-explicit-phone-redemption). The
+same is true of Claude credits, which are used automatically only shortly before
+they end.
 Claude's inventory counts unpaused, started, unexpired grants with resets left
 on an eligible account (paused, future, expired and ineligible grants are
 excluded); a grant Claude marks not usable right now still counts. A credit
@@ -3208,7 +3272,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults with automatic resets off until a usable view applies, and again if a delivery or fetch is refused. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
+| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults with automatic resets off until a usable view applies, and again if a delivery or fetch is refused. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |

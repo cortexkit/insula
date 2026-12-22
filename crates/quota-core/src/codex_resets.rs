@@ -40,6 +40,8 @@ pub const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// behaves exactly as it did before siblings were considered.
 pub const SIBLING_HEADROOM_HORIZON: Duration = Duration::from_secs(10 * 60);
 pub const CREDIT_SAFETY_MARGIN_SECS: i64 = 60;
+/// A window used by less than this is not worth a saved reset.
+pub(crate) const USED_FLOOR_PERCENT: f64 = 1.0;
 pub const PENDING_OLD_AFTER_SECS: i64 = 24 * 60 * 60;
 pub const SPEND_BOUND_SECS: i64 = 30 * 60;
 pub const RESOLVED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
@@ -304,7 +306,9 @@ impl UsageFacts {
             })
             .max();
         Self {
-            any_used_floor: raw_percents.iter().any(|percent| *percent >= 1.0),
+            any_used_floor: raw_percents
+                .iter()
+                .any(|percent| *percent >= USED_FLOOR_PERCENT),
             at_wall,
             wall_clear: limit_reached == Some(false),
             limit_window_without_reset,
@@ -769,6 +773,23 @@ pub enum Reservation {
     /// too recently. Carries that redemption so the refusal can name it.
     ProviderFloor(RecentRedemption),
     NoAction,
+}
+
+/// What the journal allows an automatic Claude use to send; see
+/// [`ResetCoordinator::claude_spend_fence`].
+pub(crate) enum ClaudeSpendFence {
+    Open,
+    /// Inside the 30-minute bound of an earlier request.
+    Recent,
+    /// This request id already has its answer.
+    Answered,
+    /// An earlier request is not finished: Claude has not decided it, or it
+    /// declined this same grant. Only that request may be sent, under its own
+    /// id.
+    Unfinished {
+        request_id: String,
+        grant_id: String,
+    },
 }
 
 /// Filesystem-local redemption journal. Callers serialize load/modify/save
@@ -2234,6 +2255,9 @@ pub struct ResetCoordinator {
     /// account with no journal records, so a flag kept there would be lost and
     /// the line repeated every minute.
     announced: Mutex<HashMap<String, String>>,
+    /// How many redemptions came to the journal lock of their reservation.
+    #[cfg(test)]
+    reservations_reached: std::sync::atomic::AtomicUsize,
 }
 
 impl ResetCoordinator {
@@ -2252,7 +2276,27 @@ impl ResetCoordinator {
             headroom: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             announced: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            reservations_reached: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_journal(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.journal_io.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reservations_reached(&self) -> usize {
+        self.reservations_reached
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn lock_for_reservation(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.reservations_reached
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.journal_io.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Record `account_id`'s reading as of `at`: whether and until when it is
@@ -2615,6 +2659,61 @@ impl ResetCoordinator {
         }))
     }
 
+    /// Whether an automatic use of the Claude grant `grant_id` under
+    /// `request_id` may be sent now.
+    ///
+    /// It follows the reservation's rule: a request that Claude declined is
+    /// over once another grant is asked for, and any other unfinished request
+    /// comes first. The reservation would resume that one for a new id too, but
+    /// it then records the new id as answered by the old request. The automatic
+    /// ids are fixed per grant use, so that use would be lost. The caller
+    /// therefore repeats the old request under the old id.
+    pub(crate) fn claude_spend_fence(
+        &self,
+        account_id: &str,
+        request_id: &str,
+        grant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ClaudeSpendFence, JournalError> {
+        let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+        let records = self.journal.records()?;
+        let mut own = records
+            .iter()
+            .filter(|record| record.is_for(CLAUDE_PROVIDER, account_id));
+        for record in own.clone() {
+            // Whatever became of it, a request holds the bound.
+            if record.status != JournalStatus::Resolved
+                && inside_spend_bound(parse_record_latest_time(record)?, now)
+            {
+                return Ok(ClaudeSpendFence::Recent);
+            }
+        }
+        if recent_spend_bound_at(&records, CLAUDE_PROVIDER, account_id, now)?.is_some() {
+            return Ok(ClaudeSpendFence::Recent);
+        }
+        if own
+            .clone()
+            .any(|record| record.status != JournalStatus::Pending && record.answers(request_id))
+        {
+            return Ok(ClaudeSpendFence::Answered);
+        }
+        let pending = own.find(|record| record.status == JournalStatus::Pending);
+        Ok(match pending {
+            Some(RedemptionRecord {
+                claude_grant_id: Some(ClaudeGrantId(first)),
+                claude_declined,
+                redeem_request_id,
+                ..
+            }) if !claude_declined || first == grant_id => ClaudeSpendFence::Unfinished {
+                request_id: redeem_request_id.clone(),
+                grant_id: first.clone(),
+            },
+            // The reservation abandons a declined request for another grant, and
+            // one that names no grant.
+            _ => ClaudeSpendFence::Open,
+        })
+    }
+
     /// The journal lock is shared with automatic ticks, including when automatic
     /// spending is disabled. No provider policy can replace the durable fence.
     pub async fn use_saved_reset(
@@ -2688,20 +2787,82 @@ impl ResetCoordinator {
         F: FnOnce(String, Option<String>) -> Fut,
         Fut: std::future::Future<Output = Result<ConsumeOutcome, SavedResetError>>,
     {
+        let reserved = {
+            let _guard = self.lock_for_reservation();
+            self.reserve_attempt(provider, account_id, request_id, now, grant)
+        };
+        self.send_reserved(provider, account_id, now, reserved, post)
+            .await
+    }
+
+    /// [`Self::manual_redeem`] for an automatic use of a Claude reset:
+    /// `permitted` decides once more when the journal lock is held, because the
+    /// wait for that lock can take time too. `None` means that it was not
+    /// permitted, and then nothing is written or sent. `permitted` must not use
+    /// the journal.
+    pub(crate) async fn redeem_claude_if_permitted<F, Fut>(
+        &self,
+        account_id: &str,
+        request_id: &str,
+        now: DateTime<Utc>,
+        grant: Option<&str>,
+        permitted: impl FnOnce() -> bool,
+        post: F,
+    ) -> Option<SavedResetResult>
+    where
+        F: FnOnce(String, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<ConsumeOutcome, SavedResetError>>,
+    {
+        let reserved = {
+            let _guard = self.lock_for_reservation();
+            if !permitted() {
+                return None;
+            }
+            self.reserve_attempt(CLAUDE_PROVIDER, account_id, request_id, now, grant)
+        };
+        Some(
+            self.send_reserved(CLAUDE_PROVIDER, account_id, now, reserved, post)
+                .await,
+        )
+    }
+
+    /// Reserve a redemption and record its attempt. The caller holds
+    /// `journal_io`.
+    fn reserve_attempt(
+        &self,
+        provider: &str,
+        account_id: &str,
+        request_id: &str,
+        now: DateTime<Utc>,
+        grant: Option<&str>,
+    ) -> Result<ManualReservation, JournalError> {
+        self.journal
+            .reserve_manual_with_grant(provider, account_id, request_id, now, grant)
+            .and_then(|reservation| {
+                if let ManualReservation::Pending { request_id, .. } = &reservation {
+                    self.journal
+                        .record_attempt_for(provider, account_id, request_id, now)?;
+                }
+                Ok(reservation)
+            })
+    }
+
+    /// Run `post` for a reservation that needs it, and resolve the record or
+    /// note that Claude declined it.
+    async fn send_reserved<F, Fut>(
+        &self,
+        provider: &str,
+        account_id: &str,
+        now: DateTime<Utc>,
+        reserved: Result<ManualReservation, JournalError>,
+        post: F,
+    ) -> SavedResetResult
+    where
+        F: FnOnce(String, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<ConsumeOutcome, SavedResetError>>,
+    {
         let unavailable =
             |error: JournalError| SavedResetError::ProviderUnavailable(error.to_string());
-        let reserved = {
-            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
-            self.journal
-                .reserve_manual_with_grant(provider, account_id, request_id, now, grant)
-                .and_then(|reservation| {
-                    if let ManualReservation::Pending { request_id, .. } = &reservation {
-                        self.journal
-                            .record_attempt_for(provider, account_id, request_id, now)?;
-                    }
-                    Ok(reservation)
-                })
-        };
         let (provider_request_id, selector) = match reserved {
             Ok(ManualReservation::Resolved(outcome, resolved_at)) => {
                 return SavedResetResult {

@@ -1307,6 +1307,8 @@ fn health_report(
             "codexAutoUseResetsSecs": status.config.codex.auto_use_resets,
             "codexRedeemOnAccountWallMinResetSecs": status.config.codex.account_wall_min_reset_secs(),
             "codexResetsArmed": status.config.codex.is_enabled(),
+            "claudeAutoUseResetsSecs": status.config.claude.auto_use_resets,
+            "claudeResetsArmed": status.config.claude.is_enabled(),
             "source": match status.source {
                 ConfigSource::Daemon => "daemon",
                 ConfigSource::File => "file",
@@ -3833,6 +3835,37 @@ mod tests {
         assert_eq!(disarmed["codexResetsArmed"], false);
         assert_eq!(disarmed["lastError"], serde_json::Value::Null);
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn health_reports_the_live_claude_resets_setting() {
+        let path = temp_config_path("health-claude");
+        let quota_config = |live: &LiveQuotaConfig| {
+            let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+                &healthy_snapshot(),
+                &test_vault(),
+                &ServeCounters::default(),
+                &Default::default(),
+                Some(live),
+            ) else {
+                panic!("health_report must answer a HealthCheck");
+            };
+            metrics.unwrap()["quotaConfig"].clone()
+        };
+        std::fs::write(&path, r#"{ "claude": { "auto_use_resets": 86400 } }"#).unwrap();
+        let (live, mut reloader) = load_quota_config_file(&path);
+        let armed = quota_config(&live);
+        assert_eq!(armed["claudeAutoUseResetsSecs"], 86400);
+        assert_eq!(armed["claudeResetsArmed"], true);
+        assert_eq!(armed["codexResetsArmed"], false);
+
+        std::fs::write(&path, r#"{ "codex": { "auto_use_resets": 3600 } }"#).unwrap();
+        assert!(reloader.check().is_some());
+        let off = quota_config(&live);
+        assert_eq!(off["claudeAutoUseResetsSecs"], 0);
+        assert_eq!(off["claudeResetsArmed"], false);
+        assert_eq!(off["codexResetsArmed"], true);
         let _ = std::fs::remove_file(path);
     }
 

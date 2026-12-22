@@ -54,6 +54,10 @@ fn schema_document() -> Value {
                 "redeem_on_account_wall_min_reset_secs": leaf(seconds(), "Use a reset on a limited account",
                     "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled."),
             })),
+            "claude": object("Claude", "Claude saved reset policy", json!({
+                "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
+                    "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets."),
+            })),
             "muse": object("Meta Muse", "Meta team selection", json!({
                 "team_id": leaf(string(), "Team ID", "Select a team only when more than one Meta team matches."),
             })),
@@ -88,10 +92,12 @@ impl Invalid {
         // An undeclared key in a submitted document could itself be sensitive.
         match self.path.as_str() {
             "/codex"
+            | "/claude"
             | "/muse"
             | "/litellm"
             | "/codex/auto_use_resets"
             | "/codex/redeem_on_account_wall_min_reset_secs"
+            | "/claude/auto_use_resets"
             | "/muse/team_id"
             | "/litellm/base_url" => format!("{}: {}", self.path, self.reason),
             _ => self.reason.to_owned(),

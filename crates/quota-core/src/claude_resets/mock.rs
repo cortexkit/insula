@@ -1,6 +1,7 @@
 //! A local stand-in for Anthropic's usage, profile and redemption endpoints,
 //! and a vault serving one synthetic Claude credential. For tests only.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +60,10 @@ pub struct MockAnthropic {
     redeems: Arc<Mutex<Vec<String>>>,
     reply: Arc<Mutex<(u16, String)>>,
     usage: Arc<Mutex<String>>,
+    usage_by_bearer: Arc<Mutex<HashMap<String, String>>>,
+    redeem_gate: Arc<tokio::sync::Mutex<()>>,
+    profile_gate: Arc<tokio::sync::Mutex<()>>,
+    profile: Arc<Mutex<(u16, Option<Value>)>>,
     profiles: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -80,7 +85,15 @@ impl MockAnthropic {
         let redeems = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new((200, r#"{"result":"reset"}"#.to_string())));
         let usage = Arc::new(Mutex::new(usage));
+        let usage_by_bearer = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let redeem_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let profile_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let served_profile_gate = Arc::clone(&profile_gate);
+        let profile = Arc::new(Mutex::new((200, Some(json!(ORGANIZATION)))));
+        let served_profile = Arc::clone(&profile);
         let profiles = Arc::new(AtomicUsize::new(0));
+        let (served_by_bearer, served_gate) =
+            (Arc::clone(&usage_by_bearer), Arc::clone(&redeem_gate));
         let (served_redeems, served_reply, served_usage, served_profiles) = (
             Arc::clone(&redeems),
             Arc::clone(&reply),
@@ -95,7 +108,16 @@ impl MockAnthropic {
                 let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
                 let (status, body) = match (method, path) {
                     ("GET", "/api/oauth/usage?cedar_ember=1") => {
-                        (200, served_usage.lock().unwrap().clone())
+                        let own = served_by_bearer
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(bearer, _)| request.contains(bearer.as_str()))
+                            .map(|(_, usage)| usage.clone());
+                        (
+                            200,
+                            own.unwrap_or_else(|| served_usage.lock().unwrap().clone()),
+                        )
                     }
                     ("GET", "/api/oauth/profile") => {
                         served_profiles.fetch_add(1, Ordering::SeqCst);
@@ -117,15 +139,38 @@ impl MockAnthropic {
                     }
                     _ => (404, "{}".to_string()),
                 };
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} Mock\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
+                let (status, body) = if path == "/api/oauth/profile" {
+                    let (status, organization) = served_profile.lock().unwrap().clone();
+                    let mut profile: Value = serde_json::from_str(&body).unwrap();
+                    match organization {
+                        Some(uuid) => profile["organization"]["uuid"] = uuid,
+                        None => drop(profile.as_object_mut().unwrap().remove("organization")),
+                    }
+                    (status, profile.to_string())
+                } else {
+                    (status, body)
+                };
+                // Answered apart from the accept loop, so a held answer does
+                // not hold the other endpoints.
+                let gate = match (method, path) {
+                    ("POST", _) => Some(Arc::clone(&served_gate)),
+                    (_, "/api/oauth/profile") => Some(Arc::clone(&served_profile_gate)),
+                    _ => None,
+                };
+                tokio::spawn(async move {
+                    if let Some(gate) = gate {
+                        drop(gate.lock().await);
+                    }
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} Mock\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
                         )
-                        .as_bytes(),
-                    )
-                    .await;
+                        .await;
+                });
             }
         });
         Self {
@@ -133,6 +178,10 @@ impl MockAnthropic {
             redeems,
             reply,
             usage,
+            usage_by_bearer,
+            redeem_gate,
+            profile_gate,
+            profile,
             profiles,
             task,
         }
@@ -143,8 +192,37 @@ impl MockAnthropic {
         *self.reply.lock().unwrap() = (status, body.to_string());
     }
 
+    /// Answer the next profile requests with `status` and `organization` as the
+    /// login's organization uuid, or without an organization.
+    pub fn set_profile(&self, status: u16, organization: Option<Value>) {
+        *self.profile.lock().unwrap() = (status, organization);
+    }
+
     pub fn set_usage(&self, usage: String) {
         *self.usage.lock().unwrap() = usage;
+    }
+
+    /// Serve `usage` to requests carrying `bearer` instead of the shared body.
+    pub fn set_usage_for(&self, bearer: &str, usage: String) {
+        self.usage_by_bearer
+            .lock()
+            .unwrap()
+            .insert(bearer.to_string(), usage);
+    }
+
+    /// Leave redemption requests unanswered until the returned guard drops.
+    pub fn hold_redeems(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.redeem_gate)
+            .try_lock_owned()
+            .expect("no redemption is being answered")
+    }
+
+    /// Leave profile requests unanswered until the returned guard drops. A
+    /// held request already counts in [`Self::profile_reads`].
+    pub fn hold_profiles(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.profile_gate)
+            .try_lock_owned()
+            .expect("no profile is being answered")
     }
 
     /// Every redemption request received, as raw HTTP text.
@@ -163,25 +241,39 @@ impl MockAnthropic {
 pub struct MockSource {
     pub reports: Mutex<Vec<(u16, u64)>>,
     pub account_id: Option<String>,
+    /// Accounts for the next reads of [`CREDENTIAL_ID`], before `account_id`
+    /// applies again.
+    pub next_accounts: Mutex<Vec<&'static str>>,
+    /// A second login: its credential id, bearer and account.
+    pub other: Option<(&'static str, &'static str, &'static str)>,
 }
 
 #[async_trait]
 impl CredentialSource for MockSource {
     async fn get_scoped(
         &self,
-        _credential_id: &str,
+        credential_id: &str,
         _min_ttl_ms: u64,
     ) -> Result<VaultCredential, VaultGetError> {
+        let mut bearer = BEARER;
+        let mut account = self.account_id.as_deref().unwrap_or(ACCOUNT);
+        match self.other {
+            Some((id, other_bearer, other_account)) if id == credential_id => {
+                (bearer, account) = (other_bearer, other_account);
+            }
+            _ => {
+                let mut next = self.next_accounts.lock().unwrap();
+                if credential_id == CREDENTIAL_ID && !next.is_empty() {
+                    account = next.remove(0);
+                }
+            }
+        }
         Ok(VaultCredential {
             person_id: None,
-            payload: BEARER.as_bytes().to_vec(),
+            payload: bearer.as_bytes().to_vec(),
             expires_at_ms: None,
             record_version: RECORD_VERSION,
-            account_id: Some(
-                self.account_id
-                    .clone()
-                    .unwrap_or_else(|| ACCOUNT.to_string()),
-            ),
+            account_id: Some(account.to_string()),
             project_id: None,
             email: Some("claude@example.com".to_string()),
             org_name: None,

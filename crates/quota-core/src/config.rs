@@ -8,7 +8,8 @@
 //! A reload changes behaviour with no restart: the Codex provider reads
 //! `codex.auto_use_resets` from the handle on every tick, so once the reloader
 //! has applied an edit that sets it to 0, no later tick redeems, and once it
-//! applies one that sets it back, later ticks may. A file the reloader cannot
+//! applies one that sets it back, later ticks may. The Claude provider reads
+//! `claude.auto_use_resets` the same way after each poll. A file the reloader cannot
 //! read or parse suspends automatic resets, which spend real credit. Other
 //! settings keep their last good values. A missing file applies all defaults.
 
@@ -28,6 +29,7 @@ pub const MAX_AUTO_USE_RESETS_SECS: u64 = 30 * 24 * 60 * 60;
 #[serde(default)]
 pub struct QuotaConfig {
     pub codex: CodexConfig,
+    pub claude: ClaudeConfig,
     pub muse: MuseConfig,
     pub litellm: LiteLLMConfig,
 }
@@ -69,6 +71,36 @@ impl CodexConfig {
     }
 }
 
+/// Claude saved-reset policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    /// Seconds before a saved reset ends at which it may be used. Zero is off.
+    #[serde(default, deserialize_with = "deserialize_whole_auto_use_resets")]
+    pub auto_use_resets: u64,
+}
+
+impl ClaudeConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.auto_use_resets > 0
+    }
+
+    /// What a config log line adds after the Codex value. Empty while the
+    /// setting is and stays off, so those lines keep the text that other tools
+    /// read.
+    fn log_suffix(&self, previous: &Self) -> String {
+        let (now, before) = (self.auto_use_resets, previous.auto_use_resets);
+        let armed = armed_word(self.is_enabled());
+        if now != before {
+            format!("; claude.auto_use_resets {before} -> {now} ({armed})")
+        } else if now > 0 {
+            format!("; claude.auto_use_resets {now}s ({armed})")
+        } else {
+            String::new()
+        }
+    }
+}
+
 /// Keeps an invalid field distinguishable from an explicit zero for reload
 /// diagnostics. Both are off; neither can authorize a redemption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +135,23 @@ where
     Ok(seconds.unwrap_or_default().min(MAX_AUTO_USE_RESETS_SECS))
 }
 
-/// "armed" or "disarmed", the word every config log line uses for the Codex
+/// Whole non-negative seconds, or off. Unlike the Codex setting a fraction is
+/// not cut to a whole number: a value that is not understood spends nothing.
+fn deserialize_whole_auto_use_resets<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .unwrap_or_default()
+        .min(MAX_AUTO_USE_RESETS_SECS))
+}
+
+/// "armed" or "disarmed", the word every config log line uses for a
 /// reset policy, so an operator can grep one term for both directions.
-fn armed_word(codex: &CodexConfig) -> &'static str {
-    if codex.is_enabled() {
+fn armed_word(enabled: bool) -> &'static str {
+    if enabled {
         "armed"
     } else {
         "disarmed"
@@ -188,6 +233,11 @@ impl LiveQuotaConfig {
         self.read().config.codex.clone()
     }
 
+    /// The Claude saved-reset policy in force right now.
+    pub fn claude(&self) -> ClaudeConfig {
+        self.read().config.claude.clone()
+    }
+
     pub fn muse(&self) -> MuseConfig {
         self.read().config.muse.clone()
     }
@@ -226,10 +276,12 @@ impl LiveQuotaConfig {
     }
 
     /// An unreadable file cannot authorize spending. Keep unrelated settings.
-    fn record_error(&self, reason: &str) {
+    /// Returns the Claude policy this turned off.
+    fn record_error(&self, reason: &str) -> ClaudeConfig {
         let mut status = self.write();
         status.config.codex = CodexConfig::default();
         status.last_error = Some(reason.to_string());
+        std::mem::take(&mut status.config.claude)
     }
 }
 
@@ -354,6 +406,7 @@ impl ConfigReloader {
 
     fn adopt(&mut self, config: QuotaConfig, first: bool, missing: bool) -> Option<String> {
         let next = config.codex.clone();
+        let claude = config.claude.clone();
         let error = next
             .redeem_on_account_wall_min_reset_secs
             .0
@@ -361,11 +414,15 @@ impl ConfigReloader {
             .then(|| {
                 format!("{ACCOUNT_WALL_SETTING} must be a nonnegative integer; using 0 (off)")
             });
-        let previous = self.live.apply(config, Utc::now(), error.clone()).codex;
+        let replaced = self.live.apply(config, Utc::now(), error.clone());
+        let previous = replaced.codex;
+        let claude_change = claude.log_suffix(&replaced.claude);
         let recovered = std::mem::take(&mut self.reported_failure);
         let path = self.path.display();
         if let Some(error) = error {
-            return Some(format!("{LOG_TAG} warning: config {path}: {error}"));
+            return Some(format!(
+                "{LOG_TAG} warning: config {path}: {error}{claude_change}"
+            ));
         }
         let wall_min = next.account_wall_min_reset_secs();
         let wall_value = if wall_min > 0 {
@@ -374,9 +431,11 @@ impl ConfigReloader {
             String::new()
         };
         let value = format!(
-            "codex.auto_use_resets {}s ({}){wall_value}",
+            "codex.auto_use_resets {}s ({}){wall_value}{}",
             next.auto_use_resets,
-            armed_word(&next)
+            armed_word(next.is_enabled()),
+            // The whole policy in force, not a change to it.
+            claude.log_suffix(&claude)
         );
         if first {
             let origin = if missing {
@@ -389,7 +448,7 @@ impl ConfigReloader {
                  arm one host per account"
             ));
         }
-        if previous != next && !recovered {
+        if (previous != next || replaced.claude != claude) && !recovered {
             let previous_wall_min = previous.account_wall_min_reset_secs();
             let wall_change = if previous_wall_min != wall_min {
                 format!("; {ACCOUNT_WALL_SETTING} {previous_wall_min} -> {wall_min}")
@@ -402,10 +461,10 @@ impl ConfigReloader {
                 String::new()
             };
             return Some(format!(
-                "{LOG_TAG} config reloaded: codex.auto_use_resets {} -> {} ({}){wall_change}{removed}",
+                "{LOG_TAG} config reloaded: codex.auto_use_resets {} -> {} ({}){wall_change}{claude_change}{removed}",
                 previous.auto_use_resets,
                 next.auto_use_resets,
-                armed_word(&next)
+                armed_word(next.is_enabled())
             ));
         }
         if missing {
@@ -420,7 +479,7 @@ impl ConfigReloader {
     }
 
     fn keep_last_good(&mut self, reason: String, first: bool) -> Option<String> {
-        self.live.record_error(&reason);
+        let turned_off = self.live.record_error(&reason);
         if self.reported_failure {
             return None;
         }
@@ -433,8 +492,9 @@ impl ConfigReloader {
         };
         let line = format!(
             "{LOG_TAG} warning: config {} unreadable or malformed ({reason}); keeping other \
-             settings from {what}; codex.auto_use_resets 0s (disarmed)",
-            self.path.display()
+             settings from {what}; codex.auto_use_resets 0s (disarmed){}",
+            self.path.display(),
+            ClaudeConfig::default().log_suffix(&turned_off)
         );
         self.reported_failure = true;
         Some(line)
@@ -757,6 +817,91 @@ mod tests {
         assert!(reloader.check().is_some());
         assert_eq!(parses.load(Ordering::SeqCst), 2);
         assert_eq!(reloader.live().codex().auto_use_resets, 7200);
+    }
+
+    const CLAUDE_ARMED: &str = r#"{"claude":{"auto_use_resets":86400}}"#;
+
+    #[test]
+    fn claude_resets_setting_takes_whole_non_negative_seconds_only() {
+        for (value, seconds) in [
+            ("86400", 86_400),
+            ("0", 0),
+            ("-1", 0),
+            ("\"soon\"", 0),
+            ("null", 0),
+            ("90.5", 0),
+            ("1e30", 0),
+            ("999999999", 2_592_000),
+        ] {
+            let config = parse(&format!(r#"{{"claude":{{"auto_use_resets":{value}}}}}"#));
+            assert_eq!(config.claude.auto_use_resets, seconds, "{value}");
+            assert_eq!(config.codex, CodexConfig::default(), "{value}");
+        }
+        assert_eq!(parse("{}").claude.auto_use_resets, 0);
+        assert_eq!(parse(r#"{"claude":{}}"#).claude.auto_use_resets, 0);
+        assert_eq!(parse(ARMED_3600).claude.auto_use_resets, 0);
+    }
+
+    #[test]
+    fn claude_resets_setting_is_in_the_load_and_reload_lines_when_set_or_changed() {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-quota-config", "claude-lines");
+        let path = temp.path().join("ck-quota.jsonc");
+        let shown = path.display();
+        let both = r#"{"codex":{"auto_use_resets":3600},"claude":{"auto_use_resets":86400}}"#;
+        std::fs::write(&path, CLAUDE_ARMED).unwrap();
+        let (mut reloader, _) = counting_reloader(&path);
+        let mut line_after = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            reloader.check().unwrap_or_default()
+        };
+        assert_eq!(
+            line_after(CLAUDE_ARMED),
+            format!(
+                "[insula] config loaded from {shown}: codex.auto_use_resets 0s (disarmed); \
+                 claude.auto_use_resets 86400s (armed); edits apply without a restart; \
+                 arm one host per account"
+            )
+        );
+        assert_eq!(
+            line_after(both),
+            "[insula] config reloaded: codex.auto_use_resets 0 -> 3600 (armed); \
+             claude.auto_use_resets 86400s (armed)"
+        );
+        assert_eq!(
+            line_after(ARMED_3600),
+            "[insula] config reloaded: codex.auto_use_resets 3600 -> 3600 (armed); \
+             claude.auto_use_resets 86400 -> 0 (disarmed)"
+        );
+        // With no Claude setting before or after, the line is the old one.
+        assert_eq!(
+            line_after("{}"),
+            "[insula] config reloaded: codex.auto_use_resets 3600 -> 0 (disarmed)"
+        );
+    }
+
+    #[test]
+    fn claude_resets_are_off_after_an_unusable_file_or_view() {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-quota-config", "claude-unusable");
+        let path = temp.path().join("ck-quota.jsonc");
+        std::fs::write(&path, CLAUDE_ARMED).unwrap();
+        let (mut reloader, _) = counting_reloader(&path);
+        reloader.check();
+        assert_eq!(reloader.live().claude().auto_use_resets, 86_400);
+        std::fs::write(&path, "{").unwrap();
+        let line = reloader.check().unwrap();
+        assert_eq!(reloader.live().claude().auto_use_resets, 0);
+        assert!(
+            line.ends_with(
+                "codex.auto_use_resets 0s (disarmed); claude.auto_use_resets 86400 -> 0 (disarmed)"
+            ),
+            "{line}"
+        );
+
+        let live = LiveQuotaConfig::daemon_managed();
+        live.apply_managed(Ok(parse(CLAUDE_ARMED)));
+        assert_eq!(live.claude().auto_use_resets, 86_400);
+        live.apply_managed(Err("test refusal".into()));
+        assert_eq!(live.claude().auto_use_resets, 0);
     }
 
     #[test]

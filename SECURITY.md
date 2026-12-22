@@ -92,6 +92,9 @@ request is sent and is retried with the same request id after a crash; a
 pending redemption is never discarded. The journal is per host: two hosts with
 the same Codex account do not coordinate.
 
+When `claude.auto_use_resets` is set (it is off by default), insula uses a Claude
+saved reset shortly before it ends. The same journal fences it.
+
 insula's only other outbound effect is reporting an upstream `401` on a vault
 credential back to the vault, which marks that record as needing
 re-authentication. The `vaultAuthFailuresReported` health metric counts these.

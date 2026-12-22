@@ -500,6 +500,81 @@ async fn migration_preserves_invalid_old_content_but_first_apply_refuses_it() {
 }
 
 #[tokio::test]
+async fn the_claude_resets_leaf_is_declared_reviewed_and_applied_like_the_codex_one() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let (corr, declaration): (_, ConfigDeclareRequest) = wire.next_request().await;
+    let document = declaration.schema;
+    assert_eq!(
+        Schema::new(document.clone()).unwrap().defaults()["claude"],
+        json!({"auto_use_resets": 0})
+    );
+    assert_eq!(
+        document["properties"]["claude"]["unevaluatedProperties"],
+        false
+    );
+    let leaf = &document["properties"]["claude"]["properties"]["auto_use_resets"];
+    let codex = &document["properties"]["codex"]["properties"]["auto_use_resets"];
+    for field in ["type", "minimum", "default", "x-ck-apply", "x-ck-layers"] {
+        assert_eq!(leaf[field], codex[field], "{field}");
+    }
+    assert!(leaf["description"].as_str().is_some_and(|t| !t.is_empty()));
+
+    wire.send(FrameType::Response, corr, &ConfigDeclareReply::new())
+        .await;
+    let get = wire.next_get().await;
+    let good = view(20, None, json!({"claude":{"auto_use_resets":600}}));
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(good), None),
+    )
+    .await;
+    let health = wire.health().await;
+    assert_eq!(health["claudeAutoUseResetsSecs"], 600);
+    assert_eq!(health["claudeResetsArmed"], true);
+
+    // Anything but whole non-negative seconds is refused. The refusal names the
+    // leaf without its value, and the rule is off until a good view.
+    let mut generation = 20;
+    for value in [json!("do-not-echo"), json!(-1), json!(90.5), json!(null)] {
+        generation += 1;
+        let get = wire.get_after_hint(generation).await;
+        let bad = view(
+            generation,
+            Some(31),
+            json!({"claude":{"auto_use_resets":value}}),
+        );
+        wire.send(
+            FrameType::Response,
+            get,
+            &ConfigGetReply::new(None, Some(bad)),
+        )
+        .await;
+        let refused = wire.outcome().await;
+        assert_eq!(refused.result, ConfigApplyResult::Nack, "{value}");
+        assert!(
+            refused.reasons[0].starts_with("/claude/auto_use_resets: "),
+            "{:?}",
+            refused.reasons
+        );
+        assert!(!refused.reasons[0].contains("do-not-echo"));
+        assert_eq!(wire.health().await["claudeResetsArmed"], false, "{value}");
+
+        generation += 1;
+        let get = wire.get_after_hint(generation).await;
+        let good = view(generation, None, json!({"claude":{"auto_use_resets":600}}));
+        wire.send(
+            FrameType::Response,
+            get,
+            &ConfigGetReply::new(Some(good), None),
+        )
+        .await;
+        assert_eq!(wire.health().await["claudeResetsArmed"], true);
+    }
+}
+
+#[tokio::test]
 async fn review_lists_changed_leaves_or_one_pointer_refusal_without_applying() {
     let home = ConfigHome::new();
     let mut wire = Wire::start(true, &home.file).await;
@@ -507,7 +582,10 @@ async fn review_lists_changed_leaves_or_one_pointer_refusal_without_applying() {
     let base = view(
         8,
         None,
-        json!({"codex":{"auto_use_resets":30,"redeem_on_account_wall_min_reset_secs":0}}),
+        json!({
+            "codex":{"auto_use_resets":30,"redeem_on_account_wall_min_reset_secs":0},
+            "claude":{"auto_use_resets":0},
+        }),
     );
     let candidate = br#"{
         // The effective value is unchanged, but its source changes.
