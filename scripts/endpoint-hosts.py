@@ -53,6 +53,7 @@ SRC = REPO / "crates/quota-core/src"
 EXPECTED: dict[str, dict[str, str]] = {
     "abliteration": {"API_BASE": "api.abliteration.ai"},
     "tripo": {"API_BASE": "openapi.tripo3d.ai"},
+    "meshy": {"API_BASE": "api.meshy.ai"},
     "trustedrouter": {"KEY_URL": "api.trustedrouter.com"},
     "morse": {"KEY_URL": "inference.trymorse.ai"},
     "venice": {"BILLING_URL": "api.venice.ai", "RATE_LIMITS_URL": "api.venice.ai"},

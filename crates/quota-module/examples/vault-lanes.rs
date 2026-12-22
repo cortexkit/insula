@@ -1241,6 +1241,24 @@ mod tests {
     }
 
     #[test]
+    fn meshy_expects_the_balance_from_the_vault_once_a_key_is_deposited() {
+        for id in ["apikey:meshy", "apikey:meshy:fixture"] {
+            for (source, exit_code) in [("vault", 0), ("api", 1)] {
+                let report = evaluate(
+                    granted(&[id]),
+                    usage(vec![healthy("meshy", source)]),
+                    quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                    DUAL_LANE,
+                    ENUMERATED_UNSUPPORTED,
+                );
+                let counts = report.counts.unwrap();
+                assert_eq!((counts.routed, counts.expected, counts.checked), (1, 1, 1));
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
+            }
+        }
+    }
+
+    #[test]
     fn siliconflow_regions_are_distinct_expected_vault_lanes() {
         let ids = [
             "apikey:siliconflow:fixture",

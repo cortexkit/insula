@@ -2496,6 +2496,48 @@ status. Verified against
 [CodexBar v0.88.0's organization balance fixtures](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
 and local mock servers, not a live account.
 
+### 7.24 `meshy`: API credit balance
+
+`meshy` sends one bearer-authenticated `GET https://api.meshy.ai/openapi/v2/balance`.
+The key comes from vault `apikey:meshy` or `apikey:meshy:<account>`
+(`source: vault`); `MESHY_API_KEY` is read only when no deposit is listed
+(`source: api`). The response names no account, and the deposit suffix is not an
+identity, so the entry is unlabelled and several deposits are refused. There is
+no `apiProvider`: models.dev has no Meshy provider.
+
+- The response's `balance` publishes one `balance` pool with `exponent: 0`, unit
+  `meshy-credit`, `basis: reported` and `funding: unknown`. These are credits,
+  never converted to money. Zero is a healthy reading.
+- The balance covers the account or the shared team pool the key belongs to. It
+  already contains the monthly and permanent credits the response may list
+  beside it, so those parts are not published. The reset time for the monthly
+  part is not published either, because it does not reset the whole balance.
+  There is no `total`, `spendable`, expiry or rate window, and `usage` is empty.
+- A missing or null balance, a string, a Boolean, a fraction, a negative number,
+  exponent notation, or a number beyond a signed 64-bit integer is
+  `decode_failed`, never zero.
+- HTTP 401 is `credential_rejected`, reported to the vault with the served record
+  version when the key came from the vault. HTTP 403 is `upstream_failed` with no
+  vault report, because a refused permission does not prove the key is dead. 429,
+  5xx, any other status except 200, and transport failures are also
+  `upstream_failed`. Error messages never quote a response body.
+- No key anywhere is `credential_absent`. A vault that has not answered yet is
+  not absence. An empty or malformed key is `credential_unusable` and sends no
+  request.
+
+Verified against [CodexBar v0.88.0's Meshy tests](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/MeshyPluginTests.swift)
+and local mock servers, not a live account.
+
+**Proven by:** `the_balance_is_one_credit_pool_without_total_reset_or_window`,
+`a_zero_balance_is_a_healthy_reading`, `whole_balances_keep_every_digit`,
+`missing_or_invalid_balances_are_decode_failed_and_never_echoed`,
+`only_a_401_rejects_and_reports_the_served_vault_key`,
+`an_environment_401_is_rejected_and_never_reported_to_the_vault`,
+`a_vault_deposit_replaces_the_environment_key`,
+`no_key_anywhere_is_credential_absent_and_sends_nothing`,
+`an_unusable_key_sends_nothing_and_is_not_an_absent_one`,
+`a_vault_that_has_not_answered_is_not_an_absent_credential`.
+
 <a id="fields-on-the-account-not-the-window"></a>
 
 ## 8. Account fields and keys
