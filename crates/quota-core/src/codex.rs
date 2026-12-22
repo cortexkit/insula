@@ -36,6 +36,10 @@
 //! `{ used_percent, reset_at (epoch s), limit_window_seconds }`; we map
 //! `reset_at` → ISO 8601 `resetsAt` and `limit_window_seconds / 60` →
 //! `windowMinutes`.
+//!
+//! A workspace seat whose usage reply carries `spend_control` without a limit
+//! gets one more, optional request for the person's monthly credit limit; see
+//! `codex_monthly_limit.rs`.
 
 use std::{
     path::PathBuf,
@@ -462,6 +466,9 @@ fn normalize_window(snapshot: &WindowSnapshot) -> Option<RateWindow> {
 mod call_readings;
 pub use call_readings::call_windows;
 
+#[path = "codex_monthly_limit.rs"]
+mod monthly_limit;
+
 #[cfg(test)]
 #[path = "codex_call_tests.rs"]
 pub(crate) mod call_window_tests;
@@ -726,6 +733,9 @@ pub struct CodexUsageSnapshot {
     /// `spend_control` stated a budget that couldn't be read, so `pools` holds
     /// no `individual_limit` pool even though the account has a budget.
     pub spend_control_unreadable: bool,
+    /// Set when the workspace credit limit has to be asked for separately
+    /// because this reply doesn't state it.
+    pub monthly_limit_lookup: Option<monthly_limit::MonthlyLimitLookup>,
 }
 
 /// Normalize a full `/wham/usage` JSON body without relaxing any percentages.
@@ -735,6 +745,7 @@ pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, Fetch
     let rate_limit = response
         .rate_limit
         .ok_or_else(|| FetchError::Decode("usage response missing rate_limit".to_string()))?;
+    let limit_pool = individual_limit_pool(response.spend_control.as_ref());
     Ok(CodexUsageSnapshot {
         plan_type: canonical_label(response.plan_type),
         usage: Usage {
@@ -754,8 +765,13 @@ pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, Fetch
         spend_control_unreadable: spend_control_unreadable(response.spend_control.as_ref()),
         pools: credit_pools(response.credits.as_ref())
             .into_iter()
-            .chain(individual_limit_pool(response.spend_control.as_ref()))
+            .chain(limit_pool.clone())
             .collect(),
+        // A limit published from this reply is never asked for again.
+        monthly_limit_lookup: match limit_pool {
+            Some(_) => None,
+            None => monthly_limit::lookup_wanted(body),
+        },
     })
 }
 
@@ -917,6 +933,8 @@ pub struct CodexProvider {
     /// whose limit couldn't be parsed keeps it rather than dropping it (see
     /// [`spend_control_unreadable`]). Process memory only.
     last_budget: std::sync::Mutex<std::collections::HashMap<String, Pool>>,
+    /// Monthly credit limits read from their own endpoint.
+    monthly_limits: Arc<monthly_limit::MonthlyLimits>,
 }
 
 impl CodexProvider {
@@ -977,6 +995,7 @@ impl CodexProvider {
             vault_base_override: None,
             reset_tick_logger: ResetTickLogger::default(),
             last_budget: std::sync::Mutex::new(std::collections::HashMap::new()),
+            monthly_limits: Arc::default(),
         }
     }
 
@@ -1229,6 +1248,7 @@ impl CodexProvider {
             };
         };
 
+        let monthly_limit_url = monthly_limit::url(&base_url, account_id);
         let reset_request = self.reset_request(&context, base_url, account_id);
         let seat = seat.as_deref().unwrap_or(account_id);
         let usage_timeout = if reset_eligible {
@@ -1255,7 +1275,7 @@ impl CodexProvider {
         let local_now = Utc::now();
         let credits_snapshot = normalize_credits_tick(credits_http, local_now);
 
-        let usage_snapshot = match usage_snapshot {
+        let mut usage_snapshot = match usage_snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.report_auth_failure(&context, &error);
@@ -1272,6 +1292,21 @@ impl CodexProvider {
                 return FetchAttempt::failure(observed, Some(source.to_string()), error);
             }
         };
+        if let (Some(lookup), Some(url)) = (usage_snapshot.monthly_limit_lookup, monthly_limit_url)
+        {
+            // The person comes from the served credential, not from the seat: a
+            // workspace published as one row has no seat person, yet each of its
+            // sign-ins has its own limit.
+            let person = monthly_limit::SeatPerson::new(
+                account_id,
+                context.person_id.as_deref(),
+                &context.bearer,
+            );
+            let (limit, _refresh) =
+                self.monthly_limits
+                    .read(person, url, &credentials, &self.http, Instant::now());
+            monthly_limit::publish(&mut usage_snapshot.pools, lookup, limit);
+        }
         let facts = UsageFacts::from_usage(&usage_snapshot.usage, usage_snapshot.limit_reached);
         let account_wall_redemption_lift =
             credits_snapshot.as_ref().ok().and_then(|(credits, _)| {
