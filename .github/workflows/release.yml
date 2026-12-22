@@ -111,13 +111,9 @@ jobs:
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
     timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: insula
     steps:
+      # The notices action reads licenses/ from the workspace root.
       - uses: actions/checkout@v5
-        with:
-          path: insula
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -192,6 +188,16 @@ jobs:
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
           fi
+
+      - name: Generate third-party notices
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: generate
+          manifest-paths: crates/quota-module/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-insula
+          output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+
       # DARWIN SIGNS AND NOTARIZES BEFORE PACKAGING, and the ordering is the
       # whole point -- see scripts/release/macos-sign-notarize.sh. Signing mutates
       # the binary and stapling mutates the ZIP, so the checksum step below must
@@ -254,9 +260,8 @@ jobs:
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: bash scripts/release/macos-sign-notarize.sh "target/${{ matrix.target }}/release" "${{ matrix.asset }}.zip"
 
-      # Binary at the archive ROOT, per the installer contract -- no directory
-      # prefix, so extraction yields the executable directly. Darwin is already
-      # packaged by the signing step above, which must own the ordering.
+      # Keep the executable at the archive root for the installer, with the
+      # notices beside it. The signing step packages the signed Darwin build.
       - name: Package
         shell: bash
         if: runner.os != 'macOS' || vars.ALPHA_DARWIN_UNSIGNED == 'true'
@@ -264,10 +269,19 @@ jobs:
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe
+            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe THIRD-PARTY-NOTICES.md
           else
-            zip -j "../../../${{ matrix.asset }}.zip" ck-insula
+            zip -j "../../../${{ matrix.asset }}.zip" ck-insula THIRD-PARTY-NOTICES.md
           fi
+
+      - name: Check third-party notices in the release ZIP
+        uses: *third-party-notices
+        with:
+          mode: check
+          manifest-paths: crates/quota-module/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-insula
+          archive: ${{ matrix.asset }}.zip
 
       # shasum format (`<hex>  <filename>`), over the ZIP bytes, so a consumer can
       # verify with `shasum -a 256 -c` without reformatting.
@@ -286,8 +300,8 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: |
-            insula/${{ matrix.asset }}.zip
-            insula/${{ matrix.asset }}.zip.sha256
+            ${{ matrix.asset }}.zip
+            ${{ matrix.asset }}.zip.sha256
 
   publish:
     name: Publish release
