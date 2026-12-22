@@ -46,7 +46,9 @@ commands.
 ## Providers
 
 The [provider matrix](docs/provider-matrix.md) lists every registered provider.
-Balance-only providers include `deepseek`, `openrouter`, `vercel`, and `claude-console`.
+Balance-only providers include `deepseek`, `openrouter`, and `claude-console`.
+`vercel` publishes a team's credit balance and, for a team with a Token Pass, its
+5-hour window and monthly credit.
 `soniox` publishes an organization's prepaid balance beside a monthly budget
 window, read with a Soniox organization API key.
 `chatbox` publishes a Chatbox AI license's plan allowance as a window and its
