@@ -27,24 +27,15 @@ Before you go back to a version before 0.8.0:
    that is set, and otherwise in the `cortexkit/insula` folder of your state
    directory (`$XDG_STATE_HOME`, by default `~/.local/state` on macOS and
    Linux and `%LOCALAPPDATA%` on Windows).
-2. Check that it has no record with `"status": "pending"`.
-3. Look for an older journal, `redemptions.json` in the `cortexkit/ck-quota`
-   folder of the same state directory. If there is one, move it out of that
-   folder. An older version reads it again when the current journal is missing
-   or has no records left, and can then continue an old unfinished reset.
-4. If any record in the current journal has a `person_id`, wait until every
-   record, with or without a person, is more than 30 minutes old. Then remove
-   only the records that carry `person_id` and keep the rest. Don't delete or
-   move the whole file: the records without a person still guard the older
-   version against a second reset. If no records are left, leave an empty list
-   (`[]`).
-5. Don't retry a reset that was requested for one person before the change,
-   for example from a phone that never got its answer. The older version no
-   longer has that answer, so it treats the retry as a new reset and can spend
-   another one.
+2. Check that no record has `"status": "pending"`. If one has, don't go
+   back yet: start the module again and let that reset finish first.
+3. Leave the journal exactly as it is. Don't edit, empty, move or delete it.
 
-Automatic resets are off unless you turned them on, and a journal with no
-`person_id` record is safe for any version.
+A finished record is safe for the older version. It only makes that version
+wait longer before another reset, for the whole workspace instead of one
+person, and it still answers a repeated request without a new reset. A missing
+or empty journal is what's unsafe, because an older version can then take over
+an old journal from an earlier location, with a reset that never finished.
 
 ## Verify
 
