@@ -1233,6 +1233,26 @@ mod tests {
         }
     }
 
+    /// A row read with the environment cookie does not excuse a dark vault key:
+    /// the key is the only lane once it is deposited.
+    #[test]
+    fn sakana_expects_the_deposited_key_to_be_served_from_the_vault() {
+        for id in ["apikey:sakana", "apikey:sakana:fixture"] {
+            for (source, exit_code) in [("vault", 0), ("web", 1)] {
+                let report = evaluate(
+                    granted(&[id]),
+                    usage(vec![healthy("sakana", source)]),
+                    quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                    DUAL_LANE,
+                    ENUMERATED_UNSUPPORTED,
+                );
+                let counts = report.counts.unwrap();
+                assert_eq!((counts.routed, counts.expected, counts.checked), (1, 1, 1));
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
+            }
+        }
+    }
+
     #[test]
     fn mistral_expects_budgets_from_the_vault_only() {
         for id in ["apikey:mistral", "apikey:mistral:fixture"] {

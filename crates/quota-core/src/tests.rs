@@ -2003,6 +2003,16 @@ fn every_provider_with_a_vault_family_enumerates_a_deposit_in_it() {
             let enumerated = handles.iter().any(|handle| {
                 handle.is_vault() && handle.vault_credential_id() == Some(deposit.as_str())
             });
+            if family == crate::vault_handles::MIMO_RETIRED_CONSOLE_COOKIE {
+                // Never served: it must become the row asking for a new sign-in.
+                let moved = CredentialHandle::Named(crate::mimo::CONSOLE_MOVED.to_string());
+                if handles != [moved] {
+                    unwired.push(format!(
+                        "{provider_name} ({deposit}): no row says that the console moved"
+                    ));
+                }
+                continue;
+            }
             if ENRICHMENT_FAMILIES.contains(&(family, *provider_name)) {
                 if enumerated {
                     unwired.push(format!(
@@ -10510,6 +10520,8 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:litellm:fixture",
         "apikey:cline-pass",
         "apikey:chatbox",
+        "apikey:sakana",
+        "apikey:sakana:fixture",
     ] {
         assert!(
             crate::vault_handles::CREDENTIAL_FAMILIES

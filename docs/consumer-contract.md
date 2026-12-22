@@ -1063,7 +1063,7 @@ its scope alone does not tell you which models draw on it.
 | `opendesign` | Workspace Coding Plan 5h and weekly | — | — |
 | `qoder` | Combined member base/shared credits | — | — |
 | `qwen-cloud` | Personal 5h, weekly, monthly; Team Token Plan shared credit allowance | — | — |
-| `sakana` | Subscription 5h and weekly | — | — |
+| `sakana` | Subscription 5h and weekly, in both lanes | — | — |
 | `soniox` | — | — | Organization budget reports dollars but not its model coverage |
 | `stepfun` | Rolling 5h and weekly | — | Subscription credit-only reply doesn't state model coverage |
 | `sub2api` | Key's reported rate-limit windows | — | — |
@@ -1779,7 +1779,8 @@ and beside any `credits` pool:
   else in the row, and the last readable limit stays until a later answer
   replaces it.
 - **What a missing pool means** depends on the plan:
-  - On a personal plan (`guest`, `free`, `go`, `plus`, `pro`, `prolite`, `pro_lite`), no
+  - On a personal plan (`guest`, `free`, `go`, `plus`, `pro`, `prolite`,
+    `pro_lite`, `promax`, `pro_max`), no
     pool means no limit, and a remembered budget can be cleared. The same holds
     for a workspace plan whose usage reply states a readable limit: the pool is
     there for as long as the limit is.
@@ -2609,6 +2610,75 @@ and local mock servers, not a live account.
 `no_key_anywhere_is_credential_absent_and_sends_nothing`,
 `an_unusable_key_sends_nothing_and_is_not_an_absent_one`,
 `a_vault_that_has_not_answered_is_not_an_absent_credential`.
+
+### 7.25 `sakana`: API key quota and pay-as-you-go balance
+
+`sakana` publishes `apiProvider: "sakana"` and reads one of two lanes, never
+both:
+
+| Lane | Credential | Request | `source` |
+|---|---|---|---|
+| Key | vault `apikey:sakana[:<account>]`, otherwise `CODEXBAR_SAKANA_API_KEY` | `GET https://api.sakana.ai/v1/usage`, bearer, no redirects | `vault` or `api` |
+| Cookie | `SAKANA_COOKIE`, only when no key exists | `GET https://console.sakana.ai/billing` | `web` |
+
+Neither credential names an account, so a key replaces the cookie instead of
+adding a second row, and `account` is always absent. There is no fallback: a
+refused or unusable key, or a deposit the vault cannot serve, is published as
+that failure and the billing page is not read. Several `apikey:sakana` deposits
+on one host are refused together: no row is published, vault health names the
+family, and neither environment credential is used. An unfinished vault
+enumeration is not credential absence.
+
+**Key lane.**
+
+- When `billing_mode` is `subscription` or `subscription_then_payasyougo`,
+  `window_usage` is `primary` (`windowKind: "five_hour"`, `windowMinutes: 300`)
+  and `weekly_usage` is `secondary` (`windowKind: "weekly"`,
+  `windowMinutes: 10080`). `usedPercent` is `usage_percent`; a value above 100
+  is published as 100. `resetsAt` is `reset_at` in UTC, absent when it is
+  missing or unreadable. In any other billing mode the window objects are not
+  published. An unstated window is absent, never zero.
+- A stated `pay_as_you_go.available_amount_micro_usd` is one pool in every
+  billing mode, exact in integer micro-dollars. Zero is a stated balance; an
+  unstated balance has no pool:
+
+```json
+"spend": [
+  { "id": "pay_as_you_go", "label": "Pay-as-you-go balance",
+    "funding": "purchased", "basis": "reported",
+    "remaining": { "minor": 12345678, "exponent": 6, "unit": "USD" } }
+]
+```
+
+- The pool has no `total`, reset, expiry or `spendable` flag. The billing mode
+  itself is not published.
+- An invalid percentage, or a balance that is negative, fractional or not a
+  number, fails the whole reading as `decode_failed`. An answer with neither a
+  window nor a balance is `no_quota_reported` in a known billing mode and
+  `decode_failed` otherwise.
+- HTTP 401 and 403 are `credential_rejected`; only a 401 on a deposited key is
+  reported to the vault, with the served record version. 429, 5xx and other
+  unsuccessful statuses, redirects included, are `upstream_failed`. Errors do
+  not quote response bodies.
+
+**Cookie lane.** It publishes the same two windows from the billing page and no
+pool. Its failures are never reported to the vault.
+
+The key lane is verified against [CodexBar v0.88.0's Sakana
+tests](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/SakanaPluginTests.swift)
+and local mock servers, not a live account.
+
+**Proven by:** `a_deposited_key_publishes_both_windows_and_the_exact_balance`,
+`windows_outside_a_subscription_are_not_published_and_a_zero_balance_is`,
+`malformed_figures_are_decode_failures_without_echoing_the_body`,
+`nothing_reported_is_no_quota_only_in_a_known_billing_mode`,
+`an_overrun_percentage_reads_as_used_up_and_resets_are_utc_or_absent`,
+`a_key_is_the_only_lane_even_when_it_fails`,
+`without_a_key_the_cookie_lane_reads_the_billing_page`,
+`competing_deposits_open_no_lane_instead_of_the_cookie`,
+`an_unanswered_vault_is_not_read_as_no_key`,
+`each_status_maps_to_its_class_and_only_a_401_is_reported`,
+`the_key_request_follows_no_redirect`.
 
 <a id="fields-on-the-account-not-the-window"></a>
 

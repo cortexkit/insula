@@ -86,7 +86,9 @@ fn only_a_workspace_reply_without_a_usable_limit_asks_for_the_monthly_one() {
     }
     assert!(wanted(&usage_body("", NO_LIMIT)), "no plan stated");
     assert!(wanted(&usage_body(r#""plan_type":7,"#, NO_LIMIT)));
-    for name in ["guest", "free", "go", "plus", "pro", "prolite", "pro_lite"] {
+    for name in [
+        "guest", "free", "go", "plus", "pro", "prolite", "pro_lite", "promax", "pro_max",
+    ] {
         assert!(!wanted(&usage_body(&plan(name), NO_LIMIT)), "{name}");
     }
 
@@ -543,6 +545,7 @@ async fn personal_plans_and_stated_limits_make_no_extra_request() {
     for (usage, limit) in [
         (usage_body(r#""plan_type":"pro","#, NO_LIMIT), None),
         (usage_body(r#""plan_type":"prolite","#, NO_LIMIT), None),
+        (usage_body(r#""plan_type":"promax","#, NO_LIMIT), None),
         (usage_body(EDUCATION, stated), Some(7_495)),
     ] {
         let rig = Rig::new(usage.clone(), Some((200, CAPPED))).await;

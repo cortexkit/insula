@@ -10,8 +10,8 @@
 //! available when this was written.
 //!
 //! Deliberate differences from upstream:
-//! - `prolite` and `pro_lite` count as personal plans. Upstream's list predates
-//!   that plan and would ask for it as an unknown one.
+//! - `prolite` and `promax` (also spelled with an underscore) count as personal
+//!   plans. Upstream's list predates both and would ask for them as unknown ones.
 //! - A limit without a readable `current_month_usage` isn't published as unused.
 //!   Upstream reads a missing usage as zero, which shows a full allowance nobody
 //!   stated.
@@ -53,7 +53,9 @@ const FORGET_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Plans held by one person, which have no workspace spend controls. The first
 /// five are upstream's list; any other name, or none, is asked about.
-const PERSONAL_PLANS: [&str; 7] = ["guest", "free", "go", "plus", "pro", "prolite", "pro_lite"];
+const PERSONAL_PLANS: [&str; 9] = [
+    "guest", "free", "go", "plus", "pro", "prolite", "pro_lite", "promax", "pro_max",
+];
 
 /// Enforcement modes under which a stated limit isn't applied.
 const INACTIVE_MODES: [&str; 4] = ["none", "off", "disabled", "no_limit"];

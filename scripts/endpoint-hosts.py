@@ -143,7 +143,7 @@ EXPECTED: dict[str, dict[str, str]] = {
         "TEAM_SUMMARY_URL": "home.qwencloud.com",
         "TEAM_REFERER_URL": "home.qwencloud.com",
     },
-    "sakana": {"BILLING_URL": "console.sakana.ai"},
+    "sakana": {"USAGE_URL": "api.sakana.ai", "BILLING_URL": "console.sakana.ai"},
     "siliconflow": {
         "INTERNATIONAL_URL": "api.siliconflow.com",
         "CHINA_URL": "api.siliconflow.cn",

@@ -83,6 +83,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:litellm` | `litellm` (a virtual key for the configured LiteLLM proxy) |
 | `apikey:cline-pass` | `clinepass` (a Cline plan API key) |
 | `apikey:chatbox` | `chatbox` (a Chatbox AI license key) |
+| `apikey:sakana` | `sakana` (a Sakana AI API key; replaces `SAKANA_COOKIE`) |
 
 The authoritative list is `CREDENTIAL_FAMILIES` in
 `crates/quota-core/src/vault_handles.rs`. A record id may carry an account
@@ -135,6 +136,21 @@ Deposit one plain key per host as `apikey:venice` or `apikey:venice:<account>`.
 An ordinary inference key can read the key-scoped balance; an Admin key is not
 needed. The key is sent only to `api.venice.ai`. See the
 [consumer contract](consumer-contract.md#722-venice-diem-and-usd-balances).
+
+### Sakana AI API keys
+
+Create a key at `https://console.sakana.ai/api-keys` and deposit it as
+`apikey:sakana` or `apikey:sakana:<account>`, or set `CODEXBAR_SAKANA_API_KEY`,
+the variable CodexBar reads. The vault deposit takes
+precedence over the variable. The suffix labels the
+deposit, not an account identity; deposit only one Sakana key per host. The key
+is sent only to `api.sakana.ai`.
+
+A key replaces the `SAKANA_COOKIE` billing-page session, even when the key is
+refused. To go back to the cookie, remove the key. insula does not read
+`SAKANA_API_KEY`: Sakana Code also uses that name for the keys of other
+vendors' endpoints. See the
+[consumer contract](consumer-contract.md#725-sakana-api-key-quota-and-pay-as-you-go-balance).
 
 ### Xiaomi MiMo Token Plan keys
 
@@ -275,7 +291,7 @@ provider's source state it.
 | `neuralwatt` | | `NEURALWATT_API_KEY` |
 | `opencodego` | active OpenCode CLI Go key or OAuth login (fallback only) | `OPENCODE_API_KEY`; `OPENCODE_DB` overrides the CLI database |
 | `openrouter` | OpenCode's `openrouter` entry | |
-| `sakana` | | `SAKANA_COOKIE` |
+| `sakana` | | `CODEXBAR_SAKANA_API_KEY`; without any key, `SAKANA_COOKIE` |
 | `soniox` | | `SONIOX_ORG_API_KEY` (an organization key; `SONIOX_API_KEY`, a project key, is not read) |
 | `stepfun` | | `STEPFUN_TOKEN` |
 | `sub2api` | | `SUB2API_API_KEY`, `SUB2API_BASE_URL` |

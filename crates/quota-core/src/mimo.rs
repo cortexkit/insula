@@ -61,7 +61,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DETAIL_TIMEOUT: Duration = Duration::from_secs(3);
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const TOKEN_PLAN_CONFLICT: &str = "mimo-token-plan-conflict";
-const CONSOLE_MOVED: &str = "mimo-console-moved";
+pub(crate) const CONSOLE_MOVED: &str = "mimo-console-moved";
 const MAX_SAFE_CREDIT_COUNT: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy)]
