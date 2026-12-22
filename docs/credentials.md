@@ -74,6 +74,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:soniox` | `soniox` (an organization API key) |
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
 | `apikey:tripo` | `tripo` (a Tripo API key; vault-only) |
+| `apikey:meshy` | `meshy` (a Meshy API key) |
 | `apikey:trustedrouter` | `trustedrouter` (a TrustedRouter inference API key; vault-only) |
 | `apikey:morse` | `morse` (a Morse inference API key; vault-only) |
 | `apikey:venice` | `venice` (a Venice inference API key; vault-only) |
@@ -102,6 +103,15 @@ does not select a region: `apikey:siliconflow:china` still goes only to the
 International `.com` API. There is no origin override, region probing or local
 credential fallback. Each region follows the API-key routing guard that refuses
 multiple deposits in one family; a suffix labels a deposit, not a verified owner.
+
+### Meshy API keys
+
+Deposit the plain API key as `apikey:meshy` or `apikey:meshy:<account>`, or set
+`MESHY_API_KEY`. A deposit replaces the environment key. The key is sent as a
+Bearer token only to `api.meshy.ai` for the read-only balance endpoint. The
+suffix labels the deposit, not an account identity, so deposit only one Meshy
+key: several deposits in this family are refused. See the
+[consumer contract](consumer-contract.md#724-meshy-api-credit-balance).
 
 ### TrustedRouter API keys
 
@@ -247,6 +257,7 @@ provider's source state it.
 | `kimi-for-coding` | | `KIMI_CODE_API_KEY` |
 | `llmproxy` | | `LLM_PROXY_API_KEY`, `LLM_PROXY_BASE_URL` |
 | `manus` | | `MANUS_SESSION_TOKEN`, `MANUS_SESSION_ID`, `MANUS_COOKIE` |
+| `meshy` | | `MESHY_API_KEY` |
 | `minimax` | | `MINIMAX_CODING_API_KEY`, `MINIMAX_API_KEY` |
 | `muse` | `MUSE_AUTH_PATH` or `~/.config/muse/auth.json` | `MUSE_DEVICE_TOKEN` |
 | `neuralwatt` | | `NEURALWATT_API_KEY` |

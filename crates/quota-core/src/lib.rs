@@ -51,6 +51,7 @@ mod local_file;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod loopback;
 pub mod manus;
+pub mod meshy;
 pub mod mimo;
 pub mod minimax;
 pub mod mistral;
@@ -881,6 +882,10 @@ impl Registry {
                 Arc::clone(&vault_handle_loader),
             )),
             Box::new(tripo::TripoProvider::new_with_handle_loader(
+                credential_source.clone(),
+                Arc::clone(&vault_handle_loader),
+            )),
+            Box::new(meshy::MeshyProvider::new_with_handle_loader(
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
             )),

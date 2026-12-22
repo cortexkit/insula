@@ -1,6 +1,6 @@
 # Provider matrix
 
-56 providers registered.
+57 providers registered.
 
 This is the public inventory of `Registry::with_defaults` in
 `crates/quota-core/src/lib.rs`, not a porting plan or a parity-review ledger.
@@ -48,6 +48,7 @@ on every operating system. The public wire semantics are in
 |---|---|---|---|
 | `abliteration` | `ABLITERATION_API_KEY`; vault `apikey:abliteration` | `GET https://api.abliteration.ai/v1/credits` | Derived USD credit balance (`max(0, total − usage)`) beside the stated total; no rate window or reset. Tested against upstream fixtures only |
 | `tripo` | Vault `apikey:tripo[:<account>]` only | `GET https://openapi.tripo3d.ai/v3/account/balance` | Exact available credit balance and separate frozen reservations (`spendable: false`); no windows, reset or inferred funding. CodexBar v0.84.0 fixtures only |
+| `meshy` | Vault `apikey:meshy[:<account>]` first, otherwise `MESHY_API_KEY` | `GET https://api.meshy.ai/openapi/v2/balance` | Exact whole-number credit balance, including zero; no total, window or reset. [CodexBar v0.88.0](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/MeshyPluginTests.swift) fixtures only |
 | `trustedrouter` | Vault `apikey:trustedrouter[:<account>]` only | `GET https://api.trustedrouter.com/v1/key` | Reported per-key remaining USD budget and cap in exact microdollars, or an unlimited pool with no amounts; no window or reset. Verified with [CodexBar v0.85.0](https://github.com/steipete/CodexBar/blob/v0.85.0/TestsPlugin/TrustedRouterPluginTests.swift) and insula fixtures, not a live account |
 | `morse` | Vault `apikey:morse[:<account>]` only | `GET https://inference.trymorse.ai/v1/key` | Exact USD key budget and signed account balance as separate pools when reported; only a stated, readable budget reset, no rate windows. Verified with [CodexBar v0.86.0](https://github.com/steipete/CodexBar/blob/v0.86.0/TestsPlugin/MorsePluginTests.swift) and loopback fixtures, not a live account |
 | `venice` | Vault `apikey:venice[:<account>]` only | `GET https://api.venice.ai/api/v1/billing/balance`, then `/api/v1/api_keys/rate_limits` on 401/403 | Separate exact DIEM and USD balances, including debt; denied API access marks pools unspendable. No rate window. CodexBar v0.86.0 fixtures only |

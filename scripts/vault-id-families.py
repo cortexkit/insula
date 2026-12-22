@@ -209,6 +209,11 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:mistral", "apikey:mistral:fixture", "cookie:mistral.ai")]
     [['mistral'], ['mistral'], []]
+
+    Meshy's bare and suffixed keys route to one provider; similar prefixes do not:
+
+    >>> [claims(cid, fams) for cid in ("apikey:meshy", "apikey:meshy:fixture", "apikey:meshy-other")]
+    [['meshy'], ['meshy'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

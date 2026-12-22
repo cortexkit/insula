@@ -79,6 +79,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // An abliteration.ai API key, which reads the account's USD credits.
     ("apikey:abliteration", "abliteration"),
     ("apikey:tripo", "tripo"),
+    ("apikey:meshy", "meshy"),
     ("apikey:trustedrouter", "trustedrouter"),
     ("apikey:morse", "morse"),
     ("apikey:venice", "venice"),
@@ -205,6 +206,7 @@ enum ProviderKind {
     Soniox,
     Abliteration,
     Tripo,
+    Meshy,
     TrustedRouter,
     Morse,
     Venice,
@@ -672,6 +674,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Tripo)
     }
 
+    pub fn meshy_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Meshy)
+    }
+
     pub fn trustedrouter_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::TrustedRouter)
     }
@@ -809,6 +815,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "soniox" => Some(ProviderKind::Soniox),
         "abliteration" => Some(ProviderKind::Abliteration),
         "tripo" => Some(ProviderKind::Tripo),
+        "meshy" => Some(ProviderKind::Meshy),
         "trustedrouter" => Some(ProviderKind::TrustedRouter),
         "morse" => Some(ProviderKind::Morse),
         "venice" => Some(ProviderKind::Venice),
