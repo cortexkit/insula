@@ -1068,6 +1068,7 @@ its scope alone does not tell you which models draw on it.
 | `stepfun` | Rolling 5h and weekly | — | Subscription credit-only reply doesn't state model coverage |
 | `sub2api` | Key's reported rate-limit windows | — | — |
 | `synthetic` | Named rolling 5h and weekly plan quotas | — | Hourly search is a feature allowance; generic legacy quota objects don't name the resource |
+| `vercel` | — | — | Token Pass 5h window: the reply doesn't say which models draw on it |
 | `vercel-budget` | Personal AI Gateway budget | — | — |
 | `warp` | Account request allowance | — | — |
 | `zai` | Token and credit limits | — | `TIME_LIMIT` meters MCP tools such as web search |
@@ -1153,6 +1154,9 @@ unchanged and do not carry `modelScope`.
   Any other reply, a trial, a reset already past, or a failed read publishes
   the monthly window exactly as before, and never changes the entry's error
   class.
+- **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
+  for a team whose pass has one. A full window is not always a stop; see
+  [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
 - **`vercel-budget`** publishes one `primary` window for the user's personal AI
   Gateway budget, including a cumulative budget with no reset, length or kind;
   see [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
@@ -1778,7 +1782,7 @@ and publishes the month's on-demand spend beside the plan window:
 
 <a id="vercel-and-vercel-budget-the-team-balance-and-a-personal-budget"></a>
 
-### 7.13 `vercel` and `vercel-budget`: the team balance and a personal budget
+### 7.13 `vercel` and `vercel-budget`: the team balance, Token Pass and a personal budget
 
 Vercel's AI Gateway is read by two providers with two credentials, and neither
 credential is ever sent to the other's host. They are separate providers
@@ -1804,11 +1808,53 @@ Each entry fails, goes stale and recovers on its own.
 - `basis: reported`: the endpoint states the remainder itself.
   `funding: unknown`: one figure covers whatever credit the team holds, bought
   or given.
-- No `total`, `spendable` or `resetsAt`. The endpoint's lifetime spend is not
-  the pool's size, a positive balance is not an enable flag, and no period is
-  stated.
+- `balance` has no `total`, `spendable` or `resetsAt`. The endpoint's lifetime
+  spend is not the pool's size, a positive balance is not an enable flag, and no
+  period is stated.
 - There is no account: the key's answer names none.
-- A missing or malformed amount is `decode_failed`, never a zero balance.
+- A missing or malformed balance is `decode_failed`, never a zero balance.
+
+A team with a Token Pass, Vercel's monthly subscription for featured models,
+gets a window and a second pool from the same answer. A team without one
+publishes exactly the entry above.
+
+```json
+"usage": {
+  "primary": { "usedPercent": 31.25, "resetsAt": "2026-11-15T17:00:00Z",
+               "windowMinutes": 300, "windowKind": "five_hour" }
+},
+"spend": [
+  { "id": "balance", "label": "Team credit balance",
+    "funding": "unknown", "basis": "reported",
+    "remaining": { "minor": 9550, "exponent": 2, "unit": "USD" } },
+  { "id": "token_pass", "label": "Token Pass monthly credit",
+    "funding": "subscription", "basis": "reported",
+    "remaining": { "minor": 1234, "exponent": 2, "unit": "USD" },
+    "resetsAt": "2026-12-01T00:00:00Z" }
+]
+```
+
+- **`primary`** is the fixed 5-hour window: `used / limit × 100`, capped at 100.
+  The amounts are dollars, not a count of things, so `usedCount` and
+  `totalCount` are absent. An idle window has no `resetsAt`, because it starts
+  on the next request. A pass without a window, or one with a zero limit, has no
+  `primary`.
+- **`token_pass`** is what is left of the month's included credit, with the
+  month's reset. It has no `total`: the answer doesn't state one. When Vercel
+  can't say how much is left, `basis` is `unstated` and `remaining` is absent.
+- **The two limits apply together, and neither is folded into the other.** The
+  month can have less credit left than the window: `usedPercent` still describes
+  only the window. Check `token_pass.remaining` as well before relying on room
+  in the window. Don't add the window to the pool; both draw on the same credit.
+- **Reaching either limit is not always a stop.** Vercel documents that a
+  standard key then draws on the team's `balance` for eligible requests, which
+  costs money. A key limited to the Token Pass is refused instead. The answer
+  doesn't say which kind of key read it.
+- **An unreadable Token Pass never costs the balance.** The `token_pass` pool is
+  still published, without the field that couldn't be read. A window whose
+  `used` or `limit` is unreadable is not published. One stderr line names the
+  fields, never their values. So a `token_pass` pool without `primary` doesn't
+  prove that the pass has no 5-hour window.
 
 **`vercel-budget`**, from an access token and team id (`apikey:vercel-budget`
 holding `{"token", "team_id"}`, or `VERCEL_ACCESS_TOKEN` with `VERCEL_TEAM_ID`),
@@ -1845,11 +1891,21 @@ and only a 401 on a vault credential is reported to the vault (a 403 is
 Vercel refusing permission, for example a Contributor reading budgets); 429 and
 5xx are `upstream_failed` and keep the last reading served; an unexpected
 answer, ambiguous budgets, non-Boolean flags, repeated cursors and a 21st page
-are `decode_failed`. Both are tested against fixtures shaped from upstream
-CodexBar v0.79.0, not against a live Vercel account.
+are `decode_failed`. Both are tested only against fixtures shaped from upstream
+CodexBar (`vercel` v0.88.0, `vercel-budget` v0.79.0), not against a live Vercel
+account.
 
 **Proven by:** `the_documented_balance_is_one_reported_usd_pool_of_unknown_funding`,
 `zero_and_negative_balances_are_published_as_stated`,
+`a_team_without_a_token_pass_publishes_the_same_bytes_as_before`,
+`a_token_pass_adds_its_window_and_pool_and_leaves_the_balance_alone`,
+`a_nearly_spent_month_does_not_rewrite_the_five_hour_window`,
+`the_window_share_is_exact_capped_and_absent_for_a_zero_limit`,
+`unknown_credit_and_an_idle_window_stay_unknown_and_are_not_zero`,
+`an_unreadable_pass_keeps_the_balance_and_shows_a_pool_with_no_amount`,
+`an_unreadable_monthly_field_leaves_the_window_and_the_other_field`,
+`an_unreadable_window_field_leaves_the_monthly_credit`,
+`unreadable_fields_are_logged_by_name_once_until_they_change`,
 `each_period_resets_at_its_documented_utc_boundary`,
 `a_cumulative_none_budget_has_no_reset_length_or_period`,
 `a_budget_names_the_user_by_bare_or_usr_prefixed_id_only`,

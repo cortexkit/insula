@@ -1,10 +1,15 @@
-//! Vercel AI Gateway — the team's credit balance, read with an AI Gateway key.
+//! Vercel AI Gateway — the team's credit balance and its Token Pass, read with
+//! an AI Gateway key.
 //!
 //! - Endpoint: `GET https://ai-gateway.vercel.sh/v1/credits`, bearer AI Gateway
 //!   API key. The answer carries `balance` (the team's remaining USD credit) and
-//!   `total_used` (lifetime USD spend), both as decimal strings.
-//! - Reference: CodexBar v0.79.0 `Sources/CodexBarCore/Resources/Plugins/vercel.js`
-//!   and `docs/vercel.md`, which cite Vercel's REST credit API documentation.
+//!   `total_used` (lifetime USD spend), both as decimal strings. A team with a
+//!   Token Pass also gets `token_pass`: the month's `remaining` credit and
+//!   `resets_at`, and an optional 5-hour `window` with `limit`, `used` and
+//!   `resets_at`.
+//! - Reference: CodexBar v0.88.0 `Sources/CodexBarCore/Resources/Plugins/vercel.js`,
+//!   `Tests/CodexBarTests/VercelTokenPassPluginTests.swift` and `docs/vercel.md`,
+//!   which cite Vercel's REST credit API and Token Pass documentation.
 //!   Tested against fixtures shaped from those sources only; no Vercel account
 //!   was available when this was written.
 //!
@@ -14,6 +19,18 @@
 //! it was bought or given. A zero or negative balance is published as stated.
 //! `total_used` is validated, as upstream does, but not published: a lifetime
 //! spend figure is neither a remainder nor a pool size.
+//!
+//! The Token Pass is a monthly subscription for a team. Its 5-hour window is a
+//! rate window and its monthly credit a second pool. When less credit is left in
+//! the month than in the window, upstream shows the monthly limit in the
+//! window's place. Here both are always published as Vercel states them, and
+//! the consumer compares them. The window's amounts are dollars, not a count of
+//! things, so they are published only as the percentage they make.
+//!
+//! An unreadable Token Pass never costs the team balance beside it, which is
+//! still true. It is not hidden either: the monthly pool is published without
+//! the figure that could not be read, a window without a readable share is left
+//! out, and one stderr line names the fields.
 //!
 //! WHY TWO PROVIDERS. Vercel offers a second reading, a user's personal budget
 //! inside one team, which needs a different credential (an access token plus a
@@ -27,15 +44,18 @@
 //! `AI_GATEWAY_API_KEY`, the variable upstream and models.dev both document.
 
 use async_trait::async_trait;
-use std::sync::Arc;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::credential_source::CredentialSource;
 use crate::http::JsonRequest;
-use crate::model::{Amount, Pool, PoolBasis, PoolFunding, Usage};
+use crate::model::{Amount, Pool, PoolBasis, PoolFunding, RateWindow, Usage};
 use crate::money::parse_amount;
 use crate::provider::{CredentialHandle, FetchAttempt, FetchError, HandlesError, UsageProvider};
 use crate::vault_handles::VaultHandleLoader;
+use crate::LOG_TAG;
 
 pub const PROVIDER_NAME: &str = "vercel";
 /// The AI Gateway origin. Only the gateway key is ever sent here.
@@ -47,6 +67,9 @@ const KEY_ENV: &str = "AI_GATEWAY_API_KEY";
 /// Upstream bounds every Vercel request to 15 seconds.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const USD: &str = "USD";
+/// Vercel documents the Token Pass window as a fixed 5-hour one. The reply
+/// carries no length of its own.
+const TOKEN_PASS_WINDOW_MINUTES: i64 = 5 * 60;
 
 /// Reads one environment variable, trimmed, absent when unset or blank.
 ///
@@ -97,11 +120,8 @@ impl VercelHosts {
 /// Upstream accepts only `^-?\d+(?:\.\d+)?$`. The shared money parser is a
 /// little wider (it takes a leading `+`, `.5` and `5.`), so the stricter shape
 /// is checked first: a value upstream refuses is refused here too.
-fn decimal_amount(value: Option<&serde_json::Value>, field: &str) -> Result<Amount, FetchError> {
-    let refused = || FetchError::Decode(format!("vercel credits: {field} is not a decimal string"));
-    let text = value
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(refused)?;
+fn decimal(value: &Value) -> Option<Amount> {
+    let text = value.as_str()?;
     let digits = text.strip_prefix('-').unwrap_or(text);
     let (whole, fraction) = match digits.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
@@ -109,19 +129,155 @@ fn decimal_amount(value: Option<&serde_json::Value>, field: &str) -> Result<Amou
     };
     let all_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if !all_digits(whole) || fraction.is_some_and(|fraction| !all_digits(fraction)) {
-        return Err(refused());
+        return None;
     }
-    parse_amount(text, USD).ok_or_else(refused)
+    parse_amount(text, USD)
 }
 
-/// Turn a `/v1/credits` answer into the pool to publish.
+fn decimal_amount(value: Option<&Value>, field: &str) -> Result<Amount, FetchError> {
+    value.and_then(decimal).ok_or_else(|| {
+        FetchError::Decode(format!("vercel credits: {field} is not a decimal string"))
+    })
+}
+
+/// A Token Pass amount: a decimal string that is not negative.
+fn token_pass_amount(value: Option<&Value>) -> Option<Amount> {
+    value.and_then(decimal).filter(|amount| amount.minor >= 0)
+}
+
+/// A stated reset time, in UTC. A date that does not exist, such as February
+/// 30, is refused rather than rolled into the next month.
+fn token_pass_reset(value: Option<&Value>) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(value?.as_str()?).ok()?;
+    Some(
+        at.with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    )
+}
+
+/// `used` as a percentage of `limit`, capped at 100; `None` for a zero limit.
 ///
-/// A missing or malformed amount fails the reading rather than becoming zero:
+/// The amounts are compared as integers at one common scale, so "0.3" of "0.30"
+/// is exactly 100 and never a hair under it.
+fn used_percent(used: &Amount, limit: &Amount) -> Option<f64> {
+    let scaled = |amount: &Amount, other: &Amount| {
+        i128::from(amount.minor) * 10_i128.pow(u32::from(other.exponent))
+    };
+    let (used, limit) = (scaled(used, limit), scaled(limit, used));
+    (limit > 0).then(|| ((used * 100) as f64 / limit as f64).min(100.0))
+}
+
+/// Whether a field is stated at all: Vercel sends null for "not known".
+fn stated<'a>(object: &'a Value, field: &str) -> Option<&'a Value> {
+    object.get(field).filter(|value| !value.is_null())
+}
+
+/// What one `/v1/credits` answer publishes.
+#[derive(Debug)]
+pub(crate) struct Credits {
+    pub(crate) usage: Usage,
+    pub(crate) pools: Vec<Pool>,
+    /// Token Pass fields that were present but could not be read, by name.
+    unreadable: Vec<&'static str>,
+}
+
+/// The Token Pass monthly credit, as far as it can be read.
+///
+/// Published even when nothing in it is readable, because a team that has a
+/// pass must not look like one that has none.
+fn token_pass_pool(pass: &Value, unreadable: &mut Vec<&'static str>) -> Pool {
+    let mut remaining = None;
+    let mut resets_at = None;
+    if pass.is_object() {
+        // Vercel sends null when it cannot say how much is left. That is an
+        // unknown amount, not an unreadable one and not zero.
+        if let Some(value) = stated(pass, "remaining") {
+            remaining = token_pass_amount(Some(value));
+            if remaining.is_none() {
+                unreadable.push("token_pass.remaining");
+            }
+        }
+        resets_at = token_pass_reset(pass.get("resets_at"));
+        if resets_at.is_none() {
+            unreadable.push("token_pass.resets_at");
+        }
+    } else {
+        unreadable.push("token_pass");
+    }
+    Pool {
+        id: "token_pass".to_string(),
+        label: "Token Pass monthly credit".to_string(),
+        // Vercel sells the pass as a monthly subscription that includes this
+        // credit, so using it adds nothing to the bill.
+        funding: PoolFunding::Subscription,
+        basis: if remaining.is_some() {
+            PoolBasis::Reported
+        } else {
+            PoolBasis::Unstated
+        },
+        remaining,
+        // The reply states what is left of the month's credit, not its size.
+        total: None,
+        spendable: None,
+        resets_at,
+        expires_at: None,
+        unlimited: None,
+    }
+}
+
+/// The Token Pass 5-hour window, or `None` when the pass has none or its share
+/// used cannot be read.
+fn token_pass_window(pass: &Value, unreadable: &mut Vec<&'static str>) -> Option<RateWindow> {
+    // Only one tier of the pass is paced by a window; the others send null.
+    let window = stated(pass, "window")?;
+    if !window.is_object() {
+        unreadable.push("token_pass.window");
+        return None;
+    }
+    let limit = token_pass_amount(window.get("limit"));
+    if limit.is_none() {
+        unreadable.push("token_pass.window.limit");
+    }
+    let used = token_pass_amount(window.get("used"));
+    if used.is_none() {
+        unreadable.push("token_pass.window.used");
+    }
+    // An idle window states no reset, because it starts on the next request.
+    let resets_at = stated(window, "resets_at").and_then(|value| {
+        let reset = token_pass_reset(Some(value));
+        if reset.is_none() {
+            unreadable.push("token_pass.window.resets_at");
+        }
+        reset
+    });
+    // A share of a zero limit is no figure at all, so that window is left out,
+    // as upstream does.
+    let used_percent = used_percent(&used?, &limit?)?;
+    Some(RateWindow {
+        used_percent,
+        raw_used_percent: None,
+        resets_at,
+        window_minutes: Some(TOKEN_PASS_WINDOW_MINUTES),
+        window_kind: Some(cortexkit_provider_usage::window_kind::FIVE_HOUR.to_string()),
+        // Dollars, not a count of things, so neither count field applies.
+        used_count: None,
+        total_count: None,
+        regeneration: None,
+        breakdown: None,
+        // The pass covers Vercel's featured models only, but the reply does not
+        // say so, and the wire field carries only what the reply states.
+        model_scope: None,
+    })
+}
+
+/// Turn a `/v1/credits` answer into the pools and window to publish.
+///
+/// A missing or malformed balance fails the reading rather than becoming zero:
 /// a zero balance is a reason to stop routing here, a parse failure is not.
-pub(crate) fn normalize_credits(body: &[u8]) -> Result<Vec<Pool>, FetchError> {
+pub(crate) fn normalize_credits(body: &[u8]) -> Result<Credits, FetchError> {
     // The parse error is replaced rather than quoted, so nothing from an
     // unexpected body reaches the published error.
-    let value: serde_json::Value = serde_json::from_slice(body)
+    let value: Value = serde_json::from_slice(body)
         .map_err(|_| FetchError::Decode("vercel credits: the answer is not JSON".to_string()))?;
     let balance = decimal_amount(value.get("balance"), "balance")?;
     let spent = decimal_amount(value.get("total_used"), "total_used")?;
@@ -130,22 +286,35 @@ pub(crate) fn normalize_credits(body: &[u8]) -> Result<Vec<Pool>, FetchError> {
             "vercel credits: total_used is negative".to_string(),
         ));
     }
-    Ok(vec![Pool {
-        id: "balance".to_string(),
-        label: "Team credit balance".to_string(),
-        // One figure for whatever credit the team holds; the endpoint does not
-        // say whether it was bought or given.
-        funding: PoolFunding::Unknown,
-        remaining: Some(balance),
-        // `total_used` is lifetime spend, not the pool's size.
-        total: None,
-        basis: PoolBasis::Reported,
-        // The endpoint states no enable flag, and a positive balance is not one.
-        spendable: None,
-        resets_at: None,
-        expires_at: None,
-        unlimited: None,
-    }])
+    let mut credits = Credits {
+        // Without a Token Pass there is no window, and an empty `Usage` beside
+        // a pool is the shape the wire contract gives a balance-only entry.
+        usage: Usage::default(),
+        pools: vec![Pool {
+            id: "balance".to_string(),
+            label: "Team credit balance".to_string(),
+            // One figure for whatever credit the team holds; the endpoint does
+            // not say whether it was bought or given.
+            funding: PoolFunding::Unknown,
+            remaining: Some(balance),
+            // `total_used` is lifetime spend, not the pool's size.
+            total: None,
+            basis: PoolBasis::Reported,
+            // The endpoint states no enable flag, and a positive balance is not
+            // one.
+            spendable: None,
+            resets_at: None,
+            expires_at: None,
+            unlimited: None,
+        }],
+        unreadable: Vec::new(),
+    };
+    if let Some(pass) = stated(&value, "token_pass") {
+        let pool = token_pass_pool(pass, &mut credits.unreadable);
+        credits.pools.push(pool);
+        credits.usage.primary = token_pass_window(pass, &mut credits.unreadable);
+    }
+    Ok(credits)
 }
 
 pub struct VercelProvider {
@@ -154,6 +323,9 @@ pub struct VercelProvider {
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
     env: EnvLookup,
+    /// The unreadable Token Pass fields last logged for each handle, so the
+    /// same problem is logged once and not on every poll.
+    unreadable: Mutex<HashMap<String, Vec<&'static str>>>,
 }
 
 impl VercelProvider {
@@ -167,6 +339,49 @@ impl VercelProvider {
             credential_source,
             handle_loader,
             env: default_env(),
+            unreadable: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Log the Token Pass fields this reading could not use, when they differ
+    /// from the last reading's. Returns the line logged.
+    ///
+    /// The line names fields and never quotes a value from the reply.
+    fn note_unreadable(&self, handle_id: &str, fields: Vec<&'static str>) -> Option<String> {
+        let mut last = self
+            .unreadable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fields.is_empty() {
+            last.remove(handle_id);
+            return None;
+        }
+        if last.get(handle_id) == Some(&fields) {
+            return None;
+        }
+        let line = format!(
+            "{LOG_TAG} warning: vercel Token Pass partly unreadable ({handle_id}): {}",
+            fields.join(", ")
+        );
+        eprintln!("{line}");
+        last.insert(handle_id.to_string(), fields);
+        Some(line)
+    }
+
+    fn attempt_from(
+        &self,
+        handle: &CredentialHandle,
+        result: Result<Credits, FetchError>,
+        source: &str,
+    ) -> FetchAttempt {
+        match result {
+            Ok(credits) => {
+                self.note_unreadable(handle.stable_id(), credits.unreadable);
+                let mut attempt = FetchAttempt::success(None, source, credits.usage);
+                attempt.pools = Some(credits.pools);
+                attempt
+            }
+            Err(error) => FetchAttempt::failure(None, Some(source.to_string()), error),
         }
     }
 
@@ -227,10 +442,10 @@ impl VercelProvider {
                 error,
             );
         }
-        attempt_from(result, "vault")
+        self.attempt_from(handle, result, "vault")
     }
 
-    async fn fetch_env(&self) -> FetchAttempt {
+    async fn fetch_env(&self, handle: &CredentialHandle) -> FetchAttempt {
         let Some(key) = (self.env)(KEY_ENV) else {
             return FetchAttempt::failure(
                 None,
@@ -244,20 +459,7 @@ impl VercelProvider {
             .send(&self.http)
             .await
             .and_then(|body| normalize_credits(&body));
-        attempt_from(result, "api")
-    }
-}
-
-fn attempt_from(result: Result<Vec<Pool>, FetchError>, source: &str) -> FetchAttempt {
-    match result {
-        Ok(pools) => {
-            // No window: the endpoint reports none, and an empty `Usage` beside
-            // a pool is the shape the wire contract gives a balance-only entry.
-            let mut attempt = FetchAttempt::success(None, source, Usage::default());
-            attempt.pools = Some(pools);
-            attempt
-        }
-        Err(error) => FetchAttempt::failure(None, Some(source.to_string()), error),
+        self.attempt_from(handle, result, "api")
     }
 }
 
@@ -285,7 +487,7 @@ impl UsageProvider for VercelProvider {
         if handle.is_vault() {
             return self.fetch_vault(handle).await;
         }
-        self.fetch_env().await
+        self.fetch_env(handle).await
     }
 }
 
@@ -330,7 +532,7 @@ mod tests {
 
     #[test]
     fn the_documented_balance_is_one_reported_usd_pool_of_unknown_funding() {
-        let pools = normalize_credits(CREDITS.as_bytes()).unwrap();
+        let pools = normalize_credits(CREDITS.as_bytes()).unwrap().pools;
         assert_eq!(pools.len(), 1, "{pools:?}");
         let pool = &pools[0];
         assert_eq!(pool.id, "balance");
@@ -353,9 +555,13 @@ mod tests {
     /// Upstream preserves zero and negative balances; so does this.
     #[test]
     fn zero_and_negative_balances_are_published_as_stated() {
-        let zero = normalize_credits(credits_body("0.00").as_bytes()).unwrap();
+        let zero = normalize_credits(credits_body("0.00").as_bytes())
+            .unwrap()
+            .pools;
         assert_eq!(zero[0].remaining.as_ref().unwrap().minor, 0);
-        let negative = normalize_credits(credits_body("-1.250000").as_bytes()).unwrap();
+        let negative = normalize_credits(credits_body("-1.250000").as_bytes())
+            .unwrap()
+            .pools;
         let amount = negative[0].remaining.as_ref().unwrap();
         assert_eq!((amount.minor, amount.exponent), (-1_250_000, 6));
     }
@@ -542,6 +748,259 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.error_class(), "decode_failed", "{error:?}");
         assert!(reports.lock().unwrap().is_empty());
+    }
+
+    /// The `token_pass` example in upstream's `VercelTokenPassPluginTests.swift`.
+    const PASS: &str = r#"{"remaining":"12.34","resets_at":"2026-12-01T00:00:00.000Z",
+        "window":{"limit":"4.00","used":"1.25","started_at":"2026-11-15T12:00:00.000Z",
+                  "resets_at":"2026-11-15T17:00:00.000Z"}}"#;
+
+    fn with_pass(pass: &str) -> String {
+        format!(r#"{{"balance":"95.50","total_used":"4.50","token_pass":{pass}}}"#)
+    }
+
+    /// The Token Pass example with one piece of its text replaced.
+    fn pass_with(from: &str, to: &str) -> Credits {
+        assert_eq!(PASS.matches(from).count(), 1, "{from}");
+        normalize_credits(with_pass(&PASS.replace(from, to)).as_bytes()).unwrap()
+    }
+
+    fn usd(minor: i64, exponent: u8) -> Option<Amount> {
+        Some(Amount {
+            minor,
+            exponent,
+            unit: "USD".to_string(),
+        })
+    }
+
+    /// Serve one credits body to the provider and render what it publishes.
+    async fn published(body: String) -> String {
+        let (base, served) = routes(move |_, _| (200, body.clone().into_bytes())).await;
+        let provider = provider(
+            None,
+            Arc::new(VaultHandleLoader::default()),
+            &base,
+            &[(KEY_ENV, "env-gateway-key")],
+        );
+        let attempt = provider.fetch_handle(&CredentialHandle::implicit()).await;
+        assert_eq!(served.lock().unwrap().len(), 1, "one request per reading");
+        let mut entry = crate::model::ProviderUsage::healthy(
+            PROVIDER_NAME,
+            None,
+            attempt.source.as_deref().unwrap(),
+            attempt.usage.unwrap(),
+        );
+        entry.spend = attempt.pools;
+        entry.fetched_at = None;
+        serde_json::to_string(&entry).unwrap()
+    }
+
+    /// The literal is what this provider published before it read `token_pass`.
+    #[tokio::test]
+    async fn a_team_without_a_token_pass_publishes_the_same_bytes_as_before() {
+        const BEFORE: &str = concat!(
+            r#"{"provider":"vercel","source":"api","usage":{},"spend":[{"id":"balance","#,
+            r#""label":"Team credit balance","funding":"unknown","#,
+            r#""remaining":{"minor":9550,"exponent":2,"unit":"USD"},"basis":"reported"}]}"#,
+        );
+        assert_eq!(published(CREDITS.to_string()).await, BEFORE);
+        assert_eq!(published(with_pass("null")).await, BEFORE);
+    }
+
+    #[tokio::test]
+    async fn a_token_pass_adds_its_window_and_pool_and_leaves_the_balance_alone() {
+        assert_eq!(
+            published(with_pass(PASS)).await,
+            concat!(
+                r#"{"provider":"vercel","source":"api","usage":{"primary":{"usedPercent":31.25,"#,
+                r#""resetsAt":"2026-11-15T17:00:00Z","windowMinutes":300,"#,
+                r#""windowKind":"five_hour"}},"spend":[{"id":"balance","#,
+                r#""label":"Team credit balance","funding":"unknown","#,
+                r#""remaining":{"minor":9550,"exponent":2,"unit":"USD"},"basis":"reported"},"#,
+                r#"{"id":"token_pass","label":"Token Pass monthly credit","#,
+                r#""funding":"subscription","#,
+                r#""remaining":{"minor":1234,"exponent":2,"unit":"USD"},"basis":"reported","#,
+                r#""resetsAt":"2026-12-01T00:00:00Z"}]}"#,
+            )
+        );
+    }
+
+    /// With $1, or nothing, left for the month, upstream shows the monthly
+    /// limit in the window's place. The window here stays the window.
+    #[test]
+    fn a_nearly_spent_month_does_not_rewrite_the_five_hour_window() {
+        for (left, remaining) in [("1.00", usd(100, 2)), ("0", usd(0, 0))] {
+            let credits = pass_with("12.34", left);
+            let window = credits.usage.primary.unwrap();
+            assert_eq!(window.used_percent, 31.25, "{left}");
+            assert_eq!(window.resets_at.as_deref(), Some("2026-11-15T17:00:00Z"));
+            assert_eq!(credits.pools[1].remaining, remaining);
+            assert_eq!(credits.pools[1].basis, PoolBasis::Reported);
+        }
+    }
+
+    /// The share is exact at any stated precision and never passes 100, and a
+    /// zero limit gives no window rather than a guessed share.
+    #[test]
+    fn the_window_share_is_exact_capped_and_absent_for_a_zero_limit() {
+        for (used, limit, percent) in [
+            ("0", "4.00", Some(0.0)),
+            ("0.3", "0.30", Some(100.0)),
+            ("0.07", "1", Some(7.0)),
+            ("0.000000001", "1.0", Some(0.000_000_1)),
+            ("4.01", "4.00", Some(100.0)),
+            ("0", "0.00", None),
+            ("1.25", "0", None),
+        ] {
+            let body = with_pass(&format!(
+                r#"{{"remaining":"1","resets_at":"2026-12-01T00:00:00Z",
+                     "window":{{"limit":"{limit}","used":"{used}"}}}}"#
+            ));
+            let credits = normalize_credits(body.as_bytes()).unwrap();
+            assert_eq!(
+                credits.usage.primary.map(|window| window.used_percent),
+                percent,
+                "{used} of {limit}"
+            );
+            assert!(credits.unreadable.is_empty(), "{:?}", credits.unreadable);
+        }
+    }
+
+    /// A null amount or reset is Vercel saying "not known". It is published as
+    /// absent, and is not reported as a malformed reply.
+    #[test]
+    fn unknown_credit_and_an_idle_window_stay_unknown_and_are_not_zero() {
+        let body = with_pass(
+            r#"{"remaining":null,"resets_at":"2026-12-01T00:00:00Z",
+                "window":{"limit":"4.00","used":"0","started_at":null,"resets_at":null}}"#,
+        );
+        let credits = normalize_credits(body.as_bytes()).unwrap();
+        let pool = &credits.pools[1];
+        assert_eq!((&pool.remaining, pool.basis), (&None, PoolBasis::Unstated));
+        assert_eq!(pool.resets_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        let window = credits.usage.primary.unwrap();
+        assert_eq!((window.used_percent, window.resets_at), (0.0, None));
+        assert!(credits.unreadable.is_empty(), "{:?}", credits.unreadable);
+    }
+
+    #[test]
+    fn a_pass_without_a_window_publishes_only_its_monthly_credit() {
+        for window in ["", r#","window":null"#] {
+            let body = with_pass(&format!(
+                r#"{{"remaining":"7.00","resets_at":"2026-12-01T00:00:00Z"{window}}}"#
+            ));
+            let credits = normalize_credits(body.as_bytes()).unwrap();
+            assert!(credits.usage.primary.is_none());
+            assert_eq!(credits.pools[1].remaining, usd(700, 2));
+            assert!(credits.unreadable.is_empty(), "{:?}", credits.unreadable);
+        }
+    }
+
+    /// The team balance is still true when the pass beside it cannot be read,
+    /// and a pass that is there must not look like a team that has none.
+    #[test]
+    fn an_unreadable_pass_keeps_the_balance_and_shows_a_pool_with_no_amount() {
+        for (pass, named) in [
+            ("[]", "token_pass"),
+            (r#""private-response""#, "token_pass"),
+            ("{}", "token_pass.resets_at"),
+        ] {
+            let credits = normalize_credits(with_pass(pass).as_bytes()).unwrap();
+            assert!(credits.usage.primary.is_none(), "{pass}");
+            assert_eq!(credits.pools.len(), 2, "{pass}");
+            assert_eq!(credits.pools[0].remaining, usd(9550, 2));
+            let pool = &credits.pools[1];
+            assert_eq!(pool.id, "token_pass");
+            assert_eq!((&pool.remaining, pool.basis), (&None, PoolBasis::Unstated));
+            assert_eq!(pool.resets_at, None);
+            assert_eq!(credits.unreadable, [named], "{pass}");
+        }
+    }
+
+    /// Each unreadable monthly field costs only itself; the window is untouched.
+    #[test]
+    fn an_unreadable_monthly_field_leaves_the_window_and_the_other_field() {
+        for bad in [r#""-1""#, r#""private-response""#, r#""+1""#, "12"] {
+            let credits = pass_with(r#""12.34""#, bad);
+            let pool = &credits.pools[1];
+            assert_eq!((&pool.remaining, pool.basis), (&None, PoolBasis::Unstated));
+            assert_eq!(pool.resets_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+            assert_eq!(credits.usage.primary.unwrap().used_percent, 31.25);
+            assert_eq!(credits.unreadable, ["token_pass.remaining"], "{bad}");
+        }
+        // February 30 is refused, not read as March 2.
+        let credits = pass_with("2026-12-01", "2026-02-30");
+        assert_eq!(credits.pools[1].remaining, usd(1234, 2));
+        assert_eq!(credits.pools[1].basis, PoolBasis::Reported);
+        assert_eq!(credits.pools[1].resets_at, None);
+        assert_eq!(credits.usage.primary.unwrap().used_percent, 31.25);
+        assert_eq!(credits.unreadable, ["token_pass.resets_at"]);
+    }
+
+    /// Without both amounts there is no share, so no window: never 0% or 100%.
+    /// An unreadable reset costs only the reset. The monthly credit stays.
+    #[test]
+    fn an_unreadable_window_field_leaves_the_monthly_credit() {
+        for (from, to, named) in [
+            ("4.00", "private-response", "token_pass.window.limit"),
+            ("4.00", "-4.00", "token_pass.window.limit"),
+            ("1.25", "private-response", "token_pass.window.used"),
+            ("1.25", "-1.25", "token_pass.window.used"),
+        ] {
+            let credits = pass_with(from, to);
+            assert!(credits.usage.primary.is_none(), "{from} -> {to}");
+            assert_eq!(credits.pools[1].remaining, usd(1234, 2));
+            assert_eq!(credits.unreadable, [named], "{from} -> {to}");
+        }
+        let body =
+            with_pass(r#"{"remaining":"12.34","resets_at":"2026-12-01T00:00:00Z","window":[]}"#);
+        let credits = normalize_credits(body.as_bytes()).unwrap();
+        assert!(credits.usage.primary.is_none());
+        assert_eq!(credits.pools[1].remaining, usd(1234, 2));
+        assert_eq!(credits.unreadable, ["token_pass.window"]);
+
+        let credits = pass_with("2026-11-15T17", "2026-11-31T17");
+        let window = credits.usage.primary.unwrap();
+        assert_eq!((window.used_percent, window.resets_at), (31.25, None));
+        assert_eq!(credits.unreadable, ["token_pass.window.resets_at"]);
+    }
+
+    /// One line names the fields and no value, and it is not repeated on every
+    /// poll. It returns after the pass has been readable in between.
+    #[tokio::test]
+    async fn unreadable_fields_are_logged_by_name_once_until_they_change() {
+        let bad = with_pass(&PASS.replace("12.34", "private-response"));
+        let (base, _) = routes(move |_, _| (200, bad.clone().into_bytes())).await;
+        let polled = provider(
+            None,
+            Arc::new(VaultHandleLoader::default()),
+            &base,
+            &[(KEY_ENV, "env-gateway-key")],
+        );
+        let handle = CredentialHandle::implicit();
+        assert!(polled.fetch_handle(&handle).await.usage.is_ok());
+        let fields = vec!["token_pass.remaining"];
+        // The poll above already logged this handle's problem.
+        assert_eq!(
+            polled.note_unreadable(handle.stable_id(), fields.clone()),
+            None
+        );
+
+        let line = polled
+            .note_unreadable(
+                "apikey:vercel",
+                vec!["token_pass.remaining", "token_pass.window"],
+            )
+            .unwrap();
+        assert!(line.contains("apikey:vercel"), "{line}");
+        assert!(
+            line.ends_with("token_pass.remaining, token_pass.window"),
+            "{line}"
+        );
+        assert!(!line.contains("private-response"), "{line}");
+
+        assert_eq!(polled.note_unreadable(handle.stable_id(), Vec::new()), None);
+        assert!(polled.note_unreadable(handle.stable_id(), fields).is_some());
     }
 }
 
