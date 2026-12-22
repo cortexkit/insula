@@ -3,14 +3,21 @@
 //! VERIFICATION:
 //! This port is fixture-verified against CodexBar source.
 //! Ported from CodexBar:
-//! - `Sources/CodexBarCore/Providers/MiMo/MiMoUsageFetcher.swift` (lines 88-92, 171-180, 188-193, 239-248, 280-289, 294-306)
-//! - `Sources/CodexBarCore/Providers/MiMo/MiMoCookieImporter.swift` (lines 7-14, 106-109)
+//! - `Sources/CodexBarCore/Providers/MiMo/MiMoUsageFetcher.swift` (v0.88.0: console
+//!   requests lines 57, 158-194; plan period and usage lines 267-301)
+//! - `Sources/CodexBarCore/Providers/MiMo/MiMoCookieImporter.swift` (v0.88.0: console
+//!   cookie names lines 8-19, 45-48)
 //! - `Sources/CodexBarCore/Providers/MiMo/MiMoUsageSnapshot.swift`
 //!
+//! The console moved from `platform.xiaomimimo.com` to `mimo.mi.com` with new
+//! session cookies, so a session captured on the old host cannot work any more.
+//! `console_tests` uses CodexBar v0.88.0 fixtures for that lane.
 //! `token_plan_tests` uses CodexBar v0.85.0 fixtures to verify regional routing,
 //! credit counts, UTC period boundaries, and how refusals are classified.
 //! Neither lane was verified with a live MiMo account.
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +26,7 @@ use chrono::{NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 
 use crate::{
+    cookie_jar::CookieJar,
     credential_source::{
         get_vault_credential, report_vault_auth_failure, take_utf8_payload, CredentialSource,
         VaultGetError, VAULT_READ_MIN_TTL_MS,
@@ -28,22 +36,32 @@ use crate::{
     provider::{
         AccountObservation, CredentialHandle, FetchAttempt, FetchError, HandlesError, UsageProvider,
     },
-    vault_handles::{handle_id_names_family, VaultHandleLoader},
+    vault_handles::{
+        handle_id_names_family, VaultHandleLoader, MIMO_CONSOLE_COOKIE, MIMO_RETIRED_CONSOLE_COOKIE,
+    },
 };
 
 pub const PROVIDER_NAME: &str = "mimo";
-/// Base key for storing MiMo credentials in the provider vault. An account-specific
-/// suffix identifies each account, and these credentials are read only from the provider vault.
-const COOKIE_FAMILY: &str = "cookie:xiaomimimo.com";
 
-const DETAIL_URL: &str = "https://platform.xiaomimimo.com/api/v1/tokenPlan/detail";
-const USAGE_URL: &str = "https://platform.xiaomimimo.com/api/v1/tokenPlan/usage";
+const DETAIL_URL: &str = "https://mimo.mi.com/api/v1/tokenPlan/detail";
+const USAGE_URL: &str = "https://mimo.mi.com/api/v1/tokenPlan/usage";
+const CONSOLE_ORIGIN: &str = "https://mimo.mi.com";
+const REFERER_URL: &str = "https://mimo.mi.com/platform/console/balance";
+/// The console cookies that make a session, and the two optional ones sent with
+/// them. Nothing else in a deposit is sent, so an `api-platform_*` cookie of the
+/// old console never reaches the new host.
+const REQUIRED_COOKIES: [&str; 2] = ["mimo-mi-st_serviceToken", "userId"];
+const OPTIONAL_COOKIES: [&str; 2] = ["mimo-mi-st_ph", "mimo-mi-st_slh"];
 const CHINA_TOKEN_PLAN_URL: &str = "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan";
 const SINGAPORE_TOKEN_PLAN_URL: &str =
     "https://token-plan-sgp.xiaomimimo.com/v1/platform/token_plan";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// The detail request only adds the reset time, so it may hold up a finished
+/// usage reading for no longer than this.
+const DETAIL_TIMEOUT: Duration = Duration::from_secs(3);
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const TOKEN_PLAN_CONFLICT: &str = "mimo-token-plan-conflict";
+const CONSOLE_MOVED: &str = "mimo-console-moved";
 const MAX_SAFE_CREDIT_COUNT: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy)]
@@ -235,29 +253,82 @@ fn parse_reset_time(s: &str) -> Option<String> {
     Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// Normalize the detail and usage JSON responses to [`Usage`]. Pure — unit-testable.
-pub fn normalize(detail_json: &str, usage_json: &str) -> Result<Usage, FetchError> {
-    let detail_envelope: MimoEnvelope<MimoDetail> =
-        crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, detail_json.as_bytes())
-            .map_err(|e| FetchError::Decode(format!("failed to parse detail JSON: {e}")))?;
-
-    if detail_envelope.code == 401 || detail_envelope.code == 403 {
-        return Err(FetchError::Unauthorized(format!(
-            "mimo API returned code {}",
-            detail_envelope.code
-        )));
+/// The cookies to send to the console, taken from a deposited header.
+fn console_cookies(jar: &CookieJar) -> Result<String, FetchError> {
+    let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    for cookie in &jar.cookies {
+        let name = cookie.name.as_str();
+        let known = REQUIRED_COOKIES.contains(&name) || OPTIONAL_COOKIES.contains(&name);
+        if !known || cookie.value.is_empty() {
+            continue;
+        }
+        // Two values can belong to two accounts. Choosing one could pair one
+        // account's id with the other's session.
+        if values
+            .insert(name, &cookie.value)
+            .is_some_and(|previous| previous != cookie.value)
+        {
+            return Err(FetchError::CredentialUnusable(format!(
+                "mimo: the deposited cookie has two different {name} values; capture one signed-in session again"
+            )));
+        }
     }
-    if detail_envelope.code != 0 {
-        return Err(FetchError::Decode(format!(
-            "mimo API returned non-zero code {}",
-            detail_envelope.code
-        )));
+    if REQUIRED_COOKIES
+        .iter()
+        .any(|name| !values.contains_key(name))
+    {
+        return Err(FetchError::NoSession(
+            "missing required mimo session cookies (mimo-mi-st_serviceToken and userId)"
+                .to_string(),
+        ));
     }
+    Ok(values
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; "))
+}
 
-    let detail_data = detail_envelope
-        .data
-        .ok_or_else(|| FetchError::Decode("mimo detail response missing data field".to_string()))?;
+fn console_request(url: &str, cookies: &str) -> JsonRequest {
+    JsonRequest::get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .header(Header::new("Accept", "application/json, text/plain, */*"))
+        .header(Header::new("Cookie", cookies))
+        .header(Header::new("Accept-Language", "en-US,en;q=0.9"))
+        .header(Header::new("x-timeZone", "UTC+01:00"))
+        .header(Header::new("Origin", CONSOLE_ORIGIN))
+        .header(Header::new("Referer", REFERER_URL))
+        .header(Header::new("User-Agent", BROWSER_USER_AGENT))
+}
 
+/// Run both console requests at once. A failed usage request ends the reading
+/// immediately; a detail request that fails or outlasts its bound is dropped.
+async fn usage_beside_detail(
+    usage: impl Future<Output = Result<String, FetchError>>,
+    detail: impl Future<Output = Option<String>>,
+) -> Result<(String, Option<String>), FetchError> {
+    tokio::try_join!(usage, async {
+        Ok(tokio::time::timeout(DETAIL_TIMEOUT, detail)
+            .await
+            .ok()
+            .flatten())
+    })
+}
+
+/// The end of the billing period, or nothing when the detail reply is a refusal,
+/// can't be read or doesn't state one.
+fn period_end(detail_json: &str) -> Option<String> {
+    let envelope: MimoEnvelope<MimoDetail> =
+        crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, detail_json.as_bytes()).ok()?;
+    if envelope.code != 0 {
+        return None;
+    }
+    parse_reset_time(&envelope.data?.current_period_end?)
+}
+
+/// Normalize the usage JSON response, and the detail one when it arrived, to
+/// [`Usage`]. Pure — unit-testable.
+pub fn normalize(detail_json: Option<&str>, usage_json: &str) -> Result<Usage, FetchError> {
     let usage_envelope: MimoEnvelope<MimoUsage> =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, usage_json.as_bytes())
             .map_err(|e| FetchError::Decode(format!("failed to parse usage JSON: {e}")))?;
@@ -294,9 +365,7 @@ pub fn normalize(detail_json: &str, usage_json: &str) -> Result<Usage, FetchErro
         }
     }
 
-    let resets_at = detail_data
-        .current_period_end
-        .and_then(|s| parse_reset_time(&s));
+    let resets_at = detail_json.and_then(period_end);
 
     // The percent is load-bearing and the reset is optional: a window is emitted
     // from the percent alone, carrying the reset when the upstream reports one.
@@ -339,7 +408,7 @@ pub struct MimoProvider {
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
     #[cfg(test)]
-    token_plan_test_urls: Vec<(&'static str, String)>,
+    test_urls: Vec<(&'static str, String)>,
 }
 
 impl MimoProvider {
@@ -360,14 +429,59 @@ impl MimoProvider {
             vault: crate::cookie_vault::CookieVault::new(
                 credential_source.clone(),
                 Arc::clone(&handle_loader),
-                COOKIE_FAMILY,
+                MIMO_CONSOLE_COOKIE,
             ),
             token_plan_http: crate::http::provider_client_without_redirects().ok(),
             credential_source,
             handle_loader,
             #[cfg(test)]
-            token_plan_test_urls: Vec::new(),
+            test_urls: Vec::new(),
         }
+    }
+
+    /// The URL to call for a production endpoint. A test build has no route to a
+    /// real host: an endpoint without a local server is an error.
+    #[cfg(test)]
+    fn endpoint<'a>(&'a self, url: &'static str) -> Result<&'a str, FetchError> {
+        self.test_urls
+            .iter()
+            .find(|(endpoint, _)| *endpoint == url)
+            .map(|(_, target)| target.as_str())
+            .ok_or_else(|| FetchError::Internal(format!("missing test route for {url}")))
+    }
+
+    #[cfg(not(test))]
+    fn endpoint(&self, url: &'static str) -> Result<&str, FetchError> {
+        Ok(url)
+    }
+
+    async fn read_usage(&self, cookies: &str) -> Result<String, FetchError> {
+        let response = console_request(self.endpoint(USAGE_URL)?, cookies)
+            .send_raw(&self.http)
+            .await?;
+        let status = response.status;
+        // An expired session can be redirected to the sign-in page.
+        if (300..400).contains(&status) || status == 401 || status == 403 {
+            return Err(FetchError::Unauthorized(format!("HTTP {status}")));
+        }
+        if !(200..300).contains(&status) {
+            let excerpt: String = String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(200)
+                .collect();
+            return Err(FetchError::Upstream(format!("HTTP {status}: {excerpt}")));
+        }
+        Ok(String::from_utf8_lossy(response.body_for_parsing()?).into_owned())
+    }
+
+    async fn read_detail(&self, cookies: &str) -> Option<String> {
+        let response = console_request(self.endpoint(DETAIL_URL).ok()?, cookies)
+            .send_raw(&self.http)
+            .await
+            .ok()?;
+        (200..300)
+            .contains(&response.status)
+            .then(|| String::from_utf8_lossy(&response.body).into_owned())
     }
 
     async fn read_token_plan(&self, region: Region, key: &str) -> Result<Usage, FetchError> {
@@ -376,14 +490,7 @@ impl MimoProvider {
                 "mimo: could not create a redirect-disabled Token Plan client".to_string(),
             )
         })?;
-        let url = region.url();
-        #[cfg(test)]
-        let url = self
-            .token_plan_test_urls
-            .iter()
-            .find(|(endpoint, _)| *endpoint == url)
-            .map(|(_, target)| target.as_str())
-            .ok_or_else(|| FetchError::Internal(format!("missing test route for {url}")))?;
+        let url = self.endpoint(region.url())?;
         let response = JsonRequest::get(url)
             .timeout(REQUEST_TIMEOUT)
             .header(Header::new("Accept", "application/json"))
@@ -437,12 +544,21 @@ impl UsageProvider for MimoProvider {
         if self.credential_source.is_none() {
             return Ok(Vec::new());
         }
-        let mut keys = self
-            .handle_loader
-            .mimo_handles()?
-            .into_iter()
+        let deposits = self.handle_loader.mimo_handles()?;
+        let mut keys = deposits
+            .iter()
             .filter(|handle| Region::for_handle(handle).is_some());
         let Some(key) = keys.next() else {
+            // The loader maps old-console deposits only when no new one exists.
+            // Any number of them says the same thing, so they share one row.
+            let retired = deposits.iter().any(|handle| {
+                handle
+                    .vault_credential_id()
+                    .is_some_and(|id| handle_id_names_family(id, MIMO_RETIRED_CONSOLE_COOKIE))
+            });
+            if retired {
+                return Ok(vec![CredentialHandle::Named(CONSOLE_MOVED.to_string())]);
+            }
             return self.vault.handles();
         };
         // Neither endpoint identifies its owner; all deposits compete for one
@@ -452,7 +568,7 @@ impl UsageProvider for MimoProvider {
                 TOKEN_PLAN_CONFLICT.to_string(),
             )]);
         }
-        Ok(vec![key])
+        Ok(vec![key.clone()])
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -461,101 +577,20 @@ impl UsageProvider for MimoProvider {
                 "mimo: conflicting Token Plan keys (xiaomi-token-plan-cn or xiaomi-token-plan-sgp); keep only one deposit".to_string(),
             ));
         }
+        if matches!(handle, CredentialHandle::Named(name) if name == CONSOLE_MOVED) {
+            return FetchAttempt::failure(None, Some("vault".to_string()), FetchError::CredentialUnusable(
+                "mimo: the MiMo console moved to mimo.mi.com and the deposited xiaomimimo.com session no longer works; sign in at mimo.mi.com and deposit that session as cookie:mimo.mi.com".to_string(),
+            ));
+        }
         if let Some(region) = Region::for_handle(handle) {
             return self.fetch_token_plan(handle, region).await;
         }
         let result: Result<ProviderUsage, FetchError> = async {
             let (jar, source) = self.vault.jar_for(handle).await?;
-
-            let has_token = jar.has_cookie_named(|n| n == "api-platform_serviceToken");
-            let has_user_id = jar.has_cookie_named(|n| n == "userId");
-            if !has_token || !has_user_id {
-                return Err(FetchError::NoSession(
-                    "missing required mimo session cookies (api-platform_serviceToken and userId)"
-                        .to_string(),
-                ));
-            }
-
-            // The usage response omits account metadata needed by normalization,
-            // so validate and retain the detail response before fetching usage.
-            let detail_req = JsonRequest::get(DETAIL_URL)
-                .timeout(REQUEST_TIMEOUT)
-                .header(Header::new("Accept", "application/json, text/plain, */*"))
-                .header(Header::new("Cookie", jar.header()))
-                .header(Header::new("Accept-Language", "en-US,en;q=0.9"))
-                .header(Header::new("x-timeZone", "UTC+01:00"))
-                .header(Header::new("Origin", "https://platform.xiaomimimo.com"))
-                .header(Header::new(
-                    "Referer",
-                    "https://platform.xiaomimimo.com/#/console/balance",
-                ))
-                .header(Header::new("User-Agent", BROWSER_USER_AGENT));
-
-            let detail_res = detail_req.send_raw(&self.http).await?;
-            if (300..400).contains(&detail_res.status) || detail_res.status == 401 {
-                return Err(FetchError::Unauthorized(format!(
-                    "HTTP {}",
-                    detail_res.status
-                )));
-            }
-            if detail_res.status == 403 {
-                return Err(FetchError::Unauthorized(format!(
-                    "HTTP {}",
-                    detail_res.status
-                )));
-            }
-            if !(200..300).contains(&detail_res.status) {
-                let excerpt: String = String::from_utf8_lossy(&detail_res.body)
-                    .chars()
-                    .take(200)
-                    .collect();
-                return Err(FetchError::Upstream(format!(
-                    "HTTP {}: {excerpt}",
-                    detail_res.status
-                )));
-            }
-
-            let usage_req = JsonRequest::get(USAGE_URL)
-                .timeout(REQUEST_TIMEOUT)
-                .header(Header::new("Accept", "application/json, text/plain, */*"))
-                .header(Header::new("Cookie", jar.header()))
-                .header(Header::new("Accept-Language", "en-US,en;q=0.9"))
-                .header(Header::new("x-timeZone", "UTC+01:00"))
-                .header(Header::new("Origin", "https://platform.xiaomimimo.com"))
-                .header(Header::new(
-                    "Referer",
-                    "https://platform.xiaomimimo.com/#/console/balance",
-                ))
-                .header(Header::new("User-Agent", BROWSER_USER_AGENT));
-
-            let usage_res = usage_req.send_raw(&self.http).await?;
-            if (300..400).contains(&usage_res.status) || usage_res.status == 401 {
-                return Err(FetchError::Unauthorized(format!(
-                    "HTTP {}",
-                    usage_res.status
-                )));
-            }
-            if usage_res.status == 403 {
-                return Err(FetchError::Unauthorized(format!(
-                    "HTTP {}",
-                    usage_res.status
-                )));
-            }
-            if !(200..300).contains(&usage_res.status) {
-                let excerpt: String = String::from_utf8_lossy(&usage_res.body)
-                    .chars()
-                    .take(200)
-                    .collect();
-                return Err(FetchError::Upstream(format!(
-                    "HTTP {}: {excerpt}",
-                    usage_res.status
-                )));
-            }
-
-            let detail_json = String::from_utf8_lossy(detail_res.body_for_parsing()?);
-            let usage_json = String::from_utf8_lossy(usage_res.body_for_parsing()?);
-
-            let usage = normalize(&detail_json, &usage_json)?;
+            let cookies = console_cookies(&jar)?;
+            let (usage_json, detail_json) =
+                usage_beside_detail(self.read_usage(&cookies), self.read_detail(&cookies)).await?;
+            let usage = normalize(detail_json.as_deref(), &usage_json)?;
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, source, usage))
         }
         .await;
@@ -618,7 +653,7 @@ mod tests {
 
     #[test]
     fn test_healthy_parse() {
-        let usage = normalize(DETAIL_HEALTHY, USAGE_HEALTHY).unwrap();
+        let usage = normalize(Some(DETAIL_HEALTHY), USAGE_HEALTHY).unwrap();
         let primary = usage.primary.unwrap();
         assert_eq!(primary.used_percent, 45.0);
         assert_eq!(primary.resets_at.as_deref(), Some("2026-07-24T12:00:00Z"));
@@ -628,11 +663,26 @@ mod tests {
 
     #[test]
     fn test_unauthorized_envelope() {
-        let res = normalize(ENVELOPE_401, USAGE_HEALTHY);
+        let res = normalize(Some(DETAIL_HEALTHY), ENVELOPE_401);
         assert!(matches!(res, Err(FetchError::Unauthorized(_))));
+    }
 
-        let res2 = normalize(DETAIL_HEALTHY, ENVELOPE_401);
-        assert!(matches!(res2, Err(FetchError::Unauthorized(_))));
+    /// The detail reply only adds the reset, so refusing or breaking it must not
+    /// hide usage the console did report.
+    #[test]
+    fn an_unusable_detail_reply_only_leaves_the_reset_absent() {
+        for detail in [
+            None,
+            Some(ENVELOPE_401),
+            Some(r#"{"code": 500, "data": {"currentPeriodEnd": "2026-07-24 12:00:00"}}"#),
+            Some(r#"{"code": 0}"#),
+            Some(r#"{"code": 0, "data": {"currentPeriodEnd": "soon"}}"#),
+            Some("not-json"),
+        ] {
+            let primary = normalize(detail, USAGE_HEALTHY).unwrap().primary.unwrap();
+            assert_eq!(primary.used_percent, 45.0, "{detail:?}");
+            assert_eq!(primary.resets_at, None, "{detail:?}");
+        }
     }
 
     #[test]
@@ -640,7 +690,7 @@ mod tests {
         // A missing period end must not discard a window built from real usage:
         // an absent window reads downstream as unused capacity, which is the
         // dangerous direction when the allowance is actually spent.
-        let primary = normalize(DETAIL_MISSING_RESET, USAGE_HEALTHY)
+        let primary = normalize(Some(DETAIL_MISSING_RESET), USAGE_HEALTHY)
             .expect("usage data should emit a window")
             .primary
             .expect("a real percent is a real window even with no reset reported");
@@ -651,7 +701,7 @@ mod tests {
 
     #[test]
     fn test_counts_only_parse() {
-        let usage = normalize(DETAIL_HEALTHY, USAGE_COUNTS_ONLY).unwrap();
+        let usage = normalize(Some(DETAIL_HEALTHY), USAGE_COUNTS_ONLY).unwrap();
         let primary = usage.primary.unwrap();
         assert_eq!(primary.used_percent, 25.0);
         assert_eq!(primary.resets_at.as_deref(), Some("2026-07-24T12:00:00Z"));
@@ -660,5 +710,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod console_tests;
 #[cfg(test)]
 mod token_plan_tests;

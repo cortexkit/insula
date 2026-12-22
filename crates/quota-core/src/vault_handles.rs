@@ -12,6 +12,10 @@ use crate::credential_source::{ScopedRowState, ScopedSnapshot};
 use crate::provider::{CredentialHandle, HandlesError};
 
 pub(crate) const SILICONFLOW_CN_COOKIE: &str = "cookie:cloud.siliconflow.cn";
+pub(crate) const MIMO_CONSOLE_COOKIE: &str = "cookie:mimo.mi.com";
+/// Sessions of the console MiMo moved away from. They are never read or sent,
+/// only recognised so the provider can ask for a new sign-in.
+pub(crate) const MIMO_RETIRED_CONSOLE_COOKIE: &str = "cookie:xiaomimimo.com";
 
 /// Credential-id families consumed by this module and their registry providers.
 pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
@@ -35,6 +39,8 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // Trae CN's dashboard and API share session cookies set on the parent
     // domain `trae.cn`. The deposit is sent only to `api.trae.cn`.
     ("cookie:trae.cn", "traecn"),
+    ("cookie:mimo.mi.com", "mimo"),
+    // MiMo's old console host: recognised to ask for a new sign-in, never sent.
     ("cookie:xiaomimimo.com", "mimo"),
     ("apikey:xiaomi-token-plan-cn", "mimo"),
     ("apikey:xiaomi-token-plan-sgp", "mimo"),
@@ -861,6 +867,9 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
                 "apikey:xiaomi-token-plan-cn" | "apikey:xiaomi-token-plan-sgp"
             )
         })
+        // Old MiMo console sessions are never read, so several of them can't be
+        // confused with each other. They still need the row asking for a sign-in.
+        .filter(|(prefix, _)| *prefix != MIMO_RETIRED_CONSOLE_COOKIE)
         .filter(|(prefix, _)| {
             !ENRICHMENT_FAMILIES
                 .iter()
@@ -889,6 +898,11 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     let siliconflow_cn_key_present = rows
         .iter()
         .any(|row| handle_id_names_family(&row.credential_id, "apikey:siliconflow-cn"));
+    // Checked before refused rows are dropped: someone who deposited sessions of
+    // the new console doesn't need to be told that it moved.
+    let mimo_console_present = rows
+        .iter()
+        .any(|row| handle_id_names_family(&row.credential_id, MIMO_CONSOLE_COOKIE));
     let mut unsupported = Vec::new();
     let mut ignored_cursor_cookie = Vec::new();
     let mut mapped = ProviderHandleSnapshot::default();
@@ -912,6 +926,11 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         }
         if siliconflow_cn_key_present
             && handle_id_names_family(&row.credential_id, SILICONFLOW_CN_COOKIE)
+        {
+            continue;
+        }
+        if mimo_console_present
+            && handle_id_names_family(&row.credential_id, MIMO_RETIRED_CONSOLE_COOKIE)
         {
             continue;
         }

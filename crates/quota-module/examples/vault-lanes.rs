@@ -266,6 +266,11 @@ fn evaluate(
         .credential_ids
         .iter()
         .any(|id| quota_core::vault_handles::handle_id_names_family(id, "apikey:ollama-cloud"));
+    // Sessions of MiMo's old console are ignored beside one of the new console.
+    let mimo_console_present = installed
+        .credential_ids
+        .iter()
+        .any(|id| quota_core::vault_handles::handle_id_names_family(id, "cookie:mimo.mi.com"));
     let mimo_api_providers: Vec<_> = installed
         .credential_ids
         .iter()
@@ -287,6 +292,7 @@ fn evaluate(
                 "apikey:openai-session"
                     | "apikey:xiaomi-token-plan-cn"
                     | "apikey:xiaomi-token-plan-sgp"
+                    | "cookie:xiaomimimo.com"
             )
         {
             identityless_families.entry(prefix).or_default();
@@ -358,6 +364,11 @@ fn evaluate(
                     ))
                 || (!mimo_api_providers.is_empty()
                     && provider == "mimo"
+                    && quota_core::vault_handles::handle_id_names_family(
+                        credential_id,
+                        "cookie:mimo.mi.com",
+                    ))
+                || ((mimo_console_present || !mimo_api_providers.is_empty())
                     && quota_core::vault_handles::handle_id_names_family(
                         credential_id,
                         "cookie:xiaomimimo.com",
@@ -1310,7 +1321,7 @@ mod tests {
                 ENUMERATED_UNSUPPORTED,
             )
         };
-        let cookie = "cookie:xiaomimimo.com:fixture";
+        let cookie = "cookie:mimo.mi.com:fixture";
         let china = "apikey:xiaomi-token-plan-cn";
         let singapore = "apikey:xiaomi-token-plan-sgp:fixture";
         for (id, slug) in [
@@ -1330,6 +1341,42 @@ mod tests {
             assert_eq!(report.counts.unwrap().routed, 2);
             assert_eq!(check(&[cookie, china, singapore][..], entry).exit_code, 1);
         }
+    }
+
+    #[test]
+    fn an_old_mimo_console_session_is_dark_until_a_new_one_or_a_key_replaces_it() {
+        let check = |ids: &[&str], api_provider: Option<&str>| {
+            let mut entry = healthy("mimo", "vault");
+            entry.api_provider = api_provider.map(str::to_string);
+            evaluate(
+                granted(ids),
+                usage(vec![entry]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                &[],
+                ENUMERATED_UNSUPPORTED,
+            )
+        };
+        let old = ["cookie:xiaomimimo.com", "cookie:xiaomimimo.com:fixture"];
+        let new = "cookie:mimo.mi.com:fixture";
+        let key = "apikey:xiaomi-token-plan-cn";
+        // Old deposits have no lane once something replaces them, so one
+        // published row is complete and their number is no finding.
+        for (ids, api_provider) in [
+            (vec![new, old[0], old[1]], None),
+            (vec![key, old[0], old[1]], Some("xiaomi-token-plan-cn")),
+        ] {
+            let report = check(&ids, api_provider);
+            assert_eq!(report.exit_code, 0, "{report:?}");
+        }
+        let report = evaluate(
+            granted(&old),
+            usage(vec![]),
+            quota_core::vault_handles::CREDENTIAL_FAMILIES,
+            &[],
+            ENUMERATED_UNSUPPORTED,
+        );
+        assert_eq!(report.exit_code, 1, "{report:?}");
+        assert_eq!(report.counts.unwrap().checked, 1);
     }
 
     #[test]

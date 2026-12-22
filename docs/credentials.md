@@ -54,7 +54,8 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:langdock.com` | `langdock` |
 | `cookie:amr-api.open-design.ai` | `opendesign` |
 | `cookie:trae.cn` | `traecn` |
-| `cookie:xiaomimimo.com` | `mimo` |
+| `cookie:mimo.mi.com` | `mimo` |
+| `cookie:xiaomimimo.com` | `mimo` (old console, never sent: asks for a new sign-in at `mimo.mi.com`) |
 | `apikey:xiaomi-token-plan-cn`, `apikey:xiaomi-token-plan-sgp` | `mimo` (China or Singapore Token Plan key) |
 | `cookie:ollama.com`, `apikey:ollama-cloud` | `ollama` |
 | `cookie:opencode.ai` | `opencode` and `opencodego` |
@@ -143,6 +144,16 @@ suffix labels the deposit; it never selects a region. Ordinary Xiaomi API keys
 are not substitutes. A listed key replaces the web session for the quota row,
 even if the key is unusable. If several keys are listed, remove all but one;
 insula sends none of them. See [MiMo quota reporting](consumer-contract.md#68-mimo-regional-token-plan-credits).
+
+### Xiaomi MiMo console session
+
+Without a Token Plan key, insula reads quota with a console session deposited as
+`cookie:mimo.mi.com` or `cookie:mimo.mi.com:<account>`. Sign in at
+`https://mimo.mi.com/platform/console/balance` and capture the request header; it
+must hold `mimo-mi-st_serviceToken` and `userId`. MiMo moved its console there from
+`platform.xiaomimimo.com`, so a `cookie:xiaomimimo.com` deposit no longer works.
+insula never sends it, and reports `credential_unusable` until you deposit a new
+session or a Token Plan key. After that the old deposit is ignored and can be removed.
 
 ### OpenAI Platform browser session keys
 
