@@ -189,12 +189,15 @@ jobs:
             exit 1
           fi
 
+      # On Linux, Zig links its own libraries and glibc's start-up code into the
+      # program, so the step must know the linker and the glibc version we target.
       - name: Generate third-party notices
-        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: generate
           manifest-paths: crates/quota-module/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: ck-insula
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
@@ -279,7 +282,8 @@ jobs:
         with:
           mode: check
           manifest-paths: crates/quota-module/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: ck-insula
           archive: ${{ matrix.asset }}.zip
 
