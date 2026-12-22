@@ -62,6 +62,11 @@
 //! `displayName` are read only when `window` is absent or blank. An unrecognised
 //! `window` gives no cadence. On the live wire `window` and the id agree, so
 //! this changes no published window today.
+//!
+//! Refusing a reset at or before the Unix epoch follows CodexBar v0.88.0
+//! (`knownReset` in the same `AntigravityStatusProbe.swift`; samples in
+//! `TestsLinux/AntigravityQuotaResetParsingTests.swift`). Upstream saw such values
+//! from the CLI report; they are unconfirmed on the routes read here.
 
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
@@ -1577,6 +1582,9 @@ fn remaining_fraction_of(bucket: &QuotaBucket) -> Option<f64> {
 }
 
 /// Parse `resetTime` (ISO8601 string, or epoch seconds as number/string) to ISO8601.
+///
+/// A time at or before the Unix epoch is no reset: the `agy` CLI sends the epoch or
+/// the zero date for an untouched quota with nothing scheduled.
 fn parse_reset(value: &Value) -> Option<String> {
     if let Some(n) = value.as_f64() {
         if n > 0.0 {
@@ -1588,11 +1596,7 @@ fn parse_reset(value: &Value) -> Option<String> {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(
-            dt.with_timezone(&chrono::Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-        );
+        return env::epoch_to_iso8601(dt.timestamp());
     }
     if let Ok(secs) = s.parse::<i64>() {
         return env::epoch_to_iso8601(secs);
@@ -4796,6 +4800,39 @@ mod tests {
         assert_eq!(window.used_percent, 75.0);
         assert_eq!(window.window_kind.as_deref(), Some("weekly"));
         assert_eq!(window.window_minutes, Some(10080));
+    }
+
+    /// The sample values are CodexBar v0.88.0's
+    /// (`TestsLinux/AntigravityQuotaResetParsingTests.swift`). The window stays:
+    /// its fraction is still true.
+    #[test]
+    fn a_reset_at_or_before_the_epoch_is_no_reset() {
+        for (reset, expected) in [
+            (r#""1970-01-01T00:00:00Z""#, None),
+            (r#""0001-01-01T00:00:00Z""#, None),
+            (r#""0""#, None),
+            (r#""-1""#, None),
+            (r#""nan""#, None),
+            (r#""inf""#, None),
+            ("0", None),
+            ("-1", None),
+            (r#""1789670427""#, Some("2026-09-17T18:40:27Z")),
+            (r#""2026-09-17T18:40:27Z""#, Some("2026-09-17T18:40:27Z")),
+            (
+                r#"" 2026-09-17T18:40:27.123456Z ""#,
+                Some("2026-09-17T18:40:27Z"),
+            ),
+        ] {
+            let body = format!(
+                r#"{{"groups":[{{"displayName":"Gemini","buckets":[
+                    {{"bucketId":"gemini-weekly","window":"weekly",
+                      "remainingFraction":1.0,"resetTime":{reset}}}]}}]}}"#
+            );
+            let usage = parse_quota_summary(&body).unwrap();
+            let window = pool_window(&usage, "gemini-weekly");
+            assert_eq!(window.used_percent, 0.0, "{reset}");
+            assert_eq!(window.resets_at.as_deref(), expected, "{reset}");
+        }
     }
 
     #[test]

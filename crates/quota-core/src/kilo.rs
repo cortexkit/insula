@@ -445,7 +445,7 @@ fn parse_reset_time(raw: Option<&Value>) -> Option<String> {
             }
             chrono::DateTime::parse_from_rfc3339(trimmed)
                 .ok()
-                .map(|dt| dt.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                .and_then(|dt| env::epoch_to_iso8601(dt.timestamp()))
         }
         _ => None,
     }
@@ -720,6 +720,37 @@ mod tests {
             .expect("usage data should emit a window");
         assert_eq!(primary.used_percent, 1.0 / 19.0 * 100.0);
         assert_eq!(primary.resets_at, None);
+    }
+
+    /// An epoch `nextBillingAt` is skipped like an unreadable one, so a real
+    /// `nextRenewalAt` still supplies the reset.
+    #[test]
+    fn a_reset_at_or_before_the_epoch_is_skipped() {
+        for reset in [
+            "0",
+            "-1",
+            r#""0""#,
+            r#""1970-01-01T00:00:00Z""#,
+            r#""0001-01-01T00:00:00Z""#,
+        ] {
+            for (renewal, expected) in [
+                ("null", None),
+                (r#""2026-06-22T13:44:39Z""#, Some("2026-06-22T13:44:39Z")),
+            ] {
+                let body = format!(
+                    r#"[{{"result":{{"data":{{"creditBlocks":[]}}}}}},
+                        {{"result":{{"data":{{"subscription":{{
+                            "currentPeriodUsageUsd":19.0,
+                            "currentPeriodBaseCreditsUsd":19.0,
+                            "nextBillingAt":{reset},
+                            "nextRenewalAt":{renewal}}}}}}}}},
+                        {{"result":{{"data":{{}}}}}}]"#
+                );
+                let primary = normalize_usage(body.as_bytes()).unwrap().primary.unwrap();
+                assert_eq!(primary.used_percent, 100.0, "{reset}");
+                assert_eq!(primary.resets_at.as_deref(), expected, "{reset}");
+            }
+        }
     }
 
     #[test]

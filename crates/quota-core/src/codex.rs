@@ -2793,6 +2793,19 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reset_at_or_below_zero_is_no_reset() {
+        for reset in [0, -1] {
+            let body = format!(
+                r#"{{"rate_limit":{{"primary_window":{{"used_percent":50,"reset_at":{reset}}}}}}}"#
+            );
+            let usage = normalize_usage_snapshot(body.as_bytes()).unwrap().usage;
+            let primary = usage.primary.expect("the percent keeps the window");
+            assert_eq!(primary.used_percent, 50.0, "{reset}");
+            assert_eq!(primary.resets_at, None, "{reset}");
+        }
+    }
+
+    #[test]
     fn window_without_used_percent_is_dropped() {
         // The percent is the load-bearing field; without it there is no window.
         let body = br#"{ "rate_limit": { "primary_window": { "reset_at": 1782135879 } } }"#;
@@ -3291,6 +3304,8 @@ mod individual_limit_tests {
                 POPULATED_LIMIT.replace(r#", "reset_at": 1790812800"#, ""),
             ),
             ("string", POPULATED_LIMIT.replace("1790812800", r#""soon""#)),
+            ("zero", POPULATED_LIMIT.replace("1790812800", "0")),
+            ("negative", POPULATED_LIMIT.replace("1790812800", "-1")),
         ] {
             assert_ne!(
                 spend_control, POPULATED_LIMIT,
