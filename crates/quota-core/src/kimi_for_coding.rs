@@ -145,6 +145,8 @@ struct CodingPools {
     session: Option<KimiRatioPool>,
     weekly: Option<KimiRatioPool>,
     monthly: Option<KimiRatioPool>,
+    /// The part of `monthly` that Kimi Code used, not an allowance of its own.
+    monthly_code: Option<KimiRatioPool>,
 }
 
 /// The pool names [`decode_pools`] reads, used only to notice the others.
@@ -164,6 +166,7 @@ struct PoolNames {
     limit_5h: Option<serde_json::Value>,
     limit_7d: Option<serde_json::Value>,
     limit_month_total: Option<serde_json::Value>,
+    limit_month_code: Option<serde_json::Value>,
 }
 
 /// Names inside `usages` that insula does not read.
@@ -232,6 +235,11 @@ fn decode_pools(value: Option<&serde_json::Value>) -> (CodingPools, Vec<&'static
         monthly: decode_pool(
             object.get("limit_month_total"),
             "usages.limit_month_total",
+            &mut refusals,
+        ),
+        monthly_code: decode_pool(
+            object.get("limit_month_code"),
+            "usages.limit_month_code",
             &mut refusals,
         ),
     };
@@ -441,6 +449,27 @@ fn resolved_ratio_window(
     Some(window)
 }
 
+/// Kimi Code's share of what the monthly total has consumed.
+///
+/// Kimi's own CLI shows `limit_month_code` as the "code" part of the monthly
+/// row. A full slice never blocks calls by itself, so it must not become a
+/// window: a router would stop at it.
+fn monthly_breakdown(
+    total: &KimiRatioPool,
+    code: Option<&KimiRatioPool>,
+) -> Option<cortexkit_provider_usage::UsageBreakdown> {
+    let total = total.used_ratio.filter(|ratio| *ratio > 0.0)?;
+    let code = code?.used_ratio?;
+    Some(cortexkit_provider_usage::UsageBreakdown {
+        as_of: None,
+        window_started_at: None,
+        rows: vec![cortexkit_provider_usage::BreakdownRow {
+            key: "limit_month_code".to_string(),
+            share_percent: Some(round_2dp((code / total).min(1.0) * 100.0)),
+        }],
+    })
+}
+
 /// Publish weekly usage in primary and five-hour usage in secondary, so
 /// consumers keep the same slot identities whether readings are ratios or counts.
 /// Optional malformed pools never discard sibling pools or count-based windows.
@@ -488,6 +517,7 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         let mut window = ratio_window(pool, None);
         // The wire key explicitly names a month, but states no duration in days.
         window.window_kind = Some(cortexkit_provider_usage::window_kind::MONTHLY.to_string());
+        window.breakdown = monthly_breakdown(pool, pools.monthly_code.as_ref());
         crate::model::ExtraWindow {
             id: Some("kimi-monthly".to_string()),
             title: Some("Total usage".to_string()),
@@ -1244,6 +1274,34 @@ mod tests {
                 .used_percent,
             133.33
         );
+    }
+
+    #[test]
+    fn the_code_part_of_the_monthly_total_is_a_breakdown_and_never_a_window() {
+        let monthly = |body: &str| {
+            let extras = normalize_usage(body.as_bytes())
+                .unwrap()
+                .extra_rate_windows
+                .unwrap();
+            assert_eq!(extras.len(), 1, "a router reads every window as a limit");
+            extras.into_iter().next().unwrap().window.unwrap()
+        };
+        let window = monthly(
+            r#"{"usages":{"limit_month_total":{"used_ratio":0.4},"limit_month_code":{"used_ratio":0.3}}}"#,
+        );
+        assert_eq!(window.used_percent, 40.0);
+        let rows = window.breakdown.unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "limit_month_code");
+        assert_eq!(rows[0].share_percent, Some(75.0));
+
+        for body in [
+            r#"{"usages":{"limit_month_total":{"used_ratio":0},"limit_month_code":{"used_ratio":0}}}"#,
+            r#"{"usages":{"limit_month_total":{"used_ratio":0.4}}}"#,
+            r#"{"usages":{"limit_month_total":{"used_ratio":0.4},"limit_month_code":{"used_ratio":"x"}}}"#,
+        ] {
+            assert_eq!(monthly(body).breakdown, None, "{body}");
+        }
     }
 
     #[test]

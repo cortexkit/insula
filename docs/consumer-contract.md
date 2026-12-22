@@ -1180,9 +1180,16 @@ unchanged and do not carry `modelScope`.
 
 ### 6.5 `breakdown`: who consumed a window
 
-`breakdown` is optional on every window. Today only `claude`'s weekly
-all-models window (`secondary`, `windowMinutes: 10080`) carries it, read from
-`seven_day_breakdown` on Anthropic's `/api/oauth/usage`.
+`breakdown` is optional on every window. Two windows carry it today:
+
+- `claude`'s weekly all-models window (`secondary`, `windowMinutes: 10080`),
+  read from `seven_day_breakdown` on Anthropic's `/api/oauth/usage`.
+- `kimi-for-coding`'s monthly total (`kimi-monthly`), with one row,
+  `limit_month_code`: the part Kimi Code used. The rest was used by other
+  benefits of the same Kimi membership, so this row alone does not sum to 100.
+  It is not a limit of its own.
+
+The Claude form:
 
 ```json
 "breakdown": {
@@ -1197,8 +1204,8 @@ all-models window (`secondary`, `windowMinutes: 10080`) carries it, read from
 }
 ```
 
-- **`sharePercent` is a share of consumption, not a used percent.** Rows sum to
-  about 100 whatever the window's `usedPercent`; the part of `usedPercent` a
+- **`sharePercent` is a share of consumption, not a used percent.** Claude's rows
+  sum to about 100 whatever the window's `usedPercent`; the part of `usedPercent` a
   surface accounts for is `usedPercent * sharePercent / 100`. Every published
   share is within 0..=100.
 - **`key` is the upstream's category key, verbatim** and open-ended. Handle
