@@ -3,7 +3,8 @@
 //! The cookies of a `cookie:qoder.com` vault deposit are sent with Qoder's
 //! browser headers. The base quota and optional shared quota are
 //! merged into one primary percentage window. A zero-cap member reading can
-//! also carry an undated organization credit pool.
+//! also carry one pool of the organization's credits: the Teams or enterprise
+//! package, or the share an enterprise dashboard assigns to this member.
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
 //! logged-in Qoder session. Endpoint and request headers, base/shared
@@ -21,6 +22,10 @@
 //! plugin is where to look for later changes. (Recorded for
 //! `scripts/parity-citations.py`, which reports a cited file that is gone at the
 //! current anchor until its module says what replaced it.)
+//!
+//! The organization requests, and ignoring reset times at or below zero, are from
+//! CodexBar v0.88.0 `Sources/CodexBarCore/Resources/Plugins/qoder.js`, checked with
+//! samples from `TestsPlugin/QoderTeamsOrgBalanceTests.swift` at the same tag.
 
 use std::time::{Duration, Instant};
 
@@ -45,6 +50,9 @@ const COOKIE_FAMILY: &str = "cookie:qoder.com";
 
 const USAGE_URL: &str = "https://qoder.com/api/v2/me/usages/big_model_credits";
 const ORGANIZATION_USAGE_URL: &str = "https://qoder.com/sash/api/v2/me/usage";
+const SHARED_USAGE_URL: &str =
+    "https://qoder.com/api/v1/me/organization-shared-usages/big_model_credits";
+const USER_PLAN_URL: &str = "https://qoder.com/api/v1/me/userplan";
 const ORIGIN: &str = "https://qoder.com";
 const REFERER: &str = "https://qoder.com/account/usage";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,23 +150,27 @@ fn merged_usage_percentage(
     )
 }
 
-fn parse_reset_at(value: &Value) -> Option<String> {
-    if let Some(value) = value.as_str() {
-        let date = chrono::DateTime::parse_from_rfc3339(value.trim()).ok()?;
-        return Some(
-            date.with_timezone(&chrono::Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-        );
-    }
-
-    let value = value.as_f64()?;
-    let seconds = if value > 10_000_000_000.0 {
-        value / 1000.0
+/// A date Qoder sends as RFC 3339 text or as epoch seconds or milliseconds.
+///
+/// Zero and earlier are how an unset date is encoded, as a number or as the
+/// text `1970-01-01T00:00:00Z`, so they mean "not stated" rather than a time.
+fn parse_date(value: &Value) -> Option<String> {
+    let seconds = if let Some(text) = value.as_str() {
+        chrono::DateTime::parse_from_rfc3339(text.trim())
+            .ok()?
+            .timestamp()
     } else {
-        value
+        let number = value.as_f64()?;
+        let seconds = if number > 10_000_000_000.0 {
+            number / 1000.0
+        } else {
+            number
+        };
+        seconds as i64
     };
-    env::epoch_to_iso8601(seconds as i64)
+    (seconds > 0)
+        .then(|| env::epoch_to_iso8601(seconds))
+        .flatten()
 }
 
 /// Normalize Qoder's member quota response into one primary usage window.
@@ -181,7 +193,7 @@ fn normalize_member(body: &[u8]) -> Result<(Usage, bool), FetchError> {
         .as_ref()
         .and_then(|quota| quota.quota_summary.as_ref());
     let used_percent = merged_usage_percentage(base, shared)?.clamp(0.0, 100.0);
-    let resets_at = response.next_reset_at.as_ref().and_then(parse_reset_at);
+    let resets_at = response.next_reset_at.as_ref().and_then(parse_date);
     let zero_cap = base.limit_value == 0.0 && shared.is_none_or(|quota| quota.limit_value == 0.0);
 
     let usage = Usage {
@@ -203,6 +215,19 @@ fn normalize_member(body: &[u8]) -> Result<(Usage, bool), FetchError> {
         extra_rate_windows: None,
     };
     Ok((usage, zero_cap))
+}
+
+/// Which kind of dashboard the account has, read before the rest of the body
+/// because an `enterprise` one carries no `qoderUsage`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Presentation {
+    display_mode: String,
+}
+
+fn is_enterprise_dashboard(body: &[u8]) -> bool {
+    serde_json::from_slice::<Presentation>(body)
+        .is_ok_and(|response| response.display_mode == "enterprise")
 }
 
 #[derive(Deserialize)]
@@ -249,16 +274,16 @@ fn credit_difference(cap: &Amount, used: &Amount) -> Option<Amount> {
 }
 
 fn normalize_organization(body: &[u8]) -> Option<Pool> {
-    // CodexBar v0.87.0, Sources/CodexBarCore/Resources/Plugins/qoder.js:
-    // the organization usage response (`/sash/api/v2/me/usage`) identifies Teams and
-    // describes the separate package;
+    // CodexBar v0.88.0, Sources/CodexBarCore/Resources/Plugins/qoder.js:
+    // the organization usage response (`/sash/api/v2/me/usage`) identifies a Teams or
+    // enterprise member and describes the separate package;
     // its top-level usage dates are not dates for that package.
     let response: OrganizationResponse =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).ok()?;
     let usage = response.qoder_usage;
     let package = usage.org_resource_package;
     if response.display_mode != "qoder"
-        || usage.user_type != "teams"
+        || !matches!(usage.user_type.as_str(), "teams" | "enterprise")
         || usage
             .usage_type
             .as_deref()
@@ -285,18 +310,113 @@ fn normalize_organization(body: &[u8]) -> Option<Pool> {
         ),
     };
 
-    Some(Pool {
+    Some(organization_pool(cap, remaining, basis, spendable))
+}
+
+fn organization_pool(
+    total: Amount,
+    remaining: Option<Amount>,
+    basis: PoolBasis,
+    spendable: Option<bool>,
+) -> Pool {
+    Pool {
         id: "organization_credits".to_string(),
         label: "Organization credits".to_string(),
         funding: PoolFunding::Unknown,
         remaining,
-        total: Some(cap),
+        total: Some(total),
         basis,
         spendable,
         resets_at: None,
         expires_at: None,
         unlimited: None,
-    })
+    }
+}
+
+/// The enterprise credit response. It also carries `organization_pool`, which
+/// is left undeclared on purpose: that figure covers the whole organization, so
+/// publishing it would show one member everybody's balance as their own.
+#[derive(Deserialize)]
+struct SharedUsageResponse {
+    shared_quota: SharedQuota,
+}
+
+#[derive(Deserialize)]
+struct SharedQuota {
+    quota_summary: SharedQuotaSummary,
+}
+
+/// The same fields as [`QoderQuotaSummary`], kept as written so the published
+/// amounts never pass through a float.
+#[derive(Deserialize)]
+struct SharedQuotaSummary {
+    #[serde(rename = "usedValue", alias = "used_value")]
+    used: Box<RawValue>,
+    #[serde(rename = "limitValue", alias = "limit_value")]
+    limit: Box<RawValue>,
+    #[serde(rename = "remainingValue", alias = "remaining_value")]
+    remaining: Option<Box<RawValue>>,
+}
+
+fn normalize_shared_usage(body: &[u8]) -> Option<Pool> {
+    let response: SharedUsageResponse =
+        crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).ok()?;
+    let summary = response.shared_quota.quota_summary;
+    let limit = credit_amount(&summary.limit).filter(|amount| amount.minor > 0)?;
+    let used = credit_amount(&summary.used)?;
+    let (remaining, basis) = match summary.remaining {
+        Some(raw) => (credit_amount(&raw)?, PoolBasis::Reported),
+        None => (credit_difference(&limit, &used)?, PoolBasis::Derived),
+    };
+    // More left than the share ever held means the figures do not describe one
+    // balance, so none of them can be trusted.
+    if credit_difference(&remaining, &limit)?.minor > 0 {
+        return None;
+    }
+    Some(organization_pool(limit, Some(remaining), basis, None))
+}
+
+#[derive(Deserialize)]
+struct UserPlanResponse {
+    next_refresh_date: Option<Value>,
+    end_date: Option<Value>,
+}
+
+/// Date the pool from the member's plan: its next refresh or, when that is not
+/// stated, the day the plan ends. An end is an expiry, because nothing says the
+/// credits come back after it.
+fn date_pool(pool: &mut Pool, plan: &[u8]) {
+    let Ok(plan) =
+        crate::unread_keys::decode_reporting_unread::<UserPlanResponse>(PROVIDER_NAME, plan)
+    else {
+        return;
+    };
+    pool.resets_at = plan.next_refresh_date.as_ref().and_then(parse_date);
+    if pool.resets_at.is_none() {
+        pool.expires_at = plan.end_date.as_ref().and_then(parse_date);
+    }
+}
+
+/// Remove an empty allowance's "100% used" window beside credits the member can
+/// still draw on.
+///
+/// A member with no personal allowance has nothing to use up, so that figure
+/// would tell a consumer to avoid an account that has credits. An allowance that
+/// reads below 100% is left as Qoder stated it, and so is any window beside a
+/// pool that is empty or whose balance is unknown.
+fn drop_full_window_beside_usable_pool(usage: &mut Usage, pool: &Pool) {
+    let usable = pool
+        .remaining
+        .as_ref()
+        .is_some_and(|amount| amount.minor > 0);
+    if usable
+        && usage
+            .primary
+            .as_ref()
+            .is_some_and(|window| window.used_percent >= 100.0)
+    {
+        usage.primary = None;
+    }
 }
 
 /// The whole deposited header, or `None` when it holds no cookie.
@@ -328,6 +448,11 @@ pub struct QoderProvider {
     organization_http: Option<reqwest::Client>,
     usage_url: String,
     organization_usage_url: String,
+    shared_usage_url: String,
+    user_plan_url: String,
+    /// Time since a poll started; tests replace it to spend the budget for the
+    /// optional requests without waiting.
+    elapsed_since: Box<dyn Fn(Instant) -> Duration + Send + Sync>,
 }
 
 impl QoderProvider {
@@ -337,17 +462,56 @@ impl QoderProvider {
     ) -> Self {
         Self {
             http: crate::http::provider_client(),
-            // The optional probe never follows a redirect: the deposited cookie
-            // is sent to the configured usage endpoint at most once per poll.
+            // The optional requests never follow a redirect: the deposited cookie
+            // is sent to each configured endpoint at most once per poll.
             organization_http: crate::http::provider_client_without_redirects().ok(),
             usage_url: USAGE_URL.to_string(),
             organization_usage_url: ORGANIZATION_USAGE_URL.to_string(),
+            shared_usage_url: SHARED_USAGE_URL.to_string(),
+            user_plan_url: USER_PLAN_URL.to_string(),
+            elapsed_since: Box::new(|started| started.elapsed()),
             vault: crate::cookie_vault::CookieVault::new(
                 credential_source,
                 handle_loader,
                 COOKIE_FAMILY,
             ),
         }
+    }
+
+    /// The body of one optional request, or `None` for any failure.
+    ///
+    /// The time already spent is checked before every request rather than once,
+    /// because each may use its full timeout and the member reading must still be
+    /// delivered.
+    async fn optional_body(&self, url: &str, cookie: &str, started: Instant) -> Option<Vec<u8>> {
+        if (self.elapsed_since)(started) > ORGANIZATION_START_LIMIT {
+            return None;
+        }
+        usage_request(url, cookie, ORGANIZATION_TIMEOUT)
+            .send(self.organization_http.as_ref()?)
+            .await
+            .ok()
+    }
+
+    async fn organization_credits(&self, cookie: &str, started: Instant) -> Option<Pool> {
+        let body = self
+            .optional_body(&self.organization_usage_url, cookie, started)
+            .await?;
+        if !is_enterprise_dashboard(&body) {
+            return normalize_organization(&body);
+        }
+        let shared = self
+            .optional_body(&self.shared_usage_url, cookie, started)
+            .await?;
+        let mut pool = normalize_shared_usage(&shared)?;
+        // The balance stands without its date.
+        if let Some(plan) = self
+            .optional_body(&self.user_plan_url, cookie, started)
+            .await
+        {
+            date_pool(&mut pool, &plan);
+        }
+        Some(pool)
     }
 }
 
@@ -451,25 +615,19 @@ impl UsageProvider for QoderProvider {
             let body = usage_request(&self.usage_url, &cookie, REQUEST_TIMEOUT)
                 .send(&self.http)
                 .await?;
-            let (usage, zero_cap) = normalize_member(&body)?;
-            let mut entry = ProviderUsage::healthy(PROVIDER_NAME, None, source, usage);
-
-            // CodexBar v0.87.0 qoder.js probes only a valid zero-cap member and
-            // leaves time to deliver the member reading even if the probe fails.
-            if let Some(http) = self
-                .organization_http
-                .as_ref()
-                .filter(|_| zero_cap && started.elapsed() <= ORGANIZATION_START_LIMIT)
-            {
-                let body =
-                    usage_request(&self.organization_usage_url, &cookie, ORGANIZATION_TIMEOUT)
-                        .send(http)
-                        .await;
-                entry.spend = body
-                    .ok()
-                    .and_then(|body| normalize_organization(&body))
-                    .map(|pool| vec![pool]);
+            let (mut usage, zero_cap) = normalize_member(&body)?;
+            // Only a member with no personal credits is asked about: a readable
+            // allowance is the member's own quota, and no organization figure
+            // replaces it.
+            let mut pool = None;
+            if zero_cap {
+                pool = self.organization_credits(&cookie, started).await;
             }
+            if let Some(pool) = &pool {
+                drop_full_window_beside_usable_pool(&mut usage, pool);
+            }
+            let mut entry = ProviderUsage::healthy(PROVIDER_NAME, None, source, usage);
+            entry.spend = pool.map(|pool| vec![pool]);
             Ok(entry)
         }
         .await;
@@ -507,28 +665,103 @@ mod tests {
             "orgResourcePackage": {"used": 1200, "remaining": 3800, "cap": 5000, "available": true}
         }
     }"#;
+    // CodexBar v0.88.0, TestsPlugin/QoderTeamsOrgBalanceTests.swift:
+    // enterpriseOrganizationJSON, enterprise and shared.
+    const ENTERPRISE_PACKAGE: &str = r#"{
+        "displayMode": "qoder",
+        "qoderUsage": {
+            "userType": "enterprise", "expiresAt": 1798732800000,
+            "userQuota": null, "addOnQuota": null,
+            "orgResourcePackage": {
+                "total": 6000, "used": 2500, "remaining": 3500, "percentage": 42,
+                "unit": "credits", "available": true, "cap": 6000
+            }
+        }
+    }"#;
+    const ENTERPRISE: &str = r#"{
+        "displayMode": "enterprise",
+        "enterpriseUsage": {"detailUrl": "https://qoder.com/account/usage"}
+    }"#;
+    const SHARED: &str = r#"{
+        "shared_quota": {"quota_summary": {
+            "used_value": 1200, "limit_value": 5000, "remaining_value": 3800, "unit": "credits"
+        }},
+        "organization_pool": {
+            "used_value": 20000, "limit_value": 80000, "remaining_value": 60000
+        }
+    }"#;
+    const PLAN: &str = r#"{"next_refresh_date":1850000000000,"end_date":1860000000000}"#;
     const COOKIE: &str = "session=fixture; preferences=fixture";
     const MEMBER_REQUEST: &str = "GET /api/v2/me/usages/big_model_credits HTTP/1.1";
     const ORGANIZATION_REQUEST: &str = "GET /sash/api/v2/me/usage HTTP/1.1";
+    const SHARED_REQUEST: &str =
+        "GET /api/v1/me/organization-shared-usages/big_model_credits HTTP/1.1";
+    const PLAN_REQUEST: &str = "GET /api/v1/me/userplan HTTP/1.1";
+    const ENTERPRISE_REQUESTS: [&str; 4] = [
+        MEMBER_REQUEST,
+        ORGANIZATION_REQUEST,
+        SHARED_REQUEST,
+        PLAN_REQUEST,
+    ];
+    /// A status that makes the mock server accept a request and never answer it.
+    const HANG: u16 = 0;
 
     async fn mock_poll(member: (u16, &str), org: (u16, &str)) -> (FetchAttempt, Vec<String>) {
+        mock_routes(
+            &[
+                (MEMBER_REQUEST, member.0, member.1),
+                (ORGANIZATION_REQUEST, org.0, org.1),
+            ],
+            None,
+        )
+        .await
+    }
+
+    /// One poll of an enterprise member whose personal allowance is empty.
+    async fn mock_enterprise(
+        shared: (u16, &str),
+        plan: (u16, &str),
+        elapsed: Option<&[u64]>,
+    ) -> (FetchAttempt, Vec<String>) {
+        mock_routes(
+            &[
+                (MEMBER_REQUEST, 200, EMPTY_MEMBER),
+                (ORGANIZATION_REQUEST, 200, ENTERPRISE),
+                (SHARED_REQUEST, shared.0, shared.1),
+                (PLAN_REQUEST, plan.0, plan.1),
+            ],
+            elapsed,
+        )
+        .await
+    }
+
+    /// `elapsed` gives the milliseconds spent at each check of the time budget,
+    /// in order; without it the real clock is used.
+    async fn mock_routes(
+        routes: &[(&str, u16, &str)],
+        elapsed: Option<&[u64]>,
+    ) -> (FetchAttempt, Vec<String>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
-        let member = (member.0, member.1.to_string());
-        let org = (org.0, org.1.to_string());
+        let routes: Vec<(String, u16, String)> = routes
+            .iter()
+            .map(|(line, status, body)| (line.to_string(), *status, body.to_string()))
+            .collect();
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let request = crate::loopback::read_request(&mut stream).await;
-                let (status, body) = match request.lines().next().unwrap() {
-                    MEMBER_REQUEST => (member.0, member.1.as_str()),
-                    ORGANIZATION_REQUEST => (org.0, org.1.as_str()),
-                    _ => (404, "{}"),
-                };
+                let (status, body) = routes
+                    .iter()
+                    .find(|(line, _, _)| request.lines().next() == Some(line))
+                    .map_or((404, "{}"), |(_, status, body)| (*status, body.as_str()));
                 recorded.lock().unwrap().push(request);
+                if status == HANG {
+                    std::future::pending::<()>().await;
+                }
                 let response = format!(
                     "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\nlocation: /unexpected\r\n\r\n{body}",
@@ -545,6 +778,15 @@ mod tests {
         let loopback = |url| format!("{base}{}", reqwest::Url::parse(url).unwrap().path());
         provider.usage_url = loopback(USAGE_URL);
         provider.organization_usage_url = loopback(ORGANIZATION_USAGE_URL);
+        provider.shared_usage_url = loopback(SHARED_USAGE_URL);
+        provider.user_plan_url = loopback(USER_PLAN_URL);
+        if let Some(elapsed) = elapsed {
+            let elapsed: Vec<u64> = elapsed.into();
+            let checks = Mutex::new(elapsed.into_iter());
+            provider.elapsed_since = Box::new(move |_| {
+                Duration::from_millis(checks.lock().unwrap().next().expect("an extra check"))
+            });
+        }
         let handle = provider.handles().unwrap().remove(0);
         let attempt = provider.fetch_handle(&handle).await;
         server.abort();
@@ -557,6 +799,21 @@ mod tests {
             attempt,
             Arc::try_unwrap(requests).unwrap().into_inner().unwrap(),
         )
+    }
+
+    fn credits(minor: i64) -> Amount {
+        Amount {
+            minor,
+            exponent: 0,
+            unit: "credits".to_string(),
+        }
+    }
+
+    fn only_pool(attempt: &FetchAttempt) -> &Pool {
+        match attempt.pools.as_deref() {
+            Some([pool]) => pool,
+            other => panic!("expected exactly one pool, got {other:?}"),
+        }
     }
 
     fn assert_request_order(requests: &[String], expected: &[&str]) {
@@ -668,6 +925,257 @@ mod tests {
             assert!(
                 normalize_organization(ORGANIZATION.replace("3800", malformed).as_bytes())
                     .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enterprise_member_of_a_qoder_dashboard_gets_the_organization_package() {
+        let (attempt, requests) = mock_poll((200, EMPTY_MEMBER), (200, ENTERPRISE_PACKAGE)).await;
+        assert_request_order(&requests, &[MEMBER_REQUEST, ORGANIZATION_REQUEST]);
+        assert_eq!(
+            attempt.usage.as_ref().unwrap(),
+            &normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap()
+        );
+        let pool = only_pool(&attempt);
+        assert_eq!(pool.remaining, Some(credits(3500)));
+        assert_eq!(pool.total, Some(credits(6000)));
+        assert_eq!((&pool.resets_at, &pool.expires_at), (&None, &None));
+    }
+
+    /// `organization_pool` holds 60000 of 80000 credits in this sample, so a
+    /// reading taken from it could not produce these amounts.
+    #[tokio::test]
+    async fn an_enterprise_dashboard_publishes_only_the_members_share_with_its_refresh() {
+        let (attempt, requests) = mock_enterprise((200, SHARED), (200, PLAN), None).await;
+        assert_request_order(&requests, &ENTERPRISE_REQUESTS);
+        for request in &requests {
+            assert!(
+                request.lines().any(|line| line
+                    .split_once(':')
+                    .is_some_and(|(name, value)| name.eq_ignore_ascii_case("cookie")
+                        && value.trim() == COOKIE)),
+                "every request carries the deposited cookie"
+            );
+        }
+        assert_eq!(
+            attempt.usage.as_ref().unwrap(),
+            &normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap(),
+            "the plan's dates belong to the pool, not to the member window"
+        );
+        assert_eq!(
+            only_pool(&attempt),
+            &Pool {
+                id: "organization_credits".to_string(),
+                label: "Organization credits".to_string(),
+                funding: PoolFunding::Unknown,
+                remaining: Some(credits(3800)),
+                total: Some(credits(5000)),
+                basis: PoolBasis::Reported,
+                spendable: None,
+                resets_at: Some("2028-08-16T00:53:20Z".to_string()),
+                expires_at: None,
+                unlimited: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_enterprise_plan_without_a_refresh_date_gives_the_pool_an_expiry() {
+        for refresh in ["0", "-1", "\"0\"", "\"1970-01-01T00:00:00Z\"", "null"] {
+            let plan = PLAN.replace("1850000000000", refresh);
+            let (attempt, _) = mock_enterprise((200, SHARED), (200, &plan), None).await;
+            let pool = only_pool(&attempt);
+            assert_eq!(pool.resets_at, None, "{refresh}");
+            assert_eq!(
+                pool.expires_at.as_deref(),
+                Some("2028-12-09T18:40:00Z"),
+                "{refresh}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_undated_plan_keeps_the_enterprise_balance() {
+        for plan in [
+            (401, "{}"),
+            (403, "{}"),
+            (302, PLAN),
+            (200, "not JSON"),
+            (200, "{}"),
+            (200, r#"{"next_refresh_date":0,"end_date":-1}"#),
+        ] {
+            let (attempt, requests) = mock_enterprise((200, SHARED), plan, None).await;
+            assert_request_order(&requests, &ENTERPRISE_REQUESTS);
+            let pool = only_pool(&attempt);
+            assert_eq!(pool.remaining, Some(credits(3800)), "{plan:?}");
+            assert_eq!((&pool.resets_at, &pool.expires_at), (&None, &None));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_enterprise_share_keeps_the_member_and_asks_for_no_plan() {
+        for shared in [
+            (401, "{}"),
+            (302, SHARED),
+            (200, "not JSON"),
+            (
+                200,
+                r#"{"organization_pool":{"used_value":10,"limit_value":100}}"#,
+            ),
+            (
+                200,
+                r#"{"shared_quota":{"quota_summary":{"used_value":0,"limit_value":0}}}"#,
+            ),
+            (
+                200,
+                r#"{"shared_quota":{"quota_summary":{"used_value":-1,"limit_value":10}}}"#,
+            ),
+            (
+                200,
+                r#"{"shared_quota":{"quota_summary":{"used_value":0,"limit_value":1,"remaining_value":2}}}"#,
+            ),
+        ] {
+            let (attempt, requests) = mock_enterprise(shared, (200, PLAN), None).await;
+            assert_request_order(&requests, &ENTERPRISE_REQUESTS[..3]);
+            assert_eq!(
+                attempt.usage.unwrap(),
+                normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap(),
+                "{shared:?}"
+            );
+            assert_eq!(attempt.pools, None, "{shared:?}");
+        }
+    }
+
+    #[test]
+    fn enterprise_amounts_are_exact_and_a_missing_remainder_is_marked_derived() {
+        let precise = SHARED
+            .replace("5000", "10000000")
+            .replace("3800", "9007199.254740993");
+        let amount = normalize_shared_usage(precise.as_bytes())
+            .unwrap()
+            .remaining
+            .unwrap();
+        assert_eq!((amount.minor, amount.exponent), (9_007_199_254_740_993, 9));
+
+        let unstated = SHARED.replace("\"remaining_value\": 3800, ", "");
+        let pool = normalize_shared_usage(unstated.as_bytes()).unwrap();
+        assert_eq!(pool.remaining, Some(credits(3800)));
+        assert_eq!(pool.basis, PoolBasis::Derived);
+
+        for unreadable in ["\"3800\"", "-1"] {
+            let body = SHARED.replace("3800", unreadable);
+            assert!(normalize_shared_usage(body.as_bytes()).is_none());
+        }
+        // A stated remainder does not rescue a reading whose usage is negative.
+        let negative = SHARED.replace("1200", "-1");
+        assert!(normalize_shared_usage(negative.as_bytes()).is_none());
+    }
+
+    /// Each row lists the time spent at the check before each optional request;
+    /// one past the limit is where the poll must stop asking.
+    #[tokio::test]
+    async fn every_optional_request_is_skipped_once_the_time_budget_is_spent() {
+        for (elapsed, sent, has_pool) in [
+            (&[16_001][..], 1, false),
+            (&[16_000, 16_001][..], 2, false),
+            (&[0, 16_000, 16_001][..], 3, true),
+            (&[0, 0, 16_000][..], 4, true),
+        ] {
+            let (attempt, requests) =
+                mock_enterprise((200, SHARED), (200, PLAN), Some(elapsed)).await;
+            assert_request_order(&requests, &ENTERPRISE_REQUESTS[..sent]);
+            assert_eq!(attempt.pools.is_some(), has_pool, "{elapsed:?}");
+            assert_eq!(
+                attempt.usage.unwrap(),
+                normalize_usage(EMPTY_MEMBER.as_bytes()).unwrap()
+            );
+        }
+    }
+
+    /// A stalled plan request ends at the optional timeout, well before the
+    /// member request's fifteen seconds, and costs only the date.
+    #[tokio::test]
+    async fn a_stalled_plan_request_costs_only_the_date() {
+        let started = Instant::now();
+        let (attempt, requests) = mock_enterprise((200, SHARED), (HANG, ""), None).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_request_order(&requests, &ENTERPRISE_REQUESTS);
+        assert!(attempt.usage.unwrap().primary.is_some());
+        assert_eq!(attempt.pools.unwrap()[0].resets_at, None);
+    }
+
+    /// With no stated percentage an empty allowance reads as fully used, which
+    /// would steer a consumer away from an account that has shared credits.
+    #[tokio::test]
+    async fn an_empty_allowance_is_not_reported_full_beside_usable_shared_credits() {
+        let unstated = EMPTY_MEMBER.replace(", \"usage_percentage\": 0", "");
+        let stated_full =
+            EMPTY_MEMBER.replace("\"usage_percentage\": 0", "\"usage_percentage\": 100");
+        for member in [&unstated, &stated_full] {
+            let window = normalize_usage(member.as_bytes()).unwrap();
+            assert_eq!(window.primary.as_ref().unwrap().used_percent, 100.0);
+
+            for (organization, usable) in [
+                (ORGANIZATION.to_string(), true),
+                (ENTERPRISE.to_string(), true),
+                // Exhausted, unstated and unreadable balances offer nothing to
+                // draw on, so the member window stays.
+                (ORGANIZATION.replace("3800", "0"), false),
+                (
+                    ORGANIZATION
+                        .replace("\"remaining\": 3800, ", "")
+                        .replace("\"isQuotaExceeded\": false", "\"isQuotaExceeded\": true"),
+                    false,
+                ),
+                (ORGANIZATION.replace("3800", "\"3800\""), false),
+            ] {
+                let (attempt, _) = mock_routes(
+                    &[
+                        (MEMBER_REQUEST, 200, member),
+                        (ORGANIZATION_REQUEST, 200, &organization),
+                        (SHARED_REQUEST, 200, SHARED),
+                        (PLAN_REQUEST, 200, PLAN),
+                    ],
+                    None,
+                )
+                .await;
+                let expected = if usable {
+                    assert_eq!(only_pool(&attempt).remaining, Some(credits(3800)));
+                    Usage::default()
+                } else {
+                    window.clone()
+                };
+                assert_eq!(attempt.usage.unwrap(), expected, "{organization}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_at_or_below_zero_is_not_a_date() {
+        let reset = |value: &str| {
+            normalize_usage(NONEMPTY_MEMBER.replace("1800000000000", value).as_bytes())
+                .unwrap()
+                .primary
+                .unwrap()
+                .resets_at
+        };
+        for unset in [
+            "0",
+            "-1",
+            "0.5",
+            "\"0\"",
+            "\"-1\"",
+            "\"1970-01-01T00:00:00Z\"",
+            "\"0001-01-01T00:00:00Z\"",
+        ] {
+            assert_eq!(reset(unset), None, "{unset}");
+        }
+        for stated in ["1800000000", "1800000000000", "\"2027-01-15T08:00:00Z\""] {
+            assert_eq!(
+                reset(stated).as_deref(),
+                Some("2027-01-15T08:00:00Z"),
+                "{stated}"
             );
         }
     }
