@@ -14,7 +14,8 @@
 //! `DoubaoProviderDescriptor.swift:73-100`.
 //!
 //! The Ark fallback endpoint, body, Bearer auth, header parsing, and reset formats
-//! remain sourced from CodexBar (`DoubaoUsageFetcher.swift:89-182,216-247`). Ark's
+//! are sourced from CodexBar v0.88.0 (`DoubaoUsageFetcher.swift`, `probe` and
+//! `parseResetTime`), including which headers are enough to publish a window. Ark's
 //! request-rate pool maps to `primary` with no known `window_minutes`.
 
 use std::time::Duration;
@@ -125,39 +126,37 @@ pub struct DoubaoHeaderSnapshot {
 
 /// Normalize Ark rate-limit headers to [`Usage`]. Pure — unit-testable.
 ///
-/// Requires `x-ratelimit-reset-requests` (CodexBar `DoubaoUsageFetcher.swift:151-153`);
-/// without it the response has no window. `used_percent` follows CodexBar lines 41-58.
-pub fn normalize_usage(headers: &DoubaoHeaderSnapshot) -> Result<Usage, FetchError> {
-    let reset_raw = headers
+/// A window needs a readable positive limit and either a readable remaining count
+/// or HTTP 429, which itself states that the limit is used up. Without those the
+/// percentage would be invented, so the reading is a decode error. The reset is
+/// optional: a missing or unreadable one leaves only `resets_at` absent.
+pub fn normalize_usage(headers: &DoubaoHeaderSnapshot, status: u16) -> Result<Usage, FetchError> {
+    let (limit, remaining) = match (headers.limit_requests, headers.remaining_requests) {
+        (Some(limit), Some(remaining)) if limit > 0 => (limit, remaining),
+        (Some(limit), None) if limit > 0 && status == 429 => (limit, 0),
+        (None, None) if headers.reset_requests.is_none() => {
+            return Err(FetchError::Decode("no rate-limit headers".to_string()))
+        }
+        (limit, remaining) => {
+            return Err(FetchError::Decode(format!(
+                "unusable request-limit headers on HTTP {status}: \
+                 limit {limit:?}, remaining {remaining:?}"
+            )))
+        }
+    };
+
+    let used = limit.saturating_sub(remaining).max(0);
+    let used_percent = ((used as f64 / limit as f64) * 100.0).clamp(0.0, 100.0);
+    let resets_at = headers
         .reset_requests
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FetchError::Decode("no rate-limit headers".to_string()))?;
-
-    let resets_at = parse_reset_time(reset_raw).ok_or_else(|| {
-        FetchError::Decode(format!(
-            "unparseable x-ratelimit-reset-requests: {reset_raw}"
-        ))
-    })?;
-
-    let (remaining, limit) = (
-        headers.remaining_requests.unwrap_or(0),
-        headers.limit_requests.unwrap_or(0),
-    );
-
-    let used_percent = if limit > 0 {
-        let used = (limit - remaining).max(0);
-        ((used as f64 / limit as f64) * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+        .and_then(|reset| parse_reset_time(reset, Utc::now()));
 
     let primary = Some(RateWindow {
         window_kind: None,
         used_percent,
         raw_used_percent: None,
-        resets_at: Some(resets_at),
+        resets_at,
         window_minutes: None,
         used_count: None,
         total_count: None,
@@ -365,72 +364,57 @@ async fn fetch_coding_plan_usage(
     normalize_coding_plan_usage(&response_body)
 }
 
-/// Parse `x-ratelimit-reset-requests` — ISO8601, `1d2h3m4s` components, or bare
-/// seconds until reset. Mirrors CodexBar `DoubaoUsageFetcher.parseResetTime`
-/// (`216-247`).
-fn parse_reset_time(value: &str) -> Option<String> {
+/// Milliseconds per duration unit. `ms` comes before `m` because the first match
+/// wins, and `500ms` read as minutes would be 60,000 times too long.
+const DURATION_UNITS_MS: &[(&str, f64)] = &[
+    ("ms", 1.0),
+    ("d", 86_400_000.0),
+    ("h", 3_600_000.0),
+    ("m", 60_000.0),
+    ("s", 1_000.0),
+];
+
+/// Sum `1d2h3m4.5s250ms` components in milliseconds, ignoring case.
+///
+/// The whole text must be understood. A total of only the readable parts would
+/// publish a reset earlier than the one the server stated.
+fn parse_duration_ms(value: &str) -> Option<f64> {
+    let lowered = value.to_ascii_lowercase();
+    let mut rest = lowered.as_str();
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let number_len = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (number, tail) = rest.split_at(number_len);
+        let number: f64 = number.parse().ok()?;
+        let (unit_ms, next) = DURATION_UNITS_MS
+            .iter()
+            .find_map(|(unit, unit_ms)| Some((unit_ms, tail.strip_prefix(unit)?)))?;
+        total += number * unit_ms;
+        rest = next;
+    }
+    Some(total)
+}
+
+/// Parse `x-ratelimit-reset-requests`: an RFC 3339 date, `1d2h3m4s` components
+/// with optional decimals, or bare seconds until the reset. Formats follow
+/// `DoubaoUsageFetcher.parseResetTime`; unlike upstream, trailing text that is
+/// not a component means no reset rather than a partial one.
+fn parse_reset_time(value: &str, now: DateTime<Utc>) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if let Ok(date) = DateTime::parse_from_rfc3339(trimmed) {
+        return env::epoch_to_iso8601(date.timestamp());
+    }
+
+    let wait_ms = match trimmed.parse::<f64>() {
+        Ok(seconds) => seconds * 1000.0,
+        Err(_) => parse_duration_ms(trimmed)?,
+    };
+    if !wait_ms.is_finite() || wait_ms <= 0.0 {
         return None;
     }
-
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(
-            dt.with_timezone(&Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-        );
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.fZ") {
-        return Some(
-            dt.with_timezone(&Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-        );
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%SZ") {
-        return Some(
-            dt.with_timezone(&Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-        );
-    }
-
-    let mut seconds: f64 = 0.0;
-    let mut pos = 0;
-    let bytes = trimmed.as_bytes();
-    while pos < bytes.len() {
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == start || pos >= bytes.len() {
-            break;
-        }
-        let num: f64 = trimmed[start..pos].parse().ok()?;
-        let unit = bytes[pos] as char;
-        pos += 1;
-        seconds += match unit {
-            'd' => num * 86400.0,
-            'h' => num * 3600.0,
-            'm' => num * 60.0,
-            's' => num,
-            _ => return None,
-        };
-    }
-    if seconds > 0.0 {
-        let reset = Utc::now() + chrono::Duration::milliseconds((seconds * 1000.0).round() as i64);
-        return Some(reset.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-    }
-
-    if let Ok(secs) = trimmed.parse::<f64>() {
-        if secs > 0.0 {
-            let reset = Utc::now() + chrono::Duration::milliseconds((secs * 1000.0).round() as i64);
-            return Some(reset.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        }
-    }
-
-    None
+    // The header is outside our control, so a wait too long for a date must not panic.
+    let wait = chrono::Duration::try_milliseconds(wait_ms.round() as i64)?;
+    env::epoch_to_iso8601(now.checked_add_signed(wait)?.timestamp())
 }
 
 fn probe_body(model: &str) -> Vec<u8> {
@@ -511,7 +495,9 @@ impl DoubaoProvider {
         let mut last_error: Option<FetchError> = None;
         for model in PROBE_MODELS {
             match probe_model(&self.http, api_url, api_key, model).await {
-                Ok(response) => return normalize_usage(&headers_to_snapshot(&response)),
+                Ok(response) => {
+                    return normalize_usage(&headers_to_snapshot(&response), response.status)
+                }
                 Err(err) => {
                     if let FetchError::Upstream(ref msg) = err {
                         if msg.starts_with("HTTP 404") || msg.starts_with("HTTP 403") {
@@ -728,6 +714,18 @@ mod tests {
         );
     }
 
+    fn headers(
+        limit: Option<i64>,
+        remaining: Option<i64>,
+        reset: Option<&str>,
+    ) -> DoubaoHeaderSnapshot {
+        DoubaoHeaderSnapshot {
+            remaining_requests: remaining,
+            limit_requests: limit,
+            reset_requests: reset.map(str::to_string),
+        }
+    }
+
     #[test]
     fn normal_window_from_remaining_and_limit() {
         // (remaining, limit, reset, expected used percent): an ordinary reading
@@ -735,13 +733,11 @@ mod tests {
         for (remaining, limit, reset, used) in [
             (80, 100, "2026-06-22T18:00:00Z", 20.0),
             (0, 50, "2026-06-22T12:00:00Z", 100.0),
+            // An absurd count must not overflow the subtraction.
+            (i64::MIN, 50, "2026-06-22T12:00:00Z", 100.0),
         ] {
-            let headers = DoubaoHeaderSnapshot {
-                remaining_requests: Some(remaining),
-                limit_requests: Some(limit),
-                reset_requests: Some(reset.to_string()),
-            };
-            let usage = normalize_usage(&headers).unwrap();
+            let usage =
+                normalize_usage(&headers(Some(limit), Some(remaining), Some(reset)), 200).unwrap();
             let primary = usage.primary.unwrap();
             assert_eq!(primary.used_percent, used, "{remaining}/{limit}");
             assert_eq!(primary.resets_at.as_deref(), Some(reset));
@@ -751,48 +747,124 @@ mod tests {
 
     #[test]
     fn missing_reset_header_errors() {
-        let headers = DoubaoHeaderSnapshot {
-            remaining_requests: Some(10),
-            limit_requests: Some(100),
-            reset_requests: None,
-        };
-        let err = normalize_usage(&headers).unwrap_err();
-        assert!(matches!(err, FetchError::Decode(ref m) if m == "no rate-limit headers"));
+        // Only when the other rate-limit headers are missing too: readable counts
+        // are a real reading without a reset.
+        for status in [200, 429] {
+            let err = normalize_usage(&headers(None, None, None), status).unwrap_err();
+            assert!(
+                matches!(err, FetchError::Decode(ref m) if m == "no rate-limit headers"),
+                "{status}: {err:?}"
+            );
+        }
     }
 
     #[test]
-    fn garbage_reset_errors() {
-        let headers = DoubaoHeaderSnapshot {
-            remaining_requests: Some(1),
-            limit_requests: Some(10),
-            reset_requests: Some("not-a-date-or-duration".to_string()),
-        };
-        assert!(normalize_usage(&headers).is_err());
+    fn a_missing_or_malformed_reset_keeps_the_window_without_one() {
+        for reset in [None, Some("not-a-date-or-duration"), Some("1h30m soon")] {
+            let primary = normalize_usage(&headers(Some(100), Some(10), reset), 200)
+                .unwrap_or_else(|error| panic!("{reset:?} failed the reading: {error:?}"))
+                .primary
+                .unwrap();
+            assert_eq!(primary.used_percent, 90.0, "{reset:?}");
+            assert_eq!(primary.resets_at, None, "{reset:?}");
+        }
     }
 
     #[test]
-    fn parse_reset_iso8601() {
-        assert_eq!(
-            parse_reset_time("2026-06-22T15:30:00Z").as_deref(),
-            Some("2026-06-22T15:30:00Z")
-        );
+    fn a_429_with_a_limit_and_no_remaining_is_fully_used() {
+        let primary = normalize_usage(&headers(Some(1000), None, None), 429)
+            .unwrap()
+            .primary
+            .unwrap();
+        assert_eq!(primary.used_percent, 100.0);
+
+        // A stated remaining count is the better evidence, even on a refusal.
+        let primary = normalize_usage(&headers(Some(1000), Some(750), None), 429)
+            .unwrap()
+            .primary
+            .unwrap();
+        assert_eq!(primary.used_percent, 25.0);
+    }
+
+    /// No percentage is invented from a missing count, however good the reset is.
+    #[test]
+    fn unreadable_counts_are_a_decode_error_whatever_the_reset_says() {
+        for (limit, remaining, status) in [
+            (Some(100), None, 200),
+            (None, Some(10), 200),
+            (None, Some(10), 429),
+            (None, None, 200),
+            (None, None, 429),
+            (Some(0), Some(0), 200),
+            (Some(0), None, 429),
+        ] {
+            for reset in ["2026-06-22T18:00:00Z", "not-a-date-or-duration"] {
+                let result = normalize_usage(&headers(limit, remaining, Some(reset)), status);
+                assert!(
+                    matches!(result, Err(FetchError::Decode(_))),
+                    "limit {limit:?}, remaining {remaining:?}, HTTP {status}, {reset}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// Resets below are stated relative to this instant.
+    fn reset_from_noon(value: &str) -> Option<String> {
+        let noon = Utc.with_ymd_and_hms(2026, 6, 22, 12, 0, 0).unwrap();
+        parse_reset_time(value, noon)
     }
 
     #[test]
-    fn parse_reset_duration_components() {
-        let parsed = parse_reset_time("1h30m").expect("duration parse");
-        let dt = DateTime::parse_from_rfc3339(&parsed).unwrap();
-        let now = Utc::now();
-        let delta = dt.with_timezone(&Utc) - now;
-        assert!(delta.num_minutes() >= 89 && delta.num_minutes() <= 91);
+    fn parse_reset_dates() {
+        for (value, expected) in [
+            ("2026-06-22T15:30:00Z", Some("2026-06-22T15:30:00Z")),
+            ("2026-06-22T15:30:00.250Z", Some("2026-06-22T15:30:00Z")),
+            ("1970-01-01T00:00:00Z", None),
+            ("0001-01-01T00:00:00Z", None),
+        ] {
+            assert_eq!(reset_from_noon(value).as_deref(), expected, "{value}");
+        }
     }
 
     #[test]
-    fn parse_reset_bare_seconds() {
-        let parsed = parse_reset_time("120").expect("seconds parse");
-        let dt = DateTime::parse_from_rfc3339(&parsed).unwrap();
-        let delta = dt.with_timezone(&Utc) - Utc::now();
-        assert!(delta.num_seconds() >= 115 && delta.num_seconds() <= 125);
+    fn parse_reset_durations_and_bare_seconds() {
+        for (value, expected) in [
+            ("1h30m", "2026-06-22T13:30:00Z"),
+            ("1d2h3m4s", "2026-06-23T14:03:04Z"),
+            ("120", "2026-06-22T12:02:00Z"),
+            ("1.5", "2026-06-22T12:00:01Z"),
+            ("1.5h", "2026-06-22T13:30:00Z"),
+            ("1.5s", "2026-06-22T12:00:01Z"),
+            ("500ms", "2026-06-22T12:00:00Z"),
+            ("90000ms", "2026-06-22T12:01:30Z"),
+            ("1m500ms", "2026-06-22T12:01:00Z"),
+            ("1.5s500ms", "2026-06-22T12:00:02Z"),
+            ("1H30M", "2026-06-22T13:30:00Z"),
+            ("90000MS", "2026-06-22T12:01:30Z"),
+        ] {
+            assert_eq!(reset_from_noon(value).as_deref(), Some(expected), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_reset_that_is_not_fully_understood_is_no_reset() {
+        for value in [
+            "",
+            "0",
+            "0s",
+            "-5",
+            "nan",
+            "inf",
+            "1h30",
+            "1h soon",
+            "1h30x",
+            "1.2.3s",
+            "ms",
+            "1e300",
+            "999999999999999999d",
+        ] {
+            assert_eq!(reset_from_noon(value), None, "{value:?}");
+        }
     }
 
     #[test]
@@ -844,5 +916,35 @@ mod tests {
         assert!(
             matches!(result, Err(FetchError::Upstream(message)) if message.starts_with("HTTP 404"))
         );
+    }
+
+    /// The status decides whether a missing remaining count means "used up", so it
+    /// has to travel from the response to the normalizer.
+    #[tokio::test]
+    async fn a_429_without_a_remaining_header_reads_as_used_up_over_http() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::loopback::read_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\n\
+                      x-ratelimit-limit-requests: 1000\r\n\
+                      x-ratelimit-reset-requests: garbled\r\n\
+                      content-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let provider = DoubaoProvider::new();
+        let (result, ()) = tokio::join!(provider.fetch_ark_usage(&url, "fixture-key"), server);
+        let primary = result.unwrap().primary.unwrap();
+        assert_eq!(primary.used_percent, 100.0);
+        assert_eq!(primary.resets_at, None);
     }
 }

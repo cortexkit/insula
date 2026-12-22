@@ -1190,6 +1190,14 @@ unchanged and do not carry `modelScope`.
   no window. Accounts from mainland China and International both have
   `provider: "stepfun"`, and the entry doesn't say which service answered.
   Checked against CodexBar v0.88.0 fixtures only.
+- **`doubao`** Ark key lane: `primary` comes from the `x-ratelimit-*-requests`
+  response headers, on HTTP 200 and 429 alike. It needs a readable limit above
+  zero and a readable remaining count; a 429 with a limit and no readable
+  remaining count is 100% used. Anything less is `decode_failed`, never an
+  invented 0% or 100%. The reset header may be an RFC 3339 date, bare seconds, or
+  `d`/`h`/`m`/`s`/`ms` components with optional decimals, in any case. A missing
+  or not fully understood one leaves only `resetsAt` absent. Fixture-verified
+  only.
 
 **Proven by:** `a_monthly_usage_block_publishes_its_percent_without_a_fabricated_cadence`,
 `a_page_with_monthly_and_session_blocks_publishes_both`,
@@ -1208,7 +1216,10 @@ unchanged and do not carry `modelScope`.
 `normalizes_subscription_stats_into_two_extra_windows`,
 `monthly_ratio_pool_decodes_upstream_fixture`,
 `web_enrichment_cannot_duplicate_or_replace_coding_monthly_pool`,
-`no_usages_retains_complete_legacy_fixture`.
+`no_usages_retains_complete_legacy_fixture`,
+`a_missing_or_malformed_reset_keeps_the_window_without_one`,
+`a_429_with_a_limit_and_no_remaining_is_fully_used`,
+`unreadable_counts_are_a_decode_error_whatever_the_reset_says`.
 
 <a id="breakdown-who-consumed-a-window"></a>
 
@@ -1341,6 +1352,12 @@ and a reset only when the upstream reports one, so **a window at 100% with no
 `resetsAt` is a legal shape**. At least one upstream moves the reset out of an
 exhausted window's block, and others omit it. A live sample rarely shows this
 case, which is not evidence that it cannot occur.
+
+A stated reset that can't be a reset counts as none. Servers send `0`,
+`1970-01-01T00:00:00Z` or `0001-01-01T00:00:00Z` for a quota with nothing
+scheduled. The shared epoch-seconds conversion drops every value at or before the
+Unix epoch, as do the date strings of `antigravity`, `doubao` and `kilo`; the
+window stays.
 
 Any logic that sorts or selects on reset time must decide what an absent reset
 means. Treating it as "soonest" makes a provider with no evidence of recovery

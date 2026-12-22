@@ -209,6 +209,18 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_at_or_below_zero_leaves_the_window_without_one() {
+        for reset in [0, -1] {
+            let body = format!(
+                r#"{{"character_count":5,"character_limit":10,"next_character_count_reset_unix":{reset}}}"#
+            );
+            let primary = normalize_usage(body.as_bytes()).unwrap().primary.unwrap();
+            assert_eq!(primary.used_percent, 50.0, "{reset}");
+            assert_eq!(primary.resets_at, None, "{reset}");
+        }
+    }
+
+    #[test]
     fn invalid_subscription_fields_are_decode_errors() {
         assert_eq!(
             normalize_usage(br#"{"character_count":"10","character_limit":20}"#)

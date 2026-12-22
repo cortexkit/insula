@@ -127,7 +127,13 @@ pub fn read_credential_file(
 ///
 /// An explicit format cannot vary that way. Anything formatting a timestamp for
 /// the wire should use either this or `rfc3339_canonical`, never the default.
+///
+/// Zero and negative values are `None`. Servers send them for "nothing is
+/// scheduled", and publishing them would state a reset in 1970.
 pub fn epoch_to_iso8601(epoch_secs: i64) -> Option<String> {
+    if epoch_secs <= 0 {
+        return None;
+    }
     match Utc.timestamp_opt(epoch_secs, 0) {
         chrono::LocalResult::Single(dt) => Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         _ => None,
@@ -313,6 +319,15 @@ mod tests {
             epoch_to_iso8601(1782135879).as_deref(),
             Some("2026-06-22T13:44:39Z")
         );
+    }
+
+    #[test]
+    fn an_epoch_at_or_below_zero_is_no_date() {
+        // -62135596800 is 0001-01-01T00:00:00Z, the zero date of Go and Swift.
+        for epoch in [0, -1, -62_135_596_800, i64::MIN] {
+            assert_eq!(epoch_to_iso8601(epoch), None, "{epoch}");
+        }
+        assert_eq!(epoch_to_iso8601(1).as_deref(), Some("1970-01-01T00:00:01Z"));
     }
 
     /// A failed credential read is published to consumers, so it must describe
