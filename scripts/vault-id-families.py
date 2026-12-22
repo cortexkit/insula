@@ -209,6 +209,11 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:mistral", "apikey:mistral:fixture", "cookie:mistral.ai")]
     [['mistral'], ['mistral'], []]
+
+    Sakana claims only the API key family; its console cookie is environment-only:
+
+    >>> [claims(cid, fams) for cid in ("apikey:sakana", "apikey:sakana:fixture", "apikey:sakana-other", "cookie:console.sakana.ai")]
+    [['sakana'], ['sakana'], [], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

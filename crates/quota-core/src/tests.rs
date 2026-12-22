@@ -10510,6 +10510,8 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:litellm:fixture",
         "apikey:cline-pass",
         "apikey:chatbox",
+        "apikey:sakana",
+        "apikey:sakana:fixture",
     ] {
         assert!(
             crate::vault_handles::CREDENTIAL_FAMILIES

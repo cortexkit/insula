@@ -88,6 +88,9 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // A Chatbox AI license key. Chatbox sends it as the whole Authorization
     // header, and it also authorizes AI requests, not only quota reads.
     ("apikey:chatbox", "chatbox"),
+    // A Sakana AI API key, which reads the subscription windows and the
+    // pay-as-you-go balance. It replaces the environment-cookie lane.
+    ("apikey:sakana", "sakana"),
 ];
 
 /// Credential-id families a provider reads WITHOUT enumerating a lane for them.
@@ -212,6 +215,7 @@ enum ProviderKind {
     LiteLLM,
     ClinePass,
     Chatbox,
+    Sakana,
 }
 
 #[derive(Clone, Default)]
@@ -700,6 +704,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Chatbox)
     }
 
+    pub fn sakana_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Sakana)
+    }
+
     pub fn cookie_handles(&self, family: &str) -> Result<Vec<CredentialHandle>, HandlesError> {
         let mut handles = Vec::new();
         for kind in providers_for_id(family) {
@@ -816,6 +824,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "litellm" => Some(ProviderKind::LiteLLM),
         "clinepass" => Some(ProviderKind::ClinePass),
         "chatbox" => Some(ProviderKind::Chatbox),
+        "sakana" => Some(ProviderKind::Sakana),
         _ => None,
     }
 }
@@ -1147,6 +1156,31 @@ mod tests {
             "apikey:clinepass",
             "apikey:clinepass:main",
             "apikey:cline-passx",
+        ] {
+            assert!(providers_for_id(id).is_empty(), "{id} must stay unclaimed");
+        }
+    }
+
+    #[test]
+    fn the_sakana_key_is_the_only_sakana_family_and_has_no_alias() {
+        let families: Vec<_> = CREDENTIAL_FAMILIES
+            .iter()
+            .filter(|(_, provider)| *provider == "sakana")
+            .copied()
+            .collect();
+        assert_eq!(families, vec![("apikey:sakana", "sakana")]);
+        for id in ["apikey:sakana", "apikey:sakana:main"] {
+            let loader = VaultHandleLoader::default();
+            install(&loader, vec![row(id, "apikey")]);
+            assert_eq!(
+                loader.sakana_handles().unwrap(),
+                vec![CredentialHandle::scoped(id, "apikey")]
+            );
+        }
+        for id in [
+            "apikey:sakana-ai",
+            "apikey:sakanax",
+            "cookie:console.sakana.ai",
         ] {
             assert!(providers_for_id(id).is_empty(), "{id} must stay unclaimed");
         }
