@@ -194,7 +194,8 @@ Rules that follow from how those lanes read identity:
   `oauth:anthropic:<account>` login, and is used only after its owner is
   verified against that login;
 - a `cookie:kimi.com` deposit only adds subscription extras to
-  `kimi-for-coding`; usage comes from the API key.
+  `kimi-for-coding`; usage comes from the API key. It can supply the monthly
+  total that Kimi may leave out of the API key's reply.
 
 When a captured session expires, the entry degrades with
 `credential_rejected` and the provider is listed in the `cookieLoginsStale`
