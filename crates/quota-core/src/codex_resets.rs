@@ -535,6 +535,10 @@ pub struct RedemptionRecord {
     /// Needed only while a Claude POST may have landed without a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_grant_id: Option<ClaudeGrantId>,
+    /// Claude decided against the latest attempt, so it spent nothing. A new
+    /// attempt clears this, because its reply can be lost again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claude_declined: bool,
     /// Later presses that resumed this request instead of starting a spend.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reply_request_ids: Vec<String>,
@@ -1117,6 +1121,7 @@ impl RedemptionJournal {
             provider: codex_provider(),
             codex_credit_id: credit_id.filter(|id| !id.is_empty()).map(str::to_owned),
             claude_grant_id: None,
+            claude_declined: false,
             reply_request_ids: Vec::new(),
         });
         self.save(&records)?;
@@ -1214,6 +1219,19 @@ impl RedemptionJournal {
             if matching.is_none() && recent {
                 return Ok(ManualReservation::RecentlyReset(at));
             }
+            // A declined request has nothing left to finish. Resuming it would
+            // send its old grant for every later press, and a grant that has
+            // ended would keep the account from ever spending another one.
+            if matching.is_none()
+                && record.claude_declined
+                && record.claude_grant_id.as_ref().map(|id| id.0.as_str()) != grant
+            {
+                record.status = JournalStatus::Abandoned;
+                let old_id = record.redeem_request_id.clone();
+                self.save(&records)?;
+                eprintln!("{LOG_TAG} {provider} reset journal abandoned account_id={account_id} redeem_request_id={old_id}: declined by the provider");
+                continue;
+            }
             // A fresh press can finish an older pending request, but it never
             // sends a second provider id. Persist the link before the POST so
             // either client id can replay the first answer after a restart.
@@ -1253,6 +1271,7 @@ impl RedemptionJournal {
             provider: provider.to_owned(),
             codex_credit_id: None,
             claude_grant_id: claude_grant_id.clone(),
+            claude_declined: false,
             reply_request_ids: Vec::new(),
         });
         self.save(&records)?;
@@ -1317,6 +1336,7 @@ impl RedemptionJournal {
             })?;
         record.last_attempt_at = Some(attempted_at.to_rfc3339());
         record.attempt_count = record.attempt_count.saturating_add(1);
+        record.claude_declined = false;
         let attempt_count = record.attempt_count;
         let credit_id = record.codex_credit_id.clone();
         self.save(&records)?;
@@ -1324,6 +1344,26 @@ impl RedemptionJournal {
             "{LOG_TAG} {provider} reset journal attempt account_id={account_id} redeem_request_id={redeem_request_id} attempt_count={attempt_count}"
         );
         Ok(credit_id)
+    }
+
+    /// Note that the provider decided against the latest attempt of a pending
+    /// request, so a later press for another grant need not resume it.
+    fn mark_declined(
+        &self,
+        provider: &str,
+        account_id: &str,
+        redeem_request_id: &str,
+    ) -> Result<(), JournalError> {
+        let mut records = self.load()?;
+        let Some(record) = records.iter_mut().find(|record| {
+            record.is_for(provider, account_id)
+                && record.redeem_request_id == redeem_request_id
+                && record.status == JournalStatus::Pending
+        }) else {
+            return Ok(());
+        };
+        record.claude_declined = true;
+        self.save(&records)
     }
 
     pub fn resolve(
@@ -2633,7 +2673,8 @@ impl ResetCoordinator {
     /// `post`. An older pending request is resumed under its original id and
     /// selector, not replaced. Reservations inside the spend bound can refuse a
     /// new id, and recent resolutions can refuse even a pending retry. The
-    /// attempt is recorded before `post`; an error leaves it pending.
+    /// attempt is recorded before `post`; an error leaves it pending, but a
+    /// later press for another grant doesn't resume a request Claude declined.
     pub async fn manual_redeem<F, Fut>(
         &self,
         provider: &str,
@@ -2684,31 +2725,41 @@ impl ResetCoordinator {
                 credit_id,
             }) => (request_id, grant.map(|grant| grant.0).or(credit_id)),
         };
-        let result = post(provider_request_id.clone(), selector)
-            .await
-            .and_then(|outcome| {
-                let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
-                // Concurrent retries use the same upstream id. The first resolution
-                // wins locally too, so a late already_redeemed cannot replace reset.
-                if let Some(record) =
-                    self.journal
-                        .records()
-                        .map_err(unavailable)?
-                        .iter()
-                        .find(|record| {
-                            record.is_for(provider, account_id)
-                                && record.redeem_request_id == provider_request_id
-                                && record.status == JournalStatus::Resolved
-                        })
-                {
-                    return record.outcome().map_err(unavailable);
-                }
-                let resolved_at = self
-                    .journal
-                    .resolve_for(provider, account_id, &provider_request_id, outcome)
-                    .map_err(unavailable)?;
-                Ok((outcome, resolved_at))
-            });
+        let result = post(provider_request_id.clone(), selector).await;
+        if let Err(SavedResetError::ProviderDeclined { .. }) = &result {
+            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+            // The refusal is still the answer when it can't be noted; the
+            // request then stays pending as after any other failure.
+            if let Err(error) =
+                self.journal
+                    .mark_declined(provider, account_id, &provider_request_id)
+            {
+                eprintln!("{LOG_TAG} {provider} reset journal: refusal not recorded account_id={account_id}: {error}");
+            }
+        }
+        let result = result.and_then(|outcome| {
+            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+            // Concurrent retries use the same upstream id. The first resolution
+            // wins locally too, so a late already_redeemed cannot replace reset.
+            if let Some(record) =
+                self.journal
+                    .records()
+                    .map_err(unavailable)?
+                    .iter()
+                    .find(|record| {
+                        record.is_for(provider, account_id)
+                            && record.redeem_request_id == provider_request_id
+                            && record.status == JournalStatus::Resolved
+                    })
+            {
+                return record.outcome().map_err(unavailable);
+            }
+            let resolved_at = self
+                .journal
+                .resolve_for(provider, account_id, &provider_request_id, outcome)
+                .map_err(unavailable)?;
+            Ok((outcome, resolved_at))
+        });
         SavedResetResult {
             result,
             consume_attempted: true,
@@ -3758,6 +3809,7 @@ mod tests {
             manual: false,
             provider: codex_provider(),
             claude_grant_id: None,
+            claude_declined: false,
             codex_credit_id: None,
             reply_request_ids: Vec::new(),
             account_id: account.to_string(),

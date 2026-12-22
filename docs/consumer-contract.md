@@ -369,6 +369,10 @@ not the retry's time. For older journal records without a resolution timestamp,
 journaled and is decided afresh on each call. A pending Claude redemption resumes
 with the grant recorded when it was reserved, even when that grant no longer
 appears in the latest inventory. Its outcome comes from the provider's reply.
+The exception is a request Claude decided against (`ineligible` or
+`unavailable`), which spent nothing: after the 30-minute bound, a fresh id for
+another grant marks it abandoned and starts its own spend. Any other failure,
+`cooldown` included, is finished first.
 An older journal may have a pending Claude request without a recorded grant:
 it cannot be retried and returns `provider_unavailable` without a POST. Once its
 30-minute bound expires it is marked abandoned and no longer blocks a fresh id.

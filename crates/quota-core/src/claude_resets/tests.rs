@@ -751,3 +751,110 @@ fn journal_records_are_scoped_by_provider_and_old_journals_still_read() {
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(written.matches("\"provider\"").count(), 1, "{written}");
 }
+
+/// Move the journal's only request past the 30-minute bound.
+fn age_the_request(journal: &std::path::Path) {
+    let mut records: Value = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+    let past = json!((Utc::now() - chrono::Duration::minutes(31)).to_rfc3339());
+    records[0]["created_at"] = past.clone();
+    records[0]["last_attempt_at"] = past;
+    std::fs::write(journal, records.to_string()).unwrap();
+}
+
+/// A first request answered with `status` and `reply`, then a press half an hour
+/// later, when only `grant-later` is left. Returns the grants that were sent.
+async fn grants_sent_around_an_answer(status: u16, reply: &str) -> (Fixture, Vec<String>) {
+    let fixture = Fixture::new(two_session_grants()).await;
+    fixture.server.set_reply(status, reply);
+    assert!(fixture
+        .spend("phone-request-0001", "session")
+        .await
+        .result
+        .is_err());
+    fixture.server.set_usage(mock::usage_body(mock::eligible(
+        vec![mock::grant(
+            "grant-later",
+            "2099-02-01T00:00:00Z",
+            json!({"type": "session"}),
+        )],
+        None,
+    )));
+    assert!(fixture.provider.fetch_handle(&handle()).await.usage.is_ok());
+
+    // The bound holds whatever the first answer was.
+    assert!(matches!(
+        fixture.spend("phone-request-0002", "session").await.result,
+        Err(SavedResetError::RecentlyReset(_))
+    ));
+    age_the_request(&fixture.journal);
+    fixture.server.set_reply(200, r#"{"result":"reset"}"#);
+    let later = fixture.spend("phone-request-0003", "session").await;
+    assert_eq!(later.result.unwrap().0, ConsumeOutcome::Reset);
+    let sent = redeemed_grants(&fixture.server);
+    (fixture, sent)
+}
+
+#[tokio::test]
+async fn a_declined_request_does_not_block_a_later_spend() {
+    for reply in [
+        r#"{"result":"unavailable","reason":"expired"}"#,
+        r#"{"result":"ineligible","reason":"tier"}"#,
+    ] {
+        let (fixture, sent) = grants_sent_around_an_answer(200, reply).await;
+        assert_eq!(sent, ["grant-sooner", "grant-later"], "{reply}");
+        // The declined press never turns into a spend or a success.
+        assert!(fixture
+            .spend("phone-request-0001", "session")
+            .await
+            .result
+            .is_err());
+        assert_eq!(redeemed_grants(&fixture.server).len(), 2);
+    }
+}
+
+/// These answers don't say that nothing was spent, so the request is finished
+/// under its own grant before anything else can be spent.
+#[tokio::test]
+async fn an_undecided_request_is_still_finished_first() {
+    for (status, reply) in [
+        (503, "{}"),
+        (429, "{}"),
+        (403, "{}"),
+        (200, r#"{"result":"cooldown"}"#),
+        (200, r#"{"result":"something_new"}"#),
+    ] {
+        let (_, sent) = grants_sent_around_an_answer(status, reply).await;
+        assert_eq!(sent, ["grant-sooner", "grant-sooner"], "{status} {reply}");
+    }
+}
+
+/// A retry after the refusal makes the outcome unknown again when its own reply
+/// is lost.
+#[tokio::test]
+async fn a_lost_reply_after_a_refusal_is_undecided_again() {
+    let fixture = Fixture::new(two_session_grants()).await;
+    fixture.server.set_reply(200, r#"{"result":"unavailable"}"#);
+    let declined = fixture.spend("phone-request-0001", "session").await;
+    assert!(matches!(
+        declined.result,
+        Err(SavedResetError::ProviderDeclined { .. })
+    ));
+    fixture.server.set_reply(503, "{}");
+    assert!(fixture
+        .spend("phone-request-0001", "session")
+        .await
+        .result
+        .is_err());
+    age_the_request(&fixture.journal);
+    fixture
+        .server
+        .set_usage(mock::usage_body(mock::eligible(vec![], None)));
+    assert!(fixture.provider.fetch_handle(&handle()).await.usage.is_ok());
+    fixture.server.set_reply(200, r#"{"result":"reset"}"#);
+    assert!(fixture
+        .spend("phone-request-0002", "session")
+        .await
+        .result
+        .is_ok());
+    assert_eq!(redeemed_grants(&fixture.server), ["grant-sooner"; 3]);
+}
