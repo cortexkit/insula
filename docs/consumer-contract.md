@@ -1602,7 +1602,11 @@ git diff cortexkit-provider-usage-v<yours>..cortexkit-provider-usage-v<latest> \
   amount unknown", never as zero. `codex` publishes this shape for an account
   whose plan has credits but whose balance is `null`.
 - **Pools and no windows**: a provider that sells only credit publishes
-  `usage: {}` beside a non-empty `spend`, and the entry is healthy.
+  `usage: {}` beside a non-empty `spend`, and the entry is healthy. `qoder`
+  publishes the same shape for a member with no personal allowance whose
+  organization pool has credits left, when the member window would read 100%
+  used: that member has nothing to use up, so the window is left out rather
+  than shown as full ([section 7.23](#qoder-organization-credits)).
 - **A pool without `resetsAt`** means the period was not stated, never that the
   pool does not renew.
 - **`expiresAt`** is when unused credit in the pool lapses, as the provider
@@ -2396,30 +2400,61 @@ does not identify one; the vault loader refuses competing deposits.
 Verified against [CodexBar v0.86.0's Venice tests](https://github.com/steipete/CodexBar/blob/v0.86.0/Tests/CodexBarTests/VeniceUsageFetcherTests.swift)
 and local mock servers, not a live account.
 
-### 7.23 `qoder`: Teams organization credits
+<a id="qoder-organization-credits"></a>
+
+### 7.23 `qoder`: Teams and enterprise organization credits
 
 Qoder uses only its existing `cookie:qoder.com` deposit. When the member
 endpoint returns a valid zero combined base/shared credit cap, insula tries
 `GET https://qoder.com/sash/api/v2/me/usage` once with the same cookie and
-origin. The optional request has a three-second timeout and does not follow
-redirects. It is not made after a failed member read or for a positive member
-cap, even if those member credits are exhausted. The supplemental response
-identifies the plan: a Personal response never publishes an organization pool.
+origin. Its `displayMode` decides where the organization credits are read:
 
-A readable Teams credit package appears as one `spend` pool, `organization_credits`,
-with unit `credits` (not a currency), `funding: unknown`, and no reset or expiry.
-Its stated remainder, including zero, is exact and has `basis: reported`.
-Positive reported credit takes precedence over an exceeded flag. If the flag
-is set with no numeric remainder, the pool has `spendable: false`, `basis: unstated`,
-and no `remaining`. Otherwise, when the remainder is unstated and both counters
-are readable, insula derives it from cap minus usage, floored at zero, with
-`basis: derived`.
+- **`qoder`**: the organization package in that response, for a Teams or
+  enterprise member. A Personal response never publishes an organization pool.
+- **`enterprise`**: `GET
+  https://qoder.com/api/v1/me/organization-shared-usages/big_model_credits`,
+  using only `shared_quota.quota_summary`, the member's own share. The
+  `organization_pool` beside it covers the whole organization and is never
+  published. After a readable share, `GET https://qoder.com/api/v1/me/userplan`
+  supplies the date.
+
+Each optional request has a three-second timeout, does not follow redirects and
+is skipped once 16 seconds of the poll have passed. None is made after a failed
+member read or for a positive member cap, even if those member credits are
+exhausted.
+
+A readable balance appears as one `spend` pool, `organization_credits`, with
+unit `credits` (not a currency) and `funding: unknown`. Its stated remainder,
+including zero, is exact and has `basis: reported`. Positive reported credit
+takes precedence over an exceeded flag. If the flag is set with no numeric
+remainder, the pool has `spendable: false`, `basis: unstated`, and no
+`remaining`. Otherwise, when the remainder is unstated and both counters are
+readable, insula derives it from cap minus usage, floored at zero, with
+`basis: derived`. An enterprise share that states more credits left than its
+limit is not published.
+
+A package read from the `qoder` dashboard has no reset or expiry. An enterprise
+share has `resetsAt` from the plan's `next_refresh_date` or, when no usable
+refresh date is stated, `expiresAt` from its `end_date`; never both. If the plan
+can't be read, the balance is published without a date.
 
 The member window and its reset always come from the member endpoint, even
-when the supplemental response supplies refresh or expiry dates. An unavailable
-or unreadable organization package or a failed optional request leaves `spend`
-absent without affecting the member reading or the cookie's status. Verified
-against [CodexBar v0.87.0's Teams fixtures](https://github.com/steipete/CodexBar/blob/v0.87.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
+when a supplemental response supplies refresh or expiry dates. **In one case the
+member window is left out:** the member's cap is zero, the window would read 100%
+used, and the organization pool has credits left. The entry is then healthy with
+`usage: {}` beside the pool ([section 7.7](#absent-empty-and-present)). A member
+with no personal allowance has nothing to use up, and a full window would steer
+consumers away from an account with credits. A zero-cap window that Qoder states
+below 100% stays, and so does any window beside a pool that is exhausted or
+whose balance is unknown.
+
+A date at or below zero, as a number or as text such as `1970-01-01T00:00:00Z`,
+means the date was not stated.
+
+An unavailable or unreadable organization balance or a failed optional request
+leaves `spend` absent without affecting the member reading or the cookie's
+status. Verified against
+[CodexBar v0.88.0's organization balance fixtures](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
 and local mock servers, not a live account.
 
 <a id="fields-on-the-account-not-the-window"></a>
