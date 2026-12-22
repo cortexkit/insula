@@ -1,0 +1,9 @@
+[
+  {
+    "name": "CodexBar (provider code translated to Rust)",
+    "version": "v0.87.0",
+    "license": "MIT",
+    "source": "https://github.com/steipete/CodexBar/tree/v0.87.0",
+    "text_file": "CodexBar.txt"
+  }
+]
