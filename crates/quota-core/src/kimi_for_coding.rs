@@ -178,6 +178,28 @@ fn unread_pool_names(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Entries of `limits` after the first, which is the only one published.
+/// Named by position and stated length, so a longer limit Kimi enforces there
+/// shows in the log.
+fn unread_limits(limits: &[KimiRateLimit]) -> Vec<String> {
+    limits
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, limit)| {
+            let minutes = limit
+                .window
+                .as_ref()
+                .and_then(|value| serde_json::from_value::<KimiWindow>(value.clone()).ok())
+                .and_then(|window| window.duration_minutes());
+            match minutes {
+                Some(minutes) => format!("limits[{index}] ({minutes} minutes)"),
+                None => format!("limits[{index}] (unknown length)"),
+            }
+        })
+        .collect()
+}
+
 fn decode_pool(
     value: Option<&serde_json::Value>,
     field: &'static str,
@@ -431,7 +453,11 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body)
             .map_err(|e| FetchError::Decode(format!("kimi coding usage not decodable: {e}")))?;
 
-    crate::unread_keys::report_unread(PROVIDER_NAME, unread_pool_names(body));
+    let mut unread = unread_pool_names(body);
+    unread.extend(unread_limits(
+        response.limits.as_deref().unwrap_or_default(),
+    ));
+    crate::unread_keys::report_unread(PROVIDER_NAME, unread);
     let (pools, refusals) = decode_pools(response.usages.as_ref());
     let weekly = response.usage.as_ref();
     let primary = resolved_ratio_window(
@@ -1218,6 +1244,25 @@ mod tests {
                 .used_percent,
             133.33
         );
+    }
+
+    #[test]
+    fn limits_after_the_first_are_reported_with_their_length() {
+        let body = br#"{"usage":{"limit":"100","used":"3"},"limits":[
+            {"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","used":"9"}},
+            {"window":{"duration":31,"timeUnit":"TIME_UNIT_DAY"},"detail":{"limit":"100","used":"100"}},
+            {"window":{"duration":1,"timeUnit":"TIME_UNIT_MONTH"}}]}"#;
+        normalize_usage(body).unwrap();
+        for name in ["limits[1] (44640 minutes)", "limits[2] (unknown length)"] {
+            assert!(
+                crate::unread_keys::was_reported(PROVIDER_NAME, name),
+                "{name}"
+            );
+        }
+        assert!(!crate::unread_keys::was_reported(
+            PROVIDER_NAME,
+            "limits[0] (300 minutes)"
+        ));
     }
 
     #[test]
