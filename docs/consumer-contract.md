@@ -1318,7 +1318,7 @@ verify an owner and a credential suffix is not an identity. A listed key is
 the only source for the row, even when it cannot be read or its request fails.
 There are no redirects or cross-region retries. With competing key deposits,
 insula uses neither key nor the cookie and reports `credential_unusable`
-without `apiProvider`. With no key, the existing cookie lane remains available
+without `apiProvider`. With no key, the console cookie lane below serves the row
 and does not publish `apiProvider`.
 
 The primary window carries the exact used and total credit counts. A MiMo
@@ -1332,6 +1332,23 @@ HTTP 401 is `credential_rejected` and is reported to the vault with the served
 record version. A 403 is `upstream_failed` (permission to read quota may be
 missing) and is not reported; other non-200 statuses are also `upstream_failed`.
 
+**Console session.** With no key, a `cookie:mimo.mi.com[:<account>]` deposit reads
+`https://mimo.mi.com/api/v1/tokenPlan/usage`. The primary window is `monthly`
+and carries a percentage without counts. `resetsAt` comes from a second request,
+`/api/v1/tokenPlan/detail`, which runs beside the first for at most 3 seconds. If
+it fails, is refused or is too slow, the usage is published without `resetsAt`.
+Only the usage request decides the row's error: HTTP 401, 403 or a redirect to
+the sign-in page is `credential_rejected`, never reported to the vault. A deposit
+without `mimo-mi-st_serviceToken` or `userId` is `credential_absent`; one with
+two different values for a cookie insula sends is `credential_unusable`. Neither
+is sent.
+
+MiMo moved its console from `platform.xiaomimimo.com` to `mimo.mi.com`, and old
+sessions don't work there. Any number of `cookie:xiaomimimo.com` deposits publish
+one `credential_unusable` row that asks for a new sign-in at `mimo.mi.com`.
+insula neither reads nor sends them, and ignores them completely once a
+`cookie:mimo.mi.com` deposit or a Token Plan key is listed.
+
 **Proven by:** `selected_regional_key_owns_the_row_and_uses_only_its_endpoint`,
 `vault_read_failure_does_not_fall_back_to_cookie`,
 `competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane`,
@@ -1340,8 +1357,18 @@ missing) and is not reported; other non-200 statuses are also `upstream_failed`.
 `exhausted_and_over_cap_credit_counts_are_preserved`,
 `mimo_primary_can_report_exact_overage_but_the_other_bounds_hold`,
 `only_exact_reported_utc_boundaries_define_the_period`,
-`missing_or_invalid_counts_and_dates_do_not_become_usage`, and
-`zero_allowance_reports_no_quota_without_inventing_a_window`.
+`missing_or_invalid_counts_and_dates_do_not_become_usage`,
+`zero_allowance_reports_no_quota_without_inventing_a_window`,
+`the_console_gets_only_its_own_cookies_with_its_origin_and_referer`,
+`an_incomplete_or_mixed_session_is_refused_without_a_request`,
+`a_refused_usage_request_fails_the_row_and_never_reaches_the_vault`,
+`a_failing_detail_request_still_publishes_the_usage`,
+`a_slow_detail_request_still_publishes_the_usage`,
+`the_two_console_requests_run_side_by_side`,
+`a_failed_usage_request_does_not_wait_for_the_detail_request`,
+`old_console_sessions_ask_for_a_new_sign_in_without_being_read`,
+`an_old_console_session_is_ignored_beside_a_new_one`, and
+`a_plan_key_keeps_first_place_over_both_console_families`.
 
 ### 6.9 `mistral`: API and Vibe budgets
 
@@ -3078,7 +3105,7 @@ match. Capture tools take the URL from this table:
 | `cookie:ampcode.com:<account>` | amp | `https://ampcode.com/settings` |
 | `cookie:qoder.com:<account>` | qoder | `https://qoder.com/api/v2/me/usages/big_model_credits` |
 | `cookie:qwencloud.com:<account>` | qwen-cloud | `https://cs-data.qwencloud.com/data/api.json` |
-| `cookie:xiaomimimo.com:<account>` | mimo | `https://platform.xiaomimimo.com/api/v1/tokenPlan/usage` |
+| `cookie:mimo.mi.com:<account>` | mimo | `https://mimo.mi.com/api/v1/tokenPlan/usage` |
 | `cookie:cursor.com:<account>` | cursor | `https://cursor.com/api/usage-summary` |
 | `cookie:factory.ai:<account>` | factory | `https://api.factory.ai/api/billing/limits` |
 | `cookie:langdock.com:<account>` | langdock | `https://app.langdock.com/api/trpc/usageSettings.getPersonalUsage` |
@@ -3105,6 +3132,12 @@ match. Capture tools take the URL from this table:
   check URL above. The first API organization with readable billing is selected;
   `account` is its UUID and `accountInfo.orgName` its name. A billing 403 means
   this login lacks billing access, not that its session needs re-capturing.
+- **mimo**: sign in at `https://mimo.mi.com/platform/console/balance`, then
+  capture the request header containing `mimo-mi-st_serviceToken` (set on
+  `mimo.mi.com`) and `userId` (set on `.mi.com`). Only these two and the optional
+  `mimo-mi-st_ph` and `mimo-mi-st_slh` are sent. A `cookie:xiaomimimo.com`
+  deposit from the old console has no row above because insula never sends it;
+  see [section 6.8](#68-mimo-regional-token-plan-credits).
 - **opendesign**: sign in at `https://open-design.ai/cloud/login`, then capture
   the request header for the API fetch URL above, including
   `__Secure-better-auth.session_token`. The whole header is sent to

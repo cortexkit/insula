@@ -12,15 +12,15 @@ const CONTRACT: &str = r#"{"object":"token_plan","plan_code":"lite",
  "auto_renew":true,"claw_enabled":false}"#;
 const CHINA: &str = "apikey:xiaomi-token-plan-cn";
 const SINGAPORE: &str = "apikey:xiaomi-token-plan-sgp:fixture";
-const COOKIE: &str = "cookie:xiaomimimo.com:fixture";
+const COOKIE: &str = "cookie:mimo.mi.com:fixture";
 
-fn adapter(rows: &[(&str, &str)], source: Arc<dyn CredentialSource>) -> MimoProvider {
+pub(super) fn adapter(rows: &[(&str, &str)], source: Arc<dyn CredentialSource>) -> MimoProvider {
     let loader = Arc::new(VaultHandleLoader::default());
     loader.install_rows_for_test(rows);
     MimoProvider::new_with_handle_loader(Some(source), loader)
 }
 
-async fn published(provider: MimoProvider) -> ProviderUsage {
+pub(super) async fn published(provider: MimoProvider) -> ProviderUsage {
     let registry = Registry::new(vec![Box::new(provider)]);
     registry.refresh_tick(&CancellationToken::new()).await;
     let mut entries = registry.usage_snapshot(Some("mimo")).await.entries;
@@ -57,7 +57,7 @@ async fn selected_regional_key_owns_the_row_and_uses_only_its_endpoint() {
         );
         let (base, request) = serve_once(200, CONTRACT.as_bytes().to_vec()).await;
         provider
-            .token_plan_test_urls
+            .test_urls
             .push((endpoint, format!("{base}/v1/platform/token_plan")));
 
         let entry = published(provider).await;
@@ -169,9 +169,7 @@ async fn refusals_fail_the_key_lane_and_only_401_reports_the_served_record() {
         let (base, request) = serve_once(status, b"tp-fixture".to_vec()).await;
         let (source, reports) = MockSource::serving(&[(SINGAPORE, credential("tp-fixture", 17))]);
         let mut provider = adapter(&[(SINGAPORE, "apikey"), (COOKIE, "cookie")], source);
-        provider
-            .token_plan_test_urls
-            .push((SINGAPORE_TOKEN_PLAN_URL, base));
+        provider.test_urls.push((SINGAPORE_TOKEN_PLAN_URL, base));
         let entry = published(provider).await;
         request.await.unwrap();
         assert!(entry.usage.is_none());
@@ -210,9 +208,7 @@ async fn a_token_plan_key_does_not_follow_redirects() {
     });
     let (source, _) = MockSource::serving(&[(CHINA, credential("tp-fixture", 17))]);
     let mut provider = adapter(&[(CHINA, "apikey")], source);
-    provider
-        .token_plan_test_urls
-        .push((CHINA_TOKEN_PLAN_URL, base));
+    provider.test_urls.push((CHINA_TOKEN_PLAN_URL, base));
     let entry = published(provider).await;
     redirect.await.unwrap();
     assert_eq!(entry.error_class.as_deref(), Some("upstream_failed"));

@@ -12190,6 +12190,9 @@ fn cookie_capture_urls_match_the_providers_fetch_urls() {
             .iter()
             .chain(crate::vault_handles::ENRICHMENT_FAMILIES)
             .filter(|(prefix, _)| prefix.starts_with("cookie:"))
+            // Sessions of MiMo's old console are recognised but never sent, so
+            // there is no URL to capture one against and no row may offer one.
+            .filter(|(prefix, _)| *prefix != crate::vault_handles::MIMO_RETIRED_CONSOLE_COOKIE)
             .map(|(prefix, provider)| (prefix.to_string(), provider.to_string()))
             .collect();
     assert!(

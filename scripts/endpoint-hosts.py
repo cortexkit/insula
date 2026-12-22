@@ -26,7 +26,7 @@ make this fail on every ordinary path revision and it would be relaxed away.
 
 Hosts were DERIVED from the source, not typed. That is not fastidiousness: the
 first version of this manifest was written by hand and recorded
-`mimo.xiaomi.com`, where the source says `platform.xiaomimimo.com`. The check
+`mimo.xiaomi.com`, where the source said `platform.xiaomimimo.com`. The check
 caught it on its first run -- but a pin written from recollection can encode the
 very mistake it exists to prevent, and it presents as a correct test failing
 against correct code, which is the most expensive way to be wrong here.
@@ -103,8 +103,9 @@ EXPECTED: dict[str, dict[str, str]] = {
     "litellm": {},
     "manus": {"CREDITS_URL": "api.manus.im"},
     "mimo": {
-        "DETAIL_URL": "platform.xiaomimimo.com",
-        "USAGE_URL": "platform.xiaomimimo.com",
+        "DETAIL_URL": "mimo.mi.com",
+        "USAGE_URL": "mimo.mi.com",
+        "REFERER_URL": "mimo.mi.com",
         "CHINA_TOKEN_PLAN_URL": "token-plan-cn.xiaomimimo.com",
         "SINGAPORE_TOKEN_PLAN_URL": "token-plan-sgp.xiaomimimo.com",
     },

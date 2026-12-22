@@ -177,6 +177,13 @@ def claims(cid, fams):
     ['mimo']
     >>> claims("apikey:xiaomi-token-plan-sgp-other", fams)
     []
+    >>> claims("cookie:mimo.mi.com:fixture", fams)
+    ['mimo']
+
+    Deposits for MiMo's old console host stay claimed, only to ask for a new sign-in:
+
+    >>> claims("cookie:xiaomimimo.com:fixture", fams)
+    ['mimo']
     >>> claims("cookie:cloud.siliconflow.cn:fixture", fams)
     ['siliconflow-cn']
     >>> claims("cookie:cloud.siliconflow.cn.other:fixture", fams)
