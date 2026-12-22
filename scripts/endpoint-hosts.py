@@ -144,7 +144,12 @@ EXPECTED: dict[str, dict[str, str]] = {
         "WALLET_URL": "cloud.siliconflow.cn",
     },
     "soniox": {"API_BASE": "api.soniox.com"},
-    "stepfun": {"API_URL": "platform.stepfun.com"},
+    # Two separate services. The token's own app_id claim picks one, so a token
+    # is never sent to the other region's host.
+    "stepfun": {
+        "API_URL": "platform.stepfun.com",
+        "INTERNATIONAL_API_URL": "platform.stepfun.ai",
+    },
     "synthetic": {"DEFAULT_BASE": "api.synthetic.new"},
     # The session cookie and the exchanged token go only to the API host. The
     # dashboard origin is sent as the Origin and Referer header values, never

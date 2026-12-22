@@ -4,22 +4,31 @@
 //! (RegisterDevice + SignInByPassword) is intentionally out of scope for v1.
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
-//! `STEPFUN_TOKEN` available. Endpoint, request body `{}`, base headers, Cookie
+//! `STEPFUN_TOKEN` available. Endpoints, request body `{}`, base headers, Cookie
 //! (`Oasis-Token` + `Oasis-Webid`), and response fields ported from CodexBar
-//! (`Sources/CodexBarCore/Providers/StepFun/StepFunUsageFetcher.swift:214-221,
-//! 227-234, 393-401, 465-491, 141-158`; `StepFunSettingsReader.swift:6,20-24`).
+//! v0.88.0 (`Sources/CodexBarCore/Providers/StepFun/StepFunUsageFetcher.swift`:
+//! `StepFunRateLimitResponse`, `StepFunPlanCreditRateLimit`, `request`, `webID`,
+//! `parseSnapshot`; `StepFunProviderSettings.swift`: `StepFunRegion`;
+//! `StepFunSettingsReader.swift`).
 //! `five_hour_usage_left_rate` / `weekly_usage_left_rate` are 0..1 fractions
-//! (CodexBar: `(1.0 - left_rate) * 100` at lines 143-152). Reset times are Unix
+//! (CodexBar: `(1 - left) * 100` in `toUsageSnapshot`). Reset times are Unix
 //! seconds (string or integer JSON). Rides the live-proven `http.rs`.
+//!
+//! Region: StepFun runs two separate services, mainland China and International,
+//! with their own hosts and app IDs. A token works only where it was issued, and
+//! its JWT `app_id` claim says where that was, so the claim picks the host and no
+//! setting is needed. CodexBar instead has a region setting and refuses a token
+//! whose claim disagrees with it. A token without a readable, known claim goes to
+//! mainland, which is also CodexBar's default region.
 //!
 //! Webid fidelity: the `oasis-webid` header and the `Oasis-Webid=` cookie value
 //! are derived from the token's JWT `device_id` claim (the refresh half of an
 //! "access...refresh" pair, else a bare JWT), matching CodexBar's
-//! `webID(forToken:)` (StepFunUsageFetcher.swift:357-400). The server ties the
-//! webid to the session device, so a hard-coded webid risks rejection; deriving
-//! it keeps the request faithful. A token with no `device_id` (an opaque
-//! `STEPFUN_TOKEN`) falls back to the static `OASIS_WEB_ID`, i.e. the
-//! pre-derivation behavior, so an opaque token never regresses.
+//! `webID(forToken:region:)`. The server ties the webid to the session device, so
+//! a hard-coded webid risks rejection; deriving it keeps the request faithful. A
+//! token with no `device_id` (an opaque `STEPFUN_TOKEN`) falls back to the static
+//! `OASIS_WEB_ID`, i.e. the pre-derivation behavior, so an opaque token never
+//! regresses.
 
 use std::time::Duration;
 
@@ -39,12 +48,15 @@ pub const PROVIDER_NAME: &str = "stepfun";
 const TOKEN_ENV: &[&str] = &["STEPFUN_TOKEN"];
 const API_URL: &str =
     "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
+const INTERNATIONAL_API_URL: &str =
+    "https://platform.stepfun.ai/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
 /// OPAQUE-UPSTREAM-CONSTANT: copied from the upstream, unvalidatable here.
 ///
 /// Fallback device identifier, used only when the token carries no `device_id`
 /// claim.
 pub(crate) const OASIS_WEB_ID: &str = "c8a1002d2c457e758785a9979832217c7c0b884c";
 const OASIS_APP_ID: &str = "10300";
+const INTERNATIONAL_OASIS_APP_ID: &str = "20700";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,6 +98,12 @@ struct RateLimitResponse {
     plan_family: Option<f64>,
     #[serde(rename = "plan_credit_rate_limit", default)]
     plan_credit_rate_limit: Option<CreditRateLimit>,
+    // International credit plans can state the subscription balance here instead
+    // of inside `plan_credit_rate_limit`.
+    #[serde(deserialize_with = "deserialize_optional_flexible_f64", default)]
+    subscription_credit_left_rate: Option<f64>,
+    #[serde(deserialize_with = "deserialize_optional_flexible_i64", default)]
+    subscription_credit_reset_time: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,10 +172,17 @@ impl RateLimitResponse {
             return false;
         }
 
-        let has_credit_pool = self.plan_credit_rate_limit.as_ref().is_some_and(|credit| {
-            credit.subscription_credit_left_rate.is_some()
-                || credit.topup_credit_left_rate.is_some()
-        });
+        // A bucket list counts on its own: some plans state their balance only
+        // there, with neither a rate nor a plan label beside it.
+        let has_credit_pool = self.subscription_credit_left_rate.is_some()
+            || self.plan_credit_rate_limit.as_ref().is_some_and(|credit| {
+                credit.subscription_credit_left_rate.is_some()
+                    || credit.topup_credit_left_rate.is_some()
+                    || credit
+                        .credit_buckets
+                        .as_ref()
+                        .is_some_and(|buckets| !buckets.is_empty())
+            });
         if has_credit_pool {
             return true;
         }
@@ -166,6 +191,28 @@ impl RateLimitResponse {
         // decides, so fall back to the plan's own label.
         self.plan_family
             .is_some_and(|family| family.is_finite() && family == 2.0)
+    }
+
+    /// Fraction of the credit pool left. The nested object wins because its
+    /// buckets cover subscription and top-up credit together, while the root
+    /// field states only the subscription.
+    fn credit_left_rate(&self) -> Option<f64> {
+        self.plan_credit_rate_limit
+            .as_ref()
+            .and_then(CreditRateLimit::credit_left_rate)
+            .or(self.subscription_credit_left_rate)
+            .filter(|rate| rate.is_finite())
+    }
+
+    /// When the credit pool refills. An absent or zero time stays absent rather
+    /// than becoming a made-up reset, and a nested zero is an answer ("no reset"),
+    /// so the root field doesn't replace it. Buckets only affect the rate.
+    fn credit_reset_time(&self) -> Option<i64> {
+        self.plan_credit_rate_limit
+            .as_ref()
+            .and_then(|credit| credit.subscription_credit_reset_time)
+            .or(self.subscription_credit_reset_time)
+            .filter(|reset| *reset > 0)
     }
 }
 
@@ -196,13 +243,6 @@ impl CreditRateLimit {
         }
         self.subscription_credit_left_rate
             .or(self.topup_credit_left_rate)
-    }
-
-    fn reset_time(&self) -> Option<i64> {
-        // If the reset time is absent or invalid, return no reset timestamp rather
-        // than fabricating a dummy value; credit buckets only affect rate math.
-        self.subscription_credit_reset_time
-            .filter(|reset| *reset > 0)
     }
 }
 
@@ -268,17 +308,13 @@ fn rate_window_from_left_and_reset(
     })
 }
 
-fn credit_window(credit: Option<&CreditRateLimit>) -> Option<RateWindow> {
-    let credit = credit?;
-    let credit_rate = credit.credit_left_rate()?;
-    if !credit_rate.is_finite() {
-        return None;
-    }
+fn credit_window(response: &RateLimitResponse) -> Option<RateWindow> {
+    let credit_rate = response.credit_left_rate()?;
     Some(RateWindow {
         window_kind: None,
-        used_percent: ((1.0 - credit_rate) * 100.0).clamp(0.0, 100.0),
+        used_percent: used_percent_from_left_rate(credit_rate),
         raw_used_percent: None,
-        resets_at: credit.reset_time().and_then(env::epoch_to_iso8601),
+        resets_at: response.credit_reset_time().and_then(env::epoch_to_iso8601),
         window_minutes: None,
         used_count: None,
         total_count: None,
@@ -304,7 +340,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     if response.is_credit_plan() {
         return Ok(Usage {
             unmetered_pools: None,
-            primary: credit_window(response.plan_credit_rate_limit.as_ref()),
+            primary: credit_window(&response),
             secondary: None,
             tertiary: None,
             extra_rate_windows: None,
@@ -333,16 +369,94 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     })
 }
 
+/// The two StepFun services. A token issued by one is never sent to the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    Mainland,
+    International,
+}
+
+impl Region {
+    fn app_id(self) -> &'static str {
+        match self {
+            Self::Mainland => OASIS_APP_ID,
+            Self::International => INTERNATIONAL_OASIS_APP_ID,
+        }
+    }
+
+    /// The region that issued `token`, from the `app_id` claim of either half.
+    ///
+    /// Both halves count because the whole pair travels in one cookie: a pair
+    /// whose halves name different regions has no host it may go to, so it is
+    /// refused before any request.
+    fn for_token(token: &str) -> Result<Self, FetchError> {
+        let mut mainland = false;
+        let mut international = false;
+        for claims in token.split("...").filter_map(jwt_claims) {
+            // Upstream compares the claim's text, so a number and a string count
+            // the same.
+            let app_id = match claims.get("app_id") {
+                Some(serde_json::Value::String(id)) => id.clone(),
+                Some(serde_json::Value::Number(id)) => id.to_string(),
+                _ => continue,
+            };
+            mainland |= app_id == OASIS_APP_ID;
+            international |= app_id == INTERNATIONAL_OASIS_APP_ID;
+        }
+        match (mainland, international) {
+            (true, true) => Err(FetchError::CredentialUnusable(
+                "the access and refresh halves of STEPFUN_TOKEN belong to different StepFun regions"
+                    .to_string(),
+            )),
+            (false, true) => Ok(Self::International),
+            (_, false) => Ok(Self::Mainland),
+        }
+    }
+}
+
 /// The StepFun usage provider.
 pub struct StepFunProvider {
     http: reqwest::Client,
+    mainland_url: String,
+    international_url: String,
 }
 
 impl StepFunProvider {
     pub fn new() -> Self {
         Self {
             http: crate::http::provider_client(),
+            mainland_url: API_URL.to_string(),
+            international_url: INTERNATIONAL_API_URL.to_string(),
         }
+    }
+
+    fn url(&self, region: Region) -> &str {
+        match region {
+            Region::Mainland => &self.mainland_url,
+            Region::International => &self.international_url,
+        }
+    }
+
+    async fn fetch_with_token(&self, token: &str) -> Result<ProviderUsage, FetchError> {
+        let region = Region::for_token(token)?;
+        // Derive the webid from the token's device_id so the header and the
+        // Oasis-Webid cookie agree with the session (see webid_for_token).
+        let webid = webid_for_token(token);
+        let cookie = format!("Oasis-Token={token}; Oasis-Webid={webid}");
+
+        let response = JsonRequest::post_json(self.url(region), b"{}".to_vec())
+            .header(Header::new("content-type", "application/json"))
+            .header(Header::new("oasis-appid", region.app_id()))
+            .header(Header::new("oasis-platform", "web"))
+            .header(Header::new("oasis-webid", webid))
+            .header(Header::new("User-Agent", USER_AGENT))
+            .header(Header::new("Cookie", cookie))
+            .timeout(REQUEST_TIMEOUT)
+            .send(&self.http)
+            .await?;
+
+        let usage = normalize_usage(&response)?;
+        Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
     }
 }
 
@@ -352,7 +466,7 @@ impl Default for StepFunProvider {
     }
 }
 
-/// Derive the Oasis-Webid from a token, matching CodexBar's `webID(forToken:)`.
+/// Derive the Oasis-Webid from a token, matching CodexBar's `webID(forToken:region:)`.
 ///
 /// The token is either a bare JWT or an "access...refresh" pair; the `device_id`
 /// lives in the refresh half, so the halves are scanned in reverse. A token with
@@ -360,19 +474,21 @@ impl Default for StepFunProvider {
 /// static [`OASIS_WEB_ID`], preserving the pre-derivation request shape.
 fn webid_for_token(token: &str) -> String {
     for half in token.rsplit("...") {
-        if let Some(device_id) = extract_device_id(half) {
-            if !device_id.is_empty() {
-                return device_id;
-            }
+        let claims = jwt_claims(half);
+        let device_id = claims
+            .as_ref()
+            .and_then(|claims| claims.get("device_id")?.as_str())
+            .filter(|device_id| !device_id.is_empty());
+        if let Some(device_id) = device_id {
+            return device_id.to_string();
         }
     }
     OASIS_WEB_ID.to_string()
 }
 
 /// Base64url-decode a JWT's payload (no signature verification) and return its
-/// `device_id` claim, if any. Returns `None` for anything that is not a JWT with
-/// a string `device_id`.
-fn extract_device_id(jwt: &str) -> Option<String> {
+/// claims. Returns `None` for anything that is not a JWT with a JSON payload.
+fn jwt_claims(jwt: &str) -> Option<serde_json::Value> {
     let mut parts = jwt.split('.');
     let _header = parts.next()?;
     let payload = parts.next()?;
@@ -382,8 +498,7 @@ fn extract_device_id(jwt: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("device_id")?.as_str().map(str::to_string)
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[async_trait]
@@ -396,26 +511,7 @@ impl UsageProvider for StepFunProvider {
         let result: Result<ProviderUsage, FetchError> = async {
             let token = env::first_env(TOKEN_ENV)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {TOKEN_ENV:?} is set")))?;
-
-            // Derive the webid from the token's device_id so the header and the
-            // Oasis-Webid cookie agree with the session (see webid_for_token).
-            let webid = webid_for_token(&token);
-            let cookie = format!("Oasis-Token={token}; Oasis-Webid={webid}");
-            let body = b"{}".to_vec();
-
-            let response = JsonRequest::post_json(API_URL, body)
-                .header(Header::new("content-type", "application/json"))
-                .header(Header::new("oasis-appid", OASIS_APP_ID))
-                .header(Header::new("oasis-platform", "web"))
-                .header(Header::new("oasis-webid", webid))
-                .header(Header::new("User-Agent", USER_AGENT))
-                .header(Header::new("Cookie", cookie))
-                .timeout(REQUEST_TIMEOUT)
-                .send(&self.http)
-                .await?;
-
-            let usage = normalize_usage(&response)?;
-            Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
+            self.fetch_with_token(&token).await
         }
         .await;
         FetchAttempt::from_provider_usage(result)
@@ -666,6 +762,133 @@ mod tests {
         assert_eq!(secondary.window_minutes, Some(10080));
     }
 
+    /// Buckets, with neither a rate nor a plan label, still describe a pool.
+    /// The bucket is from CodexBar v0.88.0 `StepFunUsageFetcherTests.swift`,
+    /// `uses credit buckets when explicit rate is absent`.
+    #[test]
+    fn a_plan_described_only_by_buckets_publishes_its_credit_window() {
+        let body = br#"{
+            "status": 1,
+            "five_hour_usage_left_rate": 0,
+            "five_hour_usage_reset_time": "0",
+            "weekly_usage_left_rate": 0,
+            "weekly_usage_reset_time": "0",
+            "plan_credit_rate_limit": {
+                "credit_buckets": [{
+                    "credit_total": "1000",
+                    "credit_residual": "750",
+                    "expire_at": "1792416128",
+                    "next_reset_at": "1786288293"
+                }]
+            }
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        let primary = usage.primary.expect("the buckets state a balance");
+        assert_eq!(primary.used_percent, 25.0);
+        assert_eq!(primary.resets_at, None);
+        assert_eq!(primary.window_kind, None);
+        assert_eq!(primary.window_minutes, None);
+        assert!(usage.secondary.is_none());
+    }
+
+    /// Buckets and root credit fields never displace a live rolling window.
+    #[test]
+    fn a_live_window_wins_over_buckets_and_root_credit_fields() {
+        let body = br#"{
+            "status": 1,
+            "five_hour_usage_left_rate": 0.8,
+            "five_hour_usage_reset_time": "1746000000",
+            "subscription_credit_left_rate": 0.25,
+            "plan_credit_rate_limit": {
+                "credit_buckets": [{"credit_total": "1000", "credit_residual": "750"}]
+            }
+        }"#;
+        let primary = normalize_usage(body).unwrap().primary.unwrap();
+        assert_eq!(primary.window_kind.as_deref(), Some("five_hour"));
+        assert!((primary.used_percent - 20.0).abs() < 1e-9);
+    }
+
+    /// A bucket without a readable balance publishes no window, not 0% or 100%.
+    #[test]
+    fn unreadable_buckets_without_a_rate_publish_no_window() {
+        let body = br#"{
+            "status": 1,
+            "plan_credit_rate_limit": {"credit_buckets": [{"credit_total": "100"}]}
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        assert!(usage.primary.is_none());
+        assert!(usage.secondary.is_none());
+    }
+
+    /// The first body is the International reply from CodexBar v0.88.0
+    /// `StepFunUsageFetcherTests.swift`; the second drops its plan label and adds
+    /// the root reset field.
+    #[test]
+    fn root_credit_fields_publish_the_credit_window() {
+        let labelled = br#"{"status":1,"plan_family":2,"subscription_credit_left_rate":0.25}"#;
+        let primary = normalize_usage(labelled).unwrap().primary.unwrap();
+        assert_eq!(primary.used_percent, 75.0);
+        assert_eq!(primary.resets_at, None);
+
+        let unlabelled = br#"{
+            "status": 1,
+            "subscription_credit_left_rate": "0.25",
+            "subscription_credit_reset_time": "1782135879"
+        }"#;
+        let primary = normalize_usage(unlabelled).unwrap().primary.unwrap();
+        assert_eq!(primary.used_percent, 75.0);
+        assert_eq!(primary.resets_at.as_deref(), Some("2026-06-22T13:44:39Z"));
+    }
+
+    #[test]
+    fn nested_credit_values_win_over_the_root_fields() {
+        let body = br#"{
+            "status": 1,
+            "subscription_credit_left_rate": 0.25,
+            "subscription_credit_reset_time": 1782740679,
+            "plan_credit_rate_limit": {
+                "subscription_credit_left_rate": 0.5,
+                "subscription_credit_reset_time": 1782135879
+            }
+        }"#;
+        let primary = normalize_usage(body).unwrap().primary.unwrap();
+        assert_eq!(primary.used_percent, 50.0);
+        assert_eq!(primary.resets_at.as_deref(), Some("2026-06-22T13:44:39Z"));
+
+        let nested_zero_reset = br#"{
+            "status": 1,
+            "subscription_credit_reset_time": 1782740679,
+            "plan_credit_rate_limit": {
+                "subscription_credit_left_rate": 0.5,
+                "subscription_credit_reset_time": "0"
+            }
+        }"#;
+        let primary = normalize_usage(nested_zero_reset).unwrap().primary.unwrap();
+        assert_eq!(primary.resets_at, None);
+    }
+
+    /// Buckets that can't be weighed leave the root rate as the only figure.
+    #[test]
+    fn the_root_rate_covers_for_incomplete_buckets() {
+        let body = br#"{
+            "status": 1,
+            "subscription_credit_left_rate": 0.25,
+            "plan_credit_rate_limit": {"credit_buckets": [{"credit_total": "100"}]}
+        }"#;
+        let primary = normalize_usage(body).unwrap().primary.unwrap();
+        assert_eq!(primary.used_percent, 75.0);
+    }
+
+    #[test]
+    fn an_unreadable_root_rate_publishes_no_window() {
+        for rate in [r#""soon""#, r#""nan""#, "null", "{}"] {
+            let body =
+                format!(r#"{{"status":1,"plan_family":2,"subscription_credit_left_rate":{rate}}}"#);
+            let usage = normalize_usage(body.as_bytes()).unwrap();
+            assert!(usage.primary.is_none(), "{rate}: {:?}", usage.primary);
+        }
+    }
+
     #[test]
     fn api_non_success_is_upstream() {
         let body = br#"{ "status": 0, "message": "bad" }"#;
@@ -718,5 +941,130 @@ mod tests {
     fn webid_falls_back_when_device_id_is_empty() {
         let jwt = jwt_payload(r#"{"device_id":""}"#);
         assert_eq!(webid_for_token(&jwt), OASIS_WEB_ID);
+    }
+
+    const CREDIT_BODY: &str =
+        r#"{"status":1,"plan_family":2,"subscription_credit_left_rate":0.25}"#;
+
+    /// Fetch with one region served and the other only listening. Returns the
+    /// result, the request the served region got, and whether the other region
+    /// was contacted.
+    async fn fetch_served_by(
+        served: Region,
+        status: u16,
+        token: &str,
+    ) -> (Result<ProviderUsage, FetchError>, String, bool) {
+        let (base, request) =
+            crate::loopback::serve_once(status, CREDIT_BODY.as_bytes().to_vec()).await;
+        let other = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        other.set_nonblocking(true).unwrap();
+        let served_url = format!("{base}/quota");
+        let other_url = format!("http://{}/quota", other.local_addr().unwrap());
+        let mut provider = StepFunProvider::new();
+        (provider.mainland_url, provider.international_url) = match served {
+            Region::Mainland => (served_url, other_url),
+            Region::International => (other_url, served_url),
+        };
+        let result = provider.fetch_with_token(token).await;
+        let other_contacted = other.accept().is_ok();
+        let request = if other_contacted {
+            request.abort();
+            String::new()
+        } else {
+            request.await.unwrap()
+        };
+        (result, request, other_contacted)
+    }
+
+    #[tokio::test]
+    async fn an_international_token_goes_only_to_the_international_service() {
+        // CodexBar v0.88.0's International test puts the claim in the refresh half.
+        let numeric = jwt_payload(r#"{"device_id":"fixture-device","app_id":20700}"#);
+        let text = jwt_payload(r#"{"device_id":"fixture-device","app_id":"20700"}"#);
+        for token in [
+            format!("old...{numeric}"),
+            format!("{numeric}...old"),
+            numeric.clone(),
+            text,
+        ] {
+            let (result, request, other) =
+                fetch_served_by(Region::International, 200, &token).await;
+            assert!(!other, "an International token reached the mainland host");
+            let entry = result.unwrap();
+            assert_eq!(entry.provider, "stepfun");
+            assert_eq!(entry.usage.unwrap().primary.unwrap().used_percent, 75.0);
+            let request = request.to_ascii_lowercase();
+            assert!(request.starts_with("post /quota "), "{request}");
+            assert!(request.contains("oasis-appid: 20700\r\n"), "{request}");
+            assert!(
+                request.contains("oasis-webid: fixture-device\r\n"),
+                "{request}"
+            );
+            let cookie = format!("cookie: oasis-token={token}; oasis-webid=fixture-device\r\n");
+            assert!(request.contains(&cookie.to_ascii_lowercase()), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_other_token_goes_only_to_the_mainland_service() {
+        for token in [
+            jwt_payload(r#"{"app_id":10300}"#),
+            jwt_payload(r#"{"app_id":99999}"#),
+            jwt_payload(r#"{"app_id":null}"#),
+            jwt_payload(r#"{"sub":"no-app-id"}"#),
+            "opaque-token-no-jwt".to_string(),
+        ] {
+            let (result, request, other) = fetch_served_by(Region::Mainland, 200, &token).await;
+            assert!(!other, "a mainland token reached the International host");
+            assert_eq!(result.unwrap().provider, "stepfun");
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("oasis-appid: 10300\r\n"), "{request}");
+        }
+    }
+
+    /// Being refused by its own region never sends a token to the other one.
+    #[tokio::test]
+    async fn a_refused_token_is_not_tried_in_the_other_region() {
+        let token = jwt_payload(r#"{"app_id":20700}"#);
+        let (result, _, other) = fetch_served_by(Region::International, 401, &token).await;
+        assert!(!other);
+        assert_eq!(result.unwrap_err().error_class(), "credential_rejected");
+    }
+
+    /// The pair travels as one cookie, so either host would receive a half that
+    /// belongs to the other region.
+    #[tokio::test]
+    async fn a_pair_from_two_regions_is_refused_without_a_request() {
+        let mainland = jwt_payload(r#"{"app_id":10300}"#);
+        let international = jwt_payload(r#"{"app_id":20700}"#);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/quota", listener.local_addr().unwrap());
+        let mut provider = StepFunProvider::new();
+        provider.mainland_url = url.clone();
+        provider.international_url = url;
+        for token in [
+            format!("{mainland}...{international}"),
+            format!("{international}...{mainland}"),
+        ] {
+            let error = provider.fetch_with_token(&token).await.unwrap_err();
+            assert_eq!(error.error_class(), "credential_unusable");
+            assert!(listener.accept().is_err(), "the pair was sent");
+        }
+    }
+
+    /// The tests above replace both URLs, so the real pairing is checked here.
+    #[test]
+    fn each_region_uses_its_own_host() {
+        let provider = StepFunProvider::new();
+        let host = |region| {
+            url::Url::parse(provider.url(region))
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(host(Region::Mainland), "platform.stepfun.com");
+        assert_eq!(host(Region::International), "platform.stepfun.ai");
     }
 }

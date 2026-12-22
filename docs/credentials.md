@@ -313,6 +313,12 @@ The cookie providers `amp`, `factory`, `langdock`, `mimo`, `opencode`, `opendesi
 configured. Endpoint and region overrides are listed in
 [`provider-matrix.md`](provider-matrix.md).
 
+`STEPFUN_TOKEN` takes a token from either StepFun service, with no region
+setting. A token whose `app_id` claim is `20700` goes only to International
+(`platform.stepfun.ai`); any other token goes only to mainland China
+(`platform.stepfun.com`). A token pair whose halves name both regions is
+`credential_unusable` and is not sent.
+
 Environment variables are read from the module's own environment, which is the
 daemon's environment plus the module entry's `env` in `subc.jsonc`. A variable
 exported in an interactive shell does not reach a module the daemon started

@@ -1164,6 +1164,18 @@ unchanged and do not carry `modelScope`.
   before the license ends, and neither `windowMinutes` nor `windowKind`; its
   other allowances are pools. See
   [7.15](#chatbox-a-licenses-plan-window-and-its-separate-credit-pools).
+- **`stepfun`** publishes the rolling five-hour window as `primary` and the
+  weekly one as `secondary` when the reply states a live reset for either.
+  Otherwise it is a credit plan when the reply states a credit rate (inside
+  `plan_credit_rate_limit` or at the root, as International does), lists credit
+  buckets, or has `plan_family: 2`. A credit plan publishes one `primary` window
+  with neither `windowMinutes` nor `windowKind`. `usedPercent` is weighted from
+  the buckets when all of them are readable, otherwise from the subscription
+  rate, then the top-up rate, then the root rate. `resetsAt` is the
+  subscription's stated reset, never a bucket's. An unreadable balance publishes
+  no window. Accounts from mainland China and International both have
+  `provider: "stepfun"`, and the entry doesn't say which service answered.
+  Checked against CodexBar v0.88.0 fixtures only.
 
 **Proven by:** `a_monthly_usage_block_publishes_its_percent_without_a_fabricated_cadence`,
 `a_page_with_monthly_and_session_blocks_publishes_both`,
@@ -1174,7 +1186,10 @@ unchanged and do not carry `modelScope`.
 `a_monthly_window_beside_the_rolling_windows_is_an_extra`,
 `an_x_subscription_account_publishes_the_weekly_pool_as_primary`,
 `an_account_without_the_unified_flag_keeps_its_monthly_window_byte_for_byte`,
-`unified_readings_that_are_not_a_current_paid_pool_are_ignored`.
+`unified_readings_that_are_not_a_current_paid_pool_are_ignored`,
+`a_plan_described_only_by_buckets_publishes_its_credit_window`,
+`root_credit_fields_publish_the_credit_window`,
+`an_international_token_goes_only_to_the_international_service`.
 
 <a id="breakdown-who-consumed-a-window"></a>
 
