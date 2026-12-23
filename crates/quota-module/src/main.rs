@@ -3412,6 +3412,11 @@ mod tests {
             assert_eq!(status, HealthStatus::Ok, "{other:?}");
             assert!(!detail.contains("Credential Vault"), "{detail}");
         }
+        let mut starting = healthy_snapshot();
+        starting.vault_enumeration_failure =
+            Some(quota_core::vault_handles::NOT_GRANTED.to_string());
+        starting.vault_handle_state = Some(quota_core::vault_handles::VaultHandleState::Awaiting);
+        assert!(!starting.is_degraded(), "every start begins refused");
     }
 
     #[tokio::test(start_paused = true)]

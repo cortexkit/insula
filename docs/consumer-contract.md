@@ -3409,9 +3409,11 @@ providers.
 **Vault client metrics.**
 
 - `vaultHandleState`: `no_vault` means no credential vault serves this module
-  (no vault module, or a vault that granted it nothing before ever granting
-  anything) and providers use their local lanes; `awaiting` means a vault is
-  wired and has not answered a listing yet, so vault-aware providers are held
+  (no vault module, or a vault that has granted it nothing since the start and
+  for at least 20 seconds) and providers use their local lanes; `awaiting` means
+  a vault is wired and has not answered a listing yet, or has refused it for
+  less than 20 seconds. Each start on a new installation begins with such a
+  refusal, until the daemon recognises the module. Vault-aware providers are held
   back ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault));
   `answered` means at least one listing was installed, and later failures keep
   it. A host that stays `awaiting` has a vault that keeps failing to list, and

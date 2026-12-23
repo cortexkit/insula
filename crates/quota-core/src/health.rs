@@ -380,8 +380,11 @@ impl HealthSnapshot {
     }
 
     /// The vault answers, but gives this module no permission to read sign-ins.
+    /// Not said while the first answer is awaited: every start begins refused.
     pub fn vault_denies_access(&self) -> bool {
-        self.vault_enumeration_failure.as_deref() == Some(crate::vault_handles::NOT_GRANTED)
+        use crate::vault_handles::{VaultHandleState, NOT_GRANTED};
+        self.vault_enumeration_failure.as_deref() == Some(NOT_GRANTED)
+            && self.vault_handle_state != Some(VaultHandleState::Awaiting)
     }
 
     /// Providers currently serving usable data (fresh or transiently-stale).

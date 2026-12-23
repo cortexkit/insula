@@ -12251,6 +12251,32 @@ async fn a_daemon_without_a_credential_module_serves_local_lanes_on_the_first_tu
     );
 }
 
+/// Every start of a new installation: the vault refuses, in either form, until
+/// the daemon has recognised the module. The local sign-in must not be polled or
+/// published meanwhile, and nothing may be called complete.
+#[tokio::test]
+async fn a_refusal_at_the_start_withholds_the_local_lanes_until_the_vault_answers() {
+    for refusal in [Err(VaultGetError::NotFound), Ok(scoped_snapshot(0, vec![]))] {
+        let source = Arc::new(ScriptedScopedSource::new(vec![
+            refusal,
+            Ok(scoped_snapshot(
+                1,
+                vec![scoped_row("oauth:anthropic", "oauth", 1, "active")],
+            )),
+        ]));
+        let registry = vault_or_local_registry(source);
+        tick(&registry).await;
+        assert!(provider_slot_ids(&registry, "claude").is_empty());
+        assert!(registry.get_usage(None).await.is_empty());
+        assert!(!registry.health().is_degraded());
+        tick(&registry).await;
+        assert_eq!(
+            provider_slot_ids(&registry, "claude"),
+            HashSet::from(["oauth:anthropic".to_string()])
+        );
+    }
+}
+
 /// Serves the codex vault credential once, then fails transiently, the way a
 /// vault that is restarting answers. Listing is delegated to the scripted
 /// source so the scoped snapshot comes from the shared fixture.

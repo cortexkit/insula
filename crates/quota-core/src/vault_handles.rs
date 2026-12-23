@@ -284,8 +284,27 @@ struct LoaderState {
     snapshot: Option<ScopedSnapshot>,
     mapped: ProviderHandleSnapshot,
     installed_at: Option<Instant>,
+    /// The first refusal since the last answer; see [`NOT_GRANTED_GRACE`].
+    refused_since: Option<Instant>,
     enumeration_failure: Option<String>,
     warning: Option<String>,
+}
+
+impl LoaderState {
+    /// The vault answered and gives this module nothing.
+    ///
+    /// A vault that keeps doing so is a real answer for a loader that never
+    /// heard from it: local lanes are correct. Once a grant has been seen, it is
+    /// deauthorisation and the previous snapshot is retained instead.
+    fn refuse(&mut self, now: Instant) {
+        self.enumeration_failure = Some(NOT_GRANTED.to_string());
+        let since = *self.refused_since.get_or_insert(now);
+        if self.phase == VaultHandleState::Awaiting
+            && now.saturating_duration_since(since) >= NOT_GRANTED_GRACE
+        {
+            self.phase = VaultHandleState::NoVault;
+        }
+    }
 }
 
 /// Result of attempting to install one scoped-list reply.
@@ -301,6 +320,14 @@ const RETIRED_STATE: &str = "retired";
 /// The enumeration failure of a vault that answers and gives this module no
 /// permission at all.
 pub const NOT_GRANTED: &str = "principal is not granted";
+
+/// How long a loader that has no answer yet keeps waiting when the vault gives
+/// this module no permission. Permissions declared in the manifest begin only
+/// when the daemon has recognised the module, one or two seconds after it
+/// starts, and the vault refuses it until then. Reading that as "no vault here"
+/// would poll the local sign-ins and could publish them as the complete set of
+/// accounts.
+const NOT_GRANTED_GRACE: Duration = Duration::from_secs(20);
 
 /// Shared installed scoped snapshot read synchronously by every provider.
 pub struct VaultHandleLoader {
@@ -379,14 +406,7 @@ impl VaultHandleLoader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if snapshot.grants == 0 {
-            state.enumeration_failure = Some(NOT_GRANTED.to_string());
-            // A vault that answers and grants nothing is a real answer for a
-            // loader that never heard from it: local lanes are correct. Once a
-            // grant has been seen, zero grants is deauthorisation and the
-            // previous snapshot is retained instead.
-            if state.phase == VaultHandleState::Awaiting {
-                state.phase = VaultHandleState::NoVault;
-            }
+            state.refuse(now);
             return SnapshotInstall {
                 authoritative: false,
                 reactivated_ids: HashSet::new(),
@@ -423,6 +443,7 @@ impl VaultHandleLoader {
         state.mapped = mapped;
         state.installed_at = Some(now);
         state.enumeration_failure = None;
+        state.refused_since = None;
         state.phase = VaultHandleState::Answered;
         SnapshotInstall {
             authoritative: true,
@@ -437,6 +458,15 @@ impl VaultHandleLoader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.enumeration_failure = Some(error.into());
+    }
+
+    /// Record a list that the vault refused for want of any permission. The same
+    /// fact as an answer with zero grants.
+    pub fn note_refusal(&self, now: Instant) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .refuse(now);
     }
 
     /// Record a list failure that says no vault serves this module here.
@@ -1482,11 +1512,41 @@ mod tests {
     }
 
     #[test]
-    fn zero_grants_before_any_answer_means_no_vault() {
+    fn zero_grants_before_any_answer_mean_no_vault_only_after_the_grace() {
         let loader = awaiting();
-        assert!(!zero_grants(&loader).authoritative);
+        let start = Instant::now();
+        let refused = |after: Duration| {
+            let snapshot = ScopedSnapshot {
+                grants: 0,
+                rows: Vec::new(),
+            };
+            assert!(
+                !loader
+                    .install_snapshot(snapshot, start + after)
+                    .authoritative
+            );
+        };
+        for early in [Duration::ZERO, NOT_GRANTED_GRACE - Duration::from_secs(1)] {
+            refused(early);
+            assert_eq!(loader.handle_state(), VaultHandleState::Awaiting);
+            assert!(loader.anthropic_handles().is_err(), "accounts are withheld");
+        }
+        // The other form of the same refusal counts from the first one, too.
+        loader.note_refusal(start + NOT_GRANTED_GRACE - Duration::from_secs(1));
+        assert_eq!(loader.handle_state(), VaultHandleState::Awaiting);
+        loader.note_refusal(start + NOT_GRANTED_GRACE);
         assert_eq!(loader.handle_state(), VaultHandleState::NoVault);
         assert_eq!(loader.anthropic_handles().unwrap(), Vec::new());
+    }
+
+    /// The start of every new installation: refused, then recognised.
+    #[test]
+    fn a_grant_within_the_grace_is_the_first_answer() {
+        let loader = awaiting();
+        zero_grants(&loader);
+        install(&loader, vec![row("oauth:anthropic:first", "oauth")]);
+        assert_eq!(loader.handle_state(), VaultHandleState::Answered);
+        assert_eq!(loader.anthropic_handles().unwrap().len(), 1);
     }
 
     #[test]

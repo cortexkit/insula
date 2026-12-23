@@ -1734,13 +1734,15 @@ impl Registry {
                     authoritative_vault_install = installed.authoritative;
                     reactivated_ids = installed.reactivated_ids;
                 }
-                // No credential module on this daemon, or a principal the vault
-                // has granted nothing: both say there is no vault inventory for
-                // this module here, so a loader still waiting for its first
-                // answer may let the local lanes serve.
-                Some(Err(error @ (VaultGetError::Unavailable | VaultGetError::NotFound))) => {
+                // No credential module on this daemon: there is no vault
+                // inventory here, so a loader still waiting for its first answer
+                // may let the local lanes serve.
+                Some(Err(error @ VaultGetError::Unavailable)) => {
                     loader.mark_unavailable(format!("{error:?}"))
                 }
+                // A vault that has granted this module nothing. Every start of a
+                // new installation begins so, until the daemon recognises it.
+                Some(Err(VaultGetError::NotFound)) => loader.note_refusal(turn_start),
                 // Anything else, `module_warming` included, says nothing about
                 // what the vault holds. Keep what is installed, and keep waiting
                 // if nothing is.
