@@ -65,6 +65,7 @@ repo_check "planted scanner violations" bash scripts/mutation-scans.sh
 
 step "deploy policy dry-run tests"
 repo_check "deploy policy" python3 scripts/deploy-tests.py
+repo_check "release build folders" python3 scripts/release-paths-tests.py
 
 step "prepush orchestration tests"
 repo_check "prepush orchestration" python3 scripts/prepush-tests.py

@@ -163,17 +163,26 @@ jobs:
           tar -xJf "$zigbuild.tar.xz"
           printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
 
+      # Otherwise the program's panic messages name this runner's folders.
+      - name: Rename build folders in the program
+        shell: bash
+        run: |
+          mkdir -p target
+          python=python3; [ "${{ runner.os }}" = "Windows" ] && python=python
+          "$python" scripts/release-paths.py config "${{ matrix.target }}" > target/release-paths.toml
+          cat target/release-paths.toml
+
       - name: Build Linux release binary and verify glibc floor
         if: runner.os == 'Linux'
         env:
           RUST_TARGET: ${{ matrix.target }}
         run: |
-          cargo zigbuild --locked --release -p quota-module --bin ck-insula --target "$RUST_TARGET.2.28"
+          cargo zigbuild --locked --release -p quota-module --bin ck-insula --target "$RUST_TARGET.2.28" --config target/release-paths.toml
           python3 scripts/check-glibc-floor.py "target/$RUST_TARGET/release/ck-insula"
 
       - name: Build release binary
         if: runner.os != 'Linux'
-        run: cargo build --locked --release -p quota-module --target ${{ matrix.target }}
+        run: cargo build --locked --release -p quota-module --target ${{ matrix.target }} --config target/release-paths.toml
 
       - name: Verify Windows release imports
         if: runner.os == 'Windows'
@@ -203,6 +212,8 @@ jobs:
             echo "::error::binary reports '${reported}', release is '${expected}'"
             exit 1
           fi
+          python=python3; [ "${{ runner.os }}" = "Windows" ] && python=python
+          "$python" scripts/release-paths.py check "$bin"
 
       # On Linux, Zig links its own libraries and glibc's start-up code into the
       # program, so the step must know the linker and the glibc version we target.
