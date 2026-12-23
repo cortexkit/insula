@@ -92,7 +92,7 @@ fn the_grant_chosen_is_the_soonest_expiring_available_one_of_its_kind() {
             held_grant("later", "session", Some("2026-10-20T00:00:00Z")),
             held_grant("sooner", "session", Some("2026-10-10T00:00:00Z")),
         ],
-        next_grant_id: None,
+        ..HeldResets::default()
     };
     assert_eq!(choose_grant(&held, "session", now()).unwrap().id, "sooner");
     assert_eq!(
@@ -118,7 +118,7 @@ fn the_grant_chosen_is_the_soonest_expiring_available_one_of_its_kind() {
     // Only unusable grants of the kind: nothing to spend.
     let only_unusable = HeldResets {
         grants: held.grants[..6].to_vec(),
-        next_grant_id: None,
+        ..HeldResets::default()
     };
     assert!(choose_grant(&only_unusable, "session", now()).is_none());
 }
