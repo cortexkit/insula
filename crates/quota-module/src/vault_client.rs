@@ -28,6 +28,8 @@ use tokio::time::Instant;
 
 use crate::ids::CREDENTIALS_MODULE_ID;
 use crate::registration::{present_claim, ClaimMinter};
+mod post;
+pub(crate) use post::{PostRoute, Undelivered};
 mod watch;
 /// Bounds both the TCP connect and the HMAC handshake that follows it.
 ///
@@ -1765,6 +1767,9 @@ fn classify_error_frame(body: &[u8], route: &RouteErrorSink<'_>) -> ClientFailur
             | "ckbus_spawn_snapshot_unavailable"
             | "ckbus_signing_failed",
         ) => ClientFailure::Transport,
+        // The module that keeps notices refused one. It's no route condition, and
+        // the sender of the notice logs it.
+        Some(code) if code.starts_with("notice.") => ClientFailure::Protocol,
         _ => {
             // The code sits beside the class wherever the VAULT sends one, so it
             // is read from the same object rather than defaulted -- otherwise a

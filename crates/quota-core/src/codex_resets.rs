@@ -546,7 +546,15 @@ pub struct RedemptionRecord {
     /// Later presses that resumed this request instead of starting a spend.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reply_request_ids: Vec<String>,
+    /// Why insula made this use itself, as [`crate::saved_resets::Why`] spells
+    /// it. Absent for a manual use and for one of the older settings. An older
+    /// insula ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic: Option<String>,
 }
+
+mod automatic;
+pub(crate) use automatic::SendError;
 
 const CODEX_PROVIDER: &str = "codex";
 const CLAUDE_PROVIDER: &str = crate::anthropic::PROVIDER_NAME;
@@ -1167,6 +1175,7 @@ impl RedemptionJournal {
             claude_grant_id: None,
             claude_declined: false,
             reply_request_ids: Vec::new(),
+            automatic: None,
         });
         self.save(&records)?;
         eprintln!(
@@ -1318,6 +1327,7 @@ impl RedemptionJournal {
             claude_grant_id: claude_grant_id.clone(),
             claude_declined: false,
             reply_request_ids: Vec::new(),
+            automatic: None,
         });
         self.save(&records)?;
         Ok(ManualReservation::Pending {
@@ -2133,6 +2143,8 @@ pub struct ResetTickResult {
     /// tick, in the words of the log line announcing it. `None` when nothing
     /// was held back.
     pub withheld: Option<String>,
+    /// The id and the reason of the automatic use that this tick finished.
+    pub(crate) used: Option<(String, crate::saved_resets::Why)>,
 }
 
 impl ResetTickResult {
@@ -2159,6 +2171,7 @@ impl ResetTickResult {
                 exhaustion_deferred: false,
             }),
             withheld: None,
+            used: None,
         }
     }
 }
@@ -2279,6 +2292,10 @@ pub struct ResetCoordinator {
     /// account with no journal records, so a flag kept there would be lost and
     /// the line repeated every minute.
     announced: Mutex<HashMap<String, String>>,
+    /// The reason and the number of attempts of each use that a tick started
+    /// and that has no answer yet. Memory only: it's for the notice to the
+    /// person, which a restart may lose.
+    started: Mutex<HashMap<String, (crate::saved_resets::Why, u32)>>,
     /// How many redemptions came to the journal lock of their reservation.
     #[cfg(test)]
     reservations_reached: std::sync::atomic::AtomicUsize,
@@ -2300,6 +2317,7 @@ impl ResetCoordinator {
             headroom: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             announced: Mutex::new(HashMap::new()),
+            started: Mutex::new(HashMap::new()),
             #[cfg(test)]
             reservations_reached: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -3123,6 +3141,7 @@ impl ResetCoordinator {
                     outcome: None,
                     trigger,
                     withheld,
+                    used: None,
                 };
             }
 
@@ -3210,6 +3229,16 @@ impl ResetCoordinator {
                 < PRE_POST_CUTOFF;
             let (request_id, blocked) = match reservation {
                 Reservation::New(id) if should_reserve && still_before_post_cutoff => {
+                    use crate::saved_resets::Why;
+                    let why = if trigger.expiry_trigger {
+                        Why::BeforeExpiry
+                    } else if sibling_may_have_headroom {
+                        Why::AccountAtLimit
+                    } else {
+                        Why::WorkWouldStop
+                    };
+                    let mut started = self.started.lock().unwrap_or_else(|p| p.into_inner());
+                    started.insert(id.clone(), (why, 0));
                     (Some(id), None)
                 }
                 Reservation::ExistingPending(id)
@@ -3320,6 +3349,7 @@ impl ResetCoordinator {
                     outcome: None,
                     trigger,
                     withheld,
+                    used: None,
                 }
             });
             let reserved_post = if let Some(request_id) = request_id {
@@ -3391,6 +3421,25 @@ impl ResetCoordinator {
             }
         };
 
+        let used = {
+            let mut started = self.started.lock().unwrap_or_else(|p| p.into_inner());
+            let (why, attempts) = started
+                .get_mut(&request_id)
+                .map(|(why, attempts)| {
+                    *attempts += 1;
+                    (Some(*why), *attempts)
+                })
+                .unwrap_or_default();
+            if outcome.is_some() {
+                started.remove(&request_id);
+            }
+            // To a first request, `already_redeemed` says that something else
+            // used the credit.
+            let happened = outcome == Some(ConsumeOutcome::Reset)
+                || (outcome == Some(ConsumeOutcome::AlreadyRedeemed) && attempts > 1);
+            why.filter(|_| happened)
+                .map(|why| (request_id.clone(), why))
+        };
         let mut journal_ok = true;
         let mut pending = true;
         if let Some(outcome) = outcome {
@@ -3426,6 +3475,7 @@ impl ResetCoordinator {
             outcome,
             trigger,
             withheld: None,
+            used,
         }
     }
 
@@ -4020,6 +4070,7 @@ mod tests {
             claude_declined: false,
             codex_credit_id: None,
             reply_request_ids: Vec::new(),
+            automatic: None,
             account_id: account.to_string(),
             person_id: None,
             redeem_request_id: request.to_string(),

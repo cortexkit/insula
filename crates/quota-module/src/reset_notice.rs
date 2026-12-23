@@ -1,0 +1,260 @@
+//! Tells the person about each saved reset that insula used by itself, as a
+//! notice in the module that keeps notices. It runs beside everything else:
+//! whatever becomes of a notice changes nothing about the use.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use cortexkit_bus_trait::ContentDigest;
+use quota_core::saved_resets::{AutomaticUse, Why};
+use quota_core::LOG_TAG;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_util::sync::CancellationToken;
+
+use crate::ids::NOTICES_MODULE_ID;
+use crate::registration::ClaimMinter;
+use crate::vault_client::{PostRoute, Undelivered};
+
+const NOTICE_POST_OP: &str = "notice.post";
+/// How long one notice is tried again.
+const TRY_FOR: Duration = Duration::from_secs(60);
+const FIRST_PAUSE: Duration = Duration::from_secs(5);
+/// The longest account label shown, so that the title stays below the 120
+/// characters that a notice allows.
+const LABEL_CHARS: usize = 60;
+
+/// The notice for one use. Its key comes from the request id, so repeating a
+/// use never makes a second notice.
+pub fn notice(used: &AutomaticUse) -> Value {
+    let provider = match used.provider.as_str() {
+        quota_core::codex::PROVIDER_NAME => "ChatGPT",
+        _ => "Claude",
+    };
+    let account = used
+        .credential_ref
+        .as_deref()
+        .and_then(label)
+        .map(|label| format!(" ({label})"))
+        .unwrap_or_default();
+    let why = match used.why {
+        Why::WorkWouldStop => "All accounts were at their limit.",
+        Why::BeforeExpiry => "It would have expired soon.",
+        Why::AccountAtLimit => "The account was at its limit.",
+    };
+    let left = match used.remaining {
+        None => String::new(),
+        Some(0) => " None left.".to_string(),
+        Some(left) => format!(" {left} left."),
+    };
+    let id = ContentDigest::of_bytes(used.request_id.as_bytes()).to_string();
+    let key = format!("saved-reset:{}.{}", used.provider, &id[..16]);
+    json!({
+        "title": format!("A saved reset was used for {provider}{account}"),
+        "body": format!("{why}{left}"),
+        "severity": "attention",
+        "key": key,
+        "client_id": key,
+    })
+}
+
+/// The part of a vault id that names one of several accounts:
+/// `oauth:anthropic:second` gives `second`. An email address is never shown.
+fn label(credential_ref: &str) -> Option<String> {
+    let label = credential_ref.splitn(3, ':').nth(2)?;
+    let shown = !label.is_empty() && !label.contains('@') && !label.chars().any(char::is_control);
+    shown.then(|| label.chars().take(LABEL_CHARS).collect())
+}
+
+trait Post {
+    fn post(&self, params: &Value) -> impl std::future::Future<Output = Result<(), Undelivered>>;
+}
+
+impl Post for PostRoute {
+    async fn post(&self, params: &Value) -> Result<(), Undelivered> {
+        PostRoute::post(self, NOTICE_POST_OP, params).await
+    }
+}
+
+/// Post one notice, and log one line if that wasn't possible.
+async fn deliver(route: &impl Post, used: &AutomaticUse) {
+    let params = notice(used);
+    let tries = async {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            match route.post(&params).await {
+                Err(Undelivered::Unavailable) => tokio::time::sleep(pause).await,
+                done => return done,
+            }
+            pause *= 2;
+        }
+    };
+    let reason = match tokio::time::timeout(TRY_FOR, tries).await {
+        Ok(Ok(())) => return,
+        Ok(Err(_)) => "refused",
+        Err(_) => "not reachable",
+    };
+    eprintln!(
+        "{LOG_TAG} the notice about a used {} saved reset was not posted: {NOTICES_MODULE_ID} {reason}",
+        used.provider
+    );
+}
+
+/// Post the notices of all automatic uses until `cancel`.
+pub fn spawn(
+    connection_file: PathBuf,
+    claims: Option<ClaimMinter>,
+    mut uses: UnboundedReceiver<AutomaticUse>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Its connection is opened with the first notice.
+        let route = PostRoute::new(NOTICES_MODULE_ID, connection_file, claims);
+        let all = async {
+            while let Some(used) = uses.recv().await {
+                deliver(&route, &used).await;
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = all => {}
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn used(
+        provider: &str,
+        credential_ref: Option<&str>,
+        why: Why,
+        left: Option<u32>,
+    ) -> AutomaticUse {
+        AutomaticUse {
+            provider: provider.into(),
+            credential_ref: credential_ref.map(str::to_owned),
+            request_id: "synthetic-request".into(),
+            why,
+            remaining: left,
+        }
+    }
+
+    #[test]
+    fn the_notice_names_the_provider_the_label_the_reason_and_what_is_left() {
+        let work = used(
+            "claude",
+            Some("oauth:anthropic:second"),
+            Why::WorkWouldStop,
+            Some(1),
+        );
+        // The first 16 hex digits of the SHA-256 of `synthetic-request`,
+        // computed outside this crate.
+        let key = |provider| format!("saved-reset:{provider}.f07165b64216ae9a");
+        assert_eq!(
+            notice(&work),
+            json!({
+                "title": "A saved reset was used for Claude (second)",
+                "body": "All accounts were at their limit. 1 left.",
+                "severity": "attention",
+                "key": key("claude"), "client_id": key("claude"),
+            })
+        );
+        let expiring = used("codex", Some("chatgpt:openai"), Why::BeforeExpiry, Some(0));
+        assert_eq!(
+            notice(&expiring),
+            json!({
+                "title": "A saved reset was used for ChatGPT",
+                "body": "It would have expired soon. None left.",
+                "severity": "attention",
+                "key": key("codex"), "client_id": key("codex"),
+            })
+        );
+        let older = used("codex", None, Why::AccountAtLimit, None);
+        assert_eq!(notice(&older)["body"], "The account was at its limit.");
+    }
+
+    #[test]
+    fn the_key_belongs_to_the_use_and_fits_its_rules() {
+        let first = used(
+            "claude",
+            Some("oauth:anthropic"),
+            Why::WorkWouldStop,
+            Some(1),
+        );
+        let mut repeated = first.clone();
+        repeated.remaining = None;
+        assert_eq!(notice(&first)["key"], notice(&repeated)["key"]);
+        let mut other = first.clone();
+        other.request_id = "another-request".into();
+        assert_ne!(notice(&first)["key"], notice(&other)["key"]);
+        let key = notice(&first)["key"].as_str().unwrap().to_owned();
+        assert!(key.len() <= 128);
+        assert!(key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c)));
+    }
+
+    #[test]
+    fn an_address_is_never_shown_and_the_title_is_one_short_line() {
+        for id in [
+            "oauth:anthropic:somebody@example.com",
+            "oauth:anthropic:two\nlines",
+            "oauth:anthropic:",
+        ] {
+            let notice = notice(&used("claude", Some(id), Why::WorkWouldStop, None));
+            assert_eq!(
+                notice["title"], "A saved reset was used for Claude",
+                "{id:?}"
+            );
+        }
+        let long = format!("oauth:anthropic:{}", "x".repeat(500));
+        let notice = notice(&used("claude", Some(&long), Why::WorkWouldStop, None));
+        assert!(notice["title"].as_str().unwrap().chars().count() <= 120);
+    }
+
+    struct Fake {
+        answers: Mutex<Vec<Result<(), Undelivered>>>,
+        posted: Mutex<Vec<Value>>,
+    }
+
+    impl Post for Fake {
+        async fn post(&self, params: &Value) -> Result<(), Undelivered> {
+            self.posted.lock().unwrap().push(params.clone());
+            let mut answers = self.answers.lock().unwrap();
+            answers.pop().unwrap_or(Err(Undelivered::Unavailable))
+        }
+    }
+
+    /// How often one notice is posted when these are the answers, and how long
+    /// that takes. An exhausted list goes on as "not reachable".
+    async fn tries(mut answers: Vec<Result<(), Undelivered>>) -> (usize, Duration) {
+        answers.reverse();
+        let route = Fake {
+            answers: Mutex::new(answers),
+            posted: Mutex::default(),
+        };
+        let started = tokio::time::Instant::now();
+        let used = used("claude", None, Why::WorkWouldStop, None);
+        deliver(&route, &used).await;
+        let posted = route.posted.into_inner().unwrap();
+        assert!(posted.windows(2).all(|two| two[0] == two[1]));
+        (posted.len(), started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_is_tried_again_for_a_minute_at_most() {
+        assert_eq!(tries(vec![Ok(())]).await, (1, Duration::ZERO));
+        assert_eq!(
+            tries(vec![Err(Undelivered::Refused)]).await,
+            (1, Duration::ZERO)
+        );
+        let later = vec![Err(Undelivered::Unavailable), Ok(())];
+        assert_eq!(tries(later).await, (2, FIRST_PAUSE));
+        let (count, took) = tries(vec![]).await;
+        assert!(count > 2);
+        assert_eq!(took, TRY_FOR);
+    }
+}

@@ -9,6 +9,7 @@ use tokio::{io::DuplexStream, sync::oneshot, task::JoinHandle};
 mod claude_saved_reset_tests;
 mod codex_seat_tests;
 mod quota_wire_vectors;
+mod request_saved_reset_tests;
 mod saved_reset_tests;
 
 /// How long a test waits for a frame it expects. It bounds a hang, not a

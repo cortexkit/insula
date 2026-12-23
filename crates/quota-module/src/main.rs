@@ -21,9 +21,10 @@
 // ONE compiled copy. Declaring `mod` here as well would build the same source
 // twice and let the two drift while both continue to compile.
 use quota_module::usage_watch::{UsageWatches, USAGE_WATCH_OP};
-use quota_module::{bus, ids, registration::ClaimMinter, vault_client};
+use quota_module::{bus, ids, registration::ClaimMinter, reset_notice, vault_client};
 
 use ids::DEFAULT_MODULE_ID;
+use saved_reset_request::REQUEST_SAVED_RESET_OP;
 
 use std::{
     error::Error,
@@ -83,6 +84,7 @@ const EGRESS_BUFFER: usize = 64;
 
 mod doctor;
 mod managed_settings;
+mod saved_reset_request;
 mod settings_file;
 #[cfg(test)]
 mod settings_tests;
@@ -471,6 +473,12 @@ async fn run(
         refresher_cancel.clone(),
         claims.clone(),
     );
+    let notices = reset_notice::spawn(
+        config.connection_file_path.clone(),
+        claims.clone(),
+        registry.automatic_saved_reset_uses(),
+        refresher_cancel.clone(),
+    );
     let refresher = {
         let registry = Arc::clone(&registry);
         let cancel = refresher_cancel.clone();
@@ -500,6 +508,7 @@ async fn run(
     refresher_cancel.cancel();
     let _ = refresher.await;
     let _ = publisher.await;
+    let _ = notices.await;
     if let Some(reload) = reload {
         let _ = reload.await;
     }
@@ -771,6 +780,8 @@ struct ServeCounters {
         std::collections::HashMap<(u16, u32), quota_core::call_observations::ObservationWriter>,
     >,
     phone_reset_writers: Mutex<std::collections::HashSet<(u16, u32)>>,
+    /// The only routes that may ask for a saved reset because work would stop.
+    routing_routes: saved_reset_request::RoutingRoutes,
     samples: Arc<bus::QuotaSamples>,
     served: AtomicU64,
     refused: AtomicU64,
@@ -838,6 +849,9 @@ async fn handle_frame(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&(frame.header.channel, frame.header.epoch));
+            serve
+                .routing_routes
+                .close(frame.header.channel, frame.header.epoch);
             serve.samples.watches.close_route(&frame);
             Ok(true)
         }
@@ -949,6 +963,11 @@ async fn handle_control_request(
             if let Some(observation_writer) = observation_writer {
                 writers.insert((route_channel, epoch), observation_writer);
             }
+            serve.routing_routes.bind(
+                route_channel,
+                epoch,
+                saved_reset_request::is_routing(principal.as_ref()),
+            );
             ModuleControlResponse::RouteBindAck {}
         }
         ModuleControlRequest::HealthCheck {} => {
@@ -1402,6 +1421,19 @@ async fn handle_usage_request(
         corr,
     };
 
+    // Any call from AI Model Routing shows that it is running. From then on
+    // insula uses a reset for waiting work only when routing asks for one.
+    let routing = serve.routing_routes.contains(channel, epoch);
+    if routing {
+        registry.note_routing_call();
+    }
+    if let Some(body) = serde_json::from_slice::<serde_json::Value>(&frame.body)
+        .ok()
+        .filter(|body| body["method"] == REQUEST_SAVED_RESET_OP)
+    {
+        return saved_reset_request::answer(&body, routing, writer, registry, serve, reply).await;
+    }
+
     // Only the phone (daemon-attested reserved:callosum with a fed-phone:
     // harness) or a daemon-attested operator app (see `operator_app_admission`)
     // may spend. Check permission for this bound channel and epoch before decoding
@@ -1665,7 +1697,7 @@ async fn handle_usage_request(
             serve,
             reply,
             "unknown_method",
-            &format!("unknown method '{echoed}', expected '{USAGE_GET_OP}', '{USAGE_WATCH_OP}', '{USAGE_DROPS_OP}', '{USE_SAVED_RESET_OP}', 'usage.observe' or 'events_get'"),
+            &format!("unknown method '{echoed}', expected '{USAGE_GET_OP}', '{USAGE_WATCH_OP}', '{USAGE_DROPS_OP}', '{USE_SAVED_RESET_OP}', '{REQUEST_SAVED_RESET_OP}', 'usage.observe' or 'events_get'"),
         )
         .await;
     }
@@ -2123,6 +2155,11 @@ fn manifest(
                     description: Some("Redeem a Codex saved reset idempotently from an attested callosum phone route.".to_string()),
                 },
                 ManagementOperation {
+                    name: REQUEST_SAVED_RESET_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Asked by reserved:striatum when work would stop: use one saved reset of the listed accounts, if insula's own rule allows it.".to_string()),
+                },
+                ManagementOperation {
                     name: bus::EVENTS_GET.to_string(),
                     kind: ManagementOperationKind::Query,
                     description: Some("Fetch a retained quota sample body by event key and verify its digest.".to_string()),
@@ -2171,7 +2208,11 @@ fn manifest(
     // pointing at a module that no longer exists, which is exactly what the
     // ai-provider-quota -> insula flip did to three other call sites.
     .consumes(vec![ConsumerRole::ServiceClient {
-        of: vec![ids::CREDENTIALS_MODULE_ID.to_string(), "ckbus".to_string()],
+        of: vec![
+            ids::CREDENTIALS_MODULE_ID.to_string(),
+            "ckbus".to_string(),
+            ids::NOTICES_MODULE_ID.to_string(),
+        ],
     }])
     .self_signals(Some(vec![
     // What this module does to the surfaces it reports on, so an analyst
@@ -2280,14 +2321,16 @@ fn manifest(
             // source rather than a number keeps the declaration from
             // claiming a cadence it cannot know.
             cadence: Some(SignalCadence::Derived {
-                source: "codex.auto_use_resets in quota settings, applied live; \
+                source: "codex.saved_resets in quota settings, or \
+                         codex.auto_use_resets while that is absent, applied live; \
                          health.check quotaConfig reports the value in force"
                     .to_string(),
             }),
             domain: Some("provider-usage".to_string()),
             note: Some(
                 "Spends a banked OpenAI reset credit, which ZEROES the account's used \
-                 percent upstream. Disabled unless auto_use_resets is set. When \
+                 percent upstream. Off unless codex.saved_resets or the older \
+                 auto_use_resets asks for it. While auto_use_resets is \
                  engaged, the entry publishes usedPercent 0 beside the real figure in \
                  rawUsedPercent -- that pair is the per-observation discriminator, and \
                  it is on the wire whether or not this declaration is read."
@@ -2299,18 +2342,22 @@ fn manifest(
             kind: SelfSignalKind::Other("mutation".to_string()),
             effect: SelfSignalEffect::Mutate,
             anchored_to: SignalAnchor::Event {
-                event: "a Claude saved reset that ends soon".to_string(),
+                event: "a Claude saved reset that ends soon, or every Claude account at \
+                        its limit"
+                    .to_string(),
             },
             cadence: Some(SignalCadence::Derived {
-                source: "claude.auto_use_resets in quota settings, applied live; \
+                source: "claude.saved_resets in quota settings, or \
+                         claude.auto_use_resets while that is absent, applied live; \
                          health.check quotaConfig reports the value in force"
                     .to_string(),
             }),
             domain: Some("provider-usage".to_string()),
             note: Some(
                 "Spends a saved Claude reset, which lowers the account's used percent \
-                 upstream before the window's own reset time. Disabled unless \
-                 claude.auto_use_resets is set. Nothing on the reading marks it: \
+                 upstream before the window's own reset time. Off unless \
+                 claude.saved_resets or the older claude.auto_use_resets asks for \
+                 it. Nothing on the reading marks it: \
                  usedPercent is Claude's own figure, and savedResets drops by one."
                     .to_string(),
             ),
@@ -2759,7 +2806,7 @@ mod tests {
 
         assert_eq!(
             named,
-            vec![ids::CREDENTIALS_MODULE_ID, "ckbus"],
+            vec![ids::CREDENTIALS_MODULE_ID, "ckbus", "prefrontal"],
             "this module calls credential.get on the vault, so an empty or \
              differently-named consumes is a false claim about what it depends on"
         );
@@ -2813,6 +2860,7 @@ mod tests {
                 "usage.drops",
                 "usage.observe",
                 "usage.use_saved_reset",
+                "usage.request_saved_reset",
                 "events_get"
             ],
             "the manifest advertises what catalog.list shows a consumer; an \

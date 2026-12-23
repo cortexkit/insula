@@ -73,6 +73,7 @@ pub mod quota_drop;
 pub mod qwen_cloud;
 pub mod refresh;
 pub mod sakana;
+pub mod saved_resets;
 pub mod siliconflow;
 pub mod soniox;
 pub mod stepfun;
@@ -528,6 +529,9 @@ pub struct UsageSnapshot {
     /// silently exclude that provider from ever being complete -- the same
     /// absence-as-answer failure this field exists to close.
     pub complete_providers: Vec<String>,
+    /// When insula uses each provider's saved resets by itself. `None` for a
+    /// registry without settings.
+    pub saved_reset_use: Option<[(&'static str, saved_resets::SavedResetUse); 2]>,
 }
 
 impl UsageSnapshot {
@@ -540,10 +544,18 @@ impl UsageSnapshot {
     /// pinned to a shape this module never emits passes forever while testing
     /// nothing.
     pub fn to_envelope(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut envelope = serde_json::json!({
             "result": self.entries,
             "completeProviders": self.complete_providers,
-        })
+        });
+        if let Some(uses) = self.saved_reset_use {
+            envelope["savedResetUse"] = uses
+                .into_iter()
+                .map(|(provider, choice)| (provider.to_owned(), choice.as_str().into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+        envelope
     }
 }
 
@@ -592,6 +604,8 @@ pub struct Registry {
     /// value in force and when it was loaded. `None` for a registry built from
     /// an explicit provider list, which has no config of its own.
     live_config: Option<config::LiveQuotaConfig>,
+    /// Decides and sends insula's own uses of saved resets.
+    saved_resets: saved_resets::desk::Desk,
 }
 
 impl Registry {
@@ -649,6 +663,7 @@ impl Registry {
             credential_source: None,
             vault_handle_loader: None,
             live_config: None,
+            saved_resets: saved_resets::desk::Desk::new(scheduler_now()),
         }
     }
 
@@ -924,10 +939,18 @@ impl Registry {
         registry
     }
 
+    /// Whether Codex uses saved resets by itself, by the shared rule or by the
+    /// older settings. Its polls then keep their normal pace, because reply
+    /// readings can't decide a use.
     pub(crate) fn codex_resets_armed(&self) -> bool {
-        self.live_config
-            .as_ref()
-            .is_some_and(|config| config.codex().is_enabled())
+        self.live_config.as_ref().is_some_and(|config| {
+            config.codex().is_enabled()
+                || config
+                    .saved_reset_policy(codex::PROVIDER_NAME)
+                    .rule()
+                    .choice
+                    .before_expiry()
+        })
     }
 
     /// The live config this registry's providers read, if it was built with one.
@@ -1201,7 +1224,15 @@ impl Registry {
                 .collect();
             (store.snapshot(), enumerated_ok)
         };
-        for (_, slot) in &mut snapshot {
+        // Once `codex.saved_resets` is set, the published figure is OpenAI's own.
+        // Checked here too, because a poll from before the setting may still
+        // carry the older settings' relaxation.
+        let codex_unrelaxed = self.live_config.as_ref().is_some_and(|config| {
+            config.saved_reset_policy(codex::PROVIDER_NAME)
+                != saved_resets::settings::SavedResetPolicy::OlderSettings
+        });
+        for (key, slot) in &mut snapshot {
+            slot.relax_eligible &= !(codex_unrelaxed && key.provider == codex::PROVIDER_NAME);
             // Read before the mutable borrow: the disclosure describes the SLOT,
             // and the entry it lands on is a clone of an earlier successful read.
             // The WALL reading taken at the success, not a monotonic age added to
@@ -1637,6 +1668,9 @@ impl Registry {
         UsageSnapshot {
             entries: out,
             complete_providers,
+            saved_reset_use: self.live_config.as_ref().map(|config| {
+                saved_resets::PROVIDERS.map(|provider| (provider, config.saved_reset_use(provider)))
+            }),
         }
     }
 
@@ -1813,6 +1847,9 @@ impl Registry {
                 for account in provider.fetcher.take_redeemed_accounts() {
                     store.mark_account_due(&provider.name, &account, turn_start);
                 }
+                for used in provider.fetcher.take_automatic_uses() {
+                    self.saved_resets.announce(used);
+                }
             }
             if authoritative_vault_install {
                 for (key, mut slot) in store.snapshot() {
@@ -1936,7 +1973,37 @@ impl Registry {
         if due.is_empty() {
             return;
         }
+        // A matching record version in a successful listing is evidence that
+        // the vault handle still points at the same account.
+        let listed_versions = if authoritative_vault_install {
+            listed_rows
+                .iter()
+                .map(|(id, row)| (id.to_string(), row.record_version))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        self.run_fetches(
+            due,
+            refresh::CONCURRENCY_CAP,
+            &listed_versions,
+            cancel,
+            fetch_deadline,
+        )
+        .await;
+    }
 
+    /// Fetch the admitted units, at most `at_once` together, and publish each
+    /// reading as it arrives. `listed_versions` are the record versions of a
+    /// vault listing that can be trusted, by credential id.
+    async fn run_fetches(
+        &self,
+        due: Vec<DueUnit>,
+        at_once: usize,
+        listed_versions: &HashMap<String, u64>,
+        cancel: &CancellationToken,
+        fetch_deadline: Duration,
+    ) {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
             async move {
@@ -1964,7 +2031,7 @@ impl Registry {
                 (unit, attempt_start, scheduler_now(), outcome)
             }
         }))
-        .buffer_unordered(refresh::CONCURRENCY_CAP);
+        .buffer_unordered(at_once);
 
         while let Some((unit, attempt_start, completed_at, outcome)) = fetches.next().await {
             // A call reading can arrive while the poll is in flight. Compare the
@@ -1980,6 +2047,8 @@ impl Registry {
             else {
                 continue;
             };
+            self.saved_resets
+                .note_poll(&unit.key, &prev, &outcome, attempt_start);
             let next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,
@@ -1993,16 +2062,13 @@ impl Registry {
                         "fetch exceeded {}ms deadline",
                         fetch_deadline.as_millis()
                     ));
-                    // A matching record version in a successful listing is
-                    // evidence the vault handle still points at the same account.
                     let observed_version = prev.observation.as_ref().and_then(|o| o.record_version);
-                    let identity_verified = authoritative_vault_install
-                        && unit
-                            .key
-                            .handle
-                            .vault_credential_id()
-                            .and_then(|id| listed_rows.get(id))
-                            .is_some_and(|row| observed_version == Some(row.record_version));
+                    let identity_verified = unit
+                        .key
+                        .handle
+                        .vault_credential_id()
+                        .and_then(|id| listed_versions.get(id))
+                        .is_some_and(|listed| observed_version == Some(*listed));
                     if identity_verified {
                         next_slot_after_attempt(
                             &prev,
@@ -2195,24 +2261,34 @@ impl Registry {
         F: Fn(Vec<ProviderUsage>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        loop {
-            self.refresh_tick(&cancel).await;
-            observe(self.get_usage(None).await).await;
-            if cancel.is_cancelled() {
-                return;
+        let turns = async {
+            loop {
+                self.refresh_tick(&cancel).await;
+                observe(self.get_usage(None).await).await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                self.saved_resets.turn_ended();
+                let sleep_for = self.sleep_until_next_due(scheduler_now());
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = async {
+                        match &self.credential_source {
+                            Some(source) => source.scoped_changed().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                    _ = self.saved_resets.turn_wanted() => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
             }
-            let sleep_for = self.sleep_until_next_due(scheduler_now());
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                _ = async {
-                    match &self.credential_source {
-                        Some(source) => source.scoped_changed().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
-                _ = tokio::time::sleep(sleep_for) => {}
-            }
+        };
+        // Beside the turns, not in them: a use waits for its provider, and the
+        // other providers' polls must go on meanwhile.
+        tokio::select! {
+            _ = turns => {}
+            _ = self.use_saved_resets_by_rule() => {}
         }
     }
 

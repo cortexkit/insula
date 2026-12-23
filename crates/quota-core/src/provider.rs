@@ -234,6 +234,13 @@ pub struct FetchAttempt {
     /// error's variant decides stale-serving and auth reporting for every
     /// provider, and this only informs WHEN the next attempt is made.
     pub rate_limited: Option<RateLimited>,
+    /// What this poll says about the account's limits and saved resets, for the
+    /// rule that uses saved resets. Only ChatGPT and Claude state it.
+    pub limit_reading: Option<crate::saved_resets::LimitReading>,
+    /// The provider answered 401, or the vault says that the account has to
+    /// sign in again: it can't take work until somebody does. A 403 isn't
+    /// enough, because it can also refuse just this request.
+    pub sign_in_rejected: bool,
 }
 
 /// What an upstream said about its rate limit when it answered HTTP 429.
@@ -264,6 +271,8 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            limit_reading: None,
+            sign_in_rejected: false,
         }
     }
 
@@ -272,6 +281,7 @@ impl FetchAttempt {
         source: Option<String>,
         error: FetchError,
     ) -> Self {
+        let sign_in_rejected = error.is_unauthorized_status();
         Self {
             observed,
             source,
@@ -283,10 +293,13 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            limit_reading: None,
+            sign_in_rejected,
         }
     }
 
     pub fn unverified_vault_failure(error: VaultGetError) -> Self {
+        let sign_in_rejected = matches!(error, VaultGetError::AuthRequired);
         let fetch_error = match error {
             VaultGetError::Transient => {
                 FetchError::Upstream("credential vault temporarily unavailable".to_string())
@@ -349,12 +362,20 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Unverified,
             rate_limited: None,
+            limit_reading: None,
+            sign_in_rejected,
         }
     }
 
     /// Record that the upstream refused this fetch as rate limited.
     pub fn with_rate_limited(mut self, rate_limited: Option<RateLimited>) -> Self {
         self.rate_limited = rate_limited;
+        self
+    }
+
+    /// Attach what this poll says about the account's limits and saved resets.
+    pub fn with_limit_reading(mut self, reading: crate::saved_resets::LimitReading) -> Self {
+        self.limit_reading = Some(reading);
         self
     }
 
@@ -425,6 +446,8 @@ impl FetchAttempt {
                     relax_eligible: false,
                     credential_resolution: CredentialResolution::Verified,
                     rate_limited: None,
+                    limit_reading: None,
+                    sign_in_rejected: false,
                 }
             }
             Err(error) => Self::failure(None, None, error),
@@ -470,6 +493,28 @@ pub trait UsageProvider: Send + Sync {
     /// since the last call. The scheduler polls them at once: the held reading
     /// is from before the reset, and reply readings can't replace it.
     fn take_redeemed_accounts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The journal that every use of this provider's saved resets goes through,
+    /// opened when it's first needed. `None` for a provider without saved
+    /// resets, or when the journal can't be used.
+    fn reset_journal(&self) -> Option<std::sync::Arc<crate::codex_resets::ResetCoordinator>> {
+        None
+    }
+
+    /// Send a use of a saved reset that the shared rule decided. The provider
+    /// only sends: it names exactly the reset in `order` and decides nothing.
+    async fn send_saved_reset(
+        &self,
+        _order: crate::saved_resets::SavedResetOrder,
+    ) -> crate::saved_resets::OrderResult {
+        crate::saved_resets::OrderResult::Failed
+    }
+
+    /// The saved resets that this provider's older settings used since the last
+    /// call, for the notice to the person.
+    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
         Vec::new()
     }
 
@@ -605,6 +650,16 @@ impl FetchError {
 }
 
 impl FetchError {
+    /// Whether the upstream answered 401. A local sign-in's 401 and 403 share
+    /// one variant, whose text begins with the status.
+    fn is_unauthorized_status(&self) -> bool {
+        match self {
+            Self::ProviderStatus(status, _) => *status == 401,
+            Self::Unauthorized(detail) => detail.starts_with("HTTP 401"),
+            _ => false,
+        }
+    }
+
     /// A stable, machine-readable name for this failure, published beside the
     /// human-readable message.
     ///

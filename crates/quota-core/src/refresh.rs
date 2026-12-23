@@ -1476,6 +1476,8 @@ mod tests {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            limit_reading: None,
+            sign_in_rejected: false,
         }
     }
 

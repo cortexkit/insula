@@ -29,6 +29,13 @@
 /// the refresher retries on its backoff forever and never reaches a verdict.
 pub const CREDENTIALS_MODULE_ID: &str = "claustrum";
 
+/// The daemon module id of AI Model Routing, the only caller that may ask for a
+/// saved reset. The daemon attests it; a caller can't claim it.
+pub const ROUTING_MODULE_ID: &str = "striatum";
+
+/// The daemon module id of the module that keeps notices for the person.
+pub const NOTICES_MODULE_ID: &str = "prefrontal";
+
 /// This module's own id on the daemon, used when the supervisor does not name
 /// one in the environment.
 ///

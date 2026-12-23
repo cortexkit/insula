@@ -19,6 +19,8 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
 
+use crate::saved_resets::settings::{SavedResetChoice, SavedResetPolicy, SavedResetTimes};
+use crate::saved_resets::SavedResetUse;
 use crate::LOG_TAG;
 
 /// Longest useful reset-expiry threshold: banked credits expire after 30 days.
@@ -32,6 +34,9 @@ pub struct QuotaConfig {
     pub claude: ClaudeConfig,
     pub muse: MuseConfig,
     pub litellm: LiteLLMConfig,
+    /// The times of the shared rule for saved resets, for every provider whose
+    /// own `saved_resets` is set.
+    pub saved_resets: SavedResetTimes,
 }
 
 /// All LiteLLM keys on this host belong to this explicitly chosen proxy.
@@ -59,11 +64,15 @@ pub struct CodexConfig {
     /// Minimum time before a walled account's natural reset for it to redeem
     /// despite a sibling with room. Zero disables this exception.
     pub redeem_on_account_wall_min_reset_secs: AccountWallMinResetSecs,
+    /// When insula uses a saved reset by itself. Once it's set, the two older
+    /// settings above are ignored.
+    pub saved_resets: SavedResetChoice,
 }
 
 impl CodexConfig {
+    /// Whether the older settings use saved resets and relax the reading.
     pub fn is_enabled(&self) -> bool {
-        self.auto_use_resets > 0
+        self.auto_use_resets > 0 && self.saved_resets.is_absent()
     }
 
     pub fn account_wall_min_reset_secs(&self) -> u64 {
@@ -78,11 +87,24 @@ pub struct ClaudeConfig {
     /// Seconds before a saved reset ends at which it may be used. Zero is off.
     #[serde(default, deserialize_with = "deserialize_whole_auto_use_resets")]
     pub auto_use_resets: u64,
+    /// When insula uses a saved reset by itself. Once it's set,
+    /// `auto_use_resets` is ignored.
+    pub saved_resets: SavedResetChoice,
 }
 
 impl ClaudeConfig {
+    /// Whether the older setting uses saved resets.
     pub fn is_enabled(&self) -> bool {
-        self.auto_use_resets > 0
+        self.older_limit_secs() > 0
+    }
+
+    /// `auto_use_resets` while it applies, else 0, which is off.
+    pub(crate) fn older_limit_secs(&self) -> u64 {
+        if self.saved_resets.is_absent() {
+            self.auto_use_resets
+        } else {
+            0
+        }
     }
 
     /// What a config log line adds after the Codex value. Empty while the
@@ -117,6 +139,70 @@ impl<'de> Deserialize<'de> for AccountWallMinResetSecs {
         let value = serde_json::Value::deserialize(deserializer)?;
         Ok(Self(value.as_u64()))
     }
+}
+
+/// What a log line adds about `saved_resets`. Empty while no provider has it, so
+/// those lines keep the text that other tools read.
+fn saved_resets_suffix(now: &QuotaConfig, before: &QuotaConfig) -> String {
+    let mut suffix = String::new();
+    for (provider, now, before) in [
+        ("codex", now.codex.saved_resets, before.codex.saved_resets),
+        (
+            "claude",
+            now.claude.saved_resets,
+            before.claude.saved_resets,
+        ),
+    ] {
+        if now != before {
+            let (before, now) = (before.word(), now.word());
+            suffix.push_str(&format!("; {provider}.saved_resets {before} -> {now}"));
+        } else if !now.is_absent() {
+            suffix.push_str(&format!("; {provider}.saved_resets {}", now.word()));
+        }
+    }
+    suffix
+}
+
+/// Why a part of `config` can't be used, although the file can.
+fn unusable_fields(config: &QuotaConfig) -> Option<String> {
+    let mut errors = Vec::new();
+    if config
+        .codex
+        .redeem_on_account_wall_min_reset_secs
+        .0
+        .is_none()
+    {
+        errors.push(format!(
+            "{ACCOUNT_WALL_SETTING} must be a nonnegative integer; using 0 (off)"
+        ));
+    }
+    for (provider, choice) in [
+        ("codex", config.codex.saved_resets),
+        ("claude", config.claude.saved_resets),
+    ] {
+        if choice == SavedResetChoice::Unknown {
+            errors.push(format!(
+                "{provider}.saved_resets must be one of {}; no saved reset is used by itself",
+                SavedResetUse::ALL.map(SavedResetUse::as_str).join(", ")
+            ));
+        }
+    }
+    let times = &config.saved_resets;
+    for (name, value) in [
+        ("before_expiry_secs", times.before_expiry_secs),
+        (
+            "at_limit_before_expiry_secs",
+            times.at_limit_before_expiry_secs,
+        ),
+        ("min_wait_secs", times.min_wait_secs),
+    ] {
+        if value.is_none() {
+            errors.push(format!(
+                "saved_resets.{name} must be a nonnegative integer; no saved reset is used by itself"
+            ));
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
 }
 
 const ACCOUNT_WALL_SETTING: &str = "codex.redeem_on_account_wall_min_reset_secs";
@@ -236,6 +322,57 @@ impl LiveQuotaConfig {
     /// The Claude saved-reset policy in force right now.
     pub fn claude(&self) -> ClaudeConfig {
         self.read().config.claude.clone()
+    }
+
+    /// Who decides about `provider`'s saved resets right now, and how. Read it
+    /// at the moment of deciding.
+    pub(crate) fn saved_reset_policy(&self, provider: &str) -> SavedResetPolicy {
+        let status = self.read();
+        let choice = match provider {
+            crate::codex::PROVIDER_NAME => status.config.codex.saved_resets,
+            crate::anthropic::PROVIDER_NAME => status.config.claude.saved_resets,
+            _ => SavedResetChoice::Unknown,
+        };
+        SavedResetPolicy::new(choice, status.config.saved_resets)
+    }
+
+    /// When insula uses `provider`'s saved resets by itself, as published. The
+    /// older settings count as `before_expiry` when they are on.
+    pub fn saved_reset_use(&self, provider: &str) -> SavedResetUse {
+        match self.saved_reset_policy(provider) {
+            SavedResetPolicy::Rule(rule) => rule.choice,
+            SavedResetPolicy::OlderSettings if self.older_reset_settings_on(provider) => {
+                SavedResetUse::BeforeExpiry
+            }
+            SavedResetPolicy::OlderSettings => SavedResetUse::ByHand,
+        }
+    }
+
+    fn older_reset_settings_on(&self, provider: &str) -> bool {
+        match provider {
+            crate::codex::PROVIDER_NAME => self.codex().is_enabled(),
+            crate::anthropic::PROVIDER_NAME => self.claude().is_enabled(),
+            _ => false,
+        }
+    }
+
+    /// The older settings of `provider` that are written and have no effect,
+    /// because `saved_resets` is set.
+    pub(crate) fn ignored_reset_settings(&self, provider: &str) -> Vec<&'static str> {
+        if self.saved_reset_policy(provider) == SavedResetPolicy::OlderSettings {
+            return Vec::new();
+        }
+        let status = self.read();
+        let (codex, claude) = (&status.config.codex, &status.config.claude);
+        let written = match provider {
+            crate::codex::PROVIDER_NAME => vec![
+                (codex.auto_use_resets, "codex.auto_use_resets"),
+                (codex.account_wall_min_reset_secs(), ACCOUNT_WALL_SETTING),
+            ],
+            _ => vec![(claude.auto_use_resets, "claude.auto_use_resets")],
+        };
+        let written = written.into_iter().filter(|(secs, _)| *secs > 0);
+        written.map(|(_, name)| name).collect()
     }
 
     pub fn muse(&self) -> MuseConfig {
@@ -407,16 +544,18 @@ impl ConfigReloader {
     fn adopt(&mut self, config: QuotaConfig, first: bool, missing: bool) -> Option<String> {
         let next = config.codex.clone();
         let claude = config.claude.clone();
-        let error = next
-            .redeem_on_account_wall_min_reset_secs
-            .0
-            .is_none()
-            .then(|| {
-                format!("{ACCOUNT_WALL_SETTING} must be a nonnegative integer; using 0 (off)")
-            });
-        let replaced = self.live.apply(config, Utc::now(), error.clone());
+        let error = unusable_fields(&config);
+        let times_changed = config.saved_resets != self.live.status().config.saved_resets;
+        let replaced = self.live.apply(config.clone(), Utc::now(), error.clone());
+        let saved_resets = saved_resets_suffix(&config, &config);
+        let claude_change = claude.log_suffix(&replaced.claude)
+            + &saved_resets_suffix(&config, &replaced)
+            + if times_changed {
+                "; saved_resets times changed"
+            } else {
+                ""
+            };
         let previous = replaced.codex;
-        let claude_change = claude.log_suffix(&replaced.claude);
         let recovered = std::mem::take(&mut self.reported_failure);
         let path = self.path.display();
         if let Some(error) = error {
@@ -435,7 +574,7 @@ impl ConfigReloader {
             next.auto_use_resets,
             armed_word(next.is_enabled()),
             // The whole policy in force, not a change to it.
-            claude.log_suffix(&claude)
+            claude.log_suffix(&claude) + &saved_resets
         );
         if first {
             let origin = if missing {
@@ -448,7 +587,7 @@ impl ConfigReloader {
                  arm one host per account"
             ));
         }
-        if (previous != next || replaced.claude != claude) && !recovered {
+        if (previous != next || replaced.claude != claude || times_changed) && !recovered {
             let previous_wall_min = previous.account_wall_min_reset_secs();
             let wall_change = if previous_wall_min != wall_min {
                 format!("; {ACCOUNT_WALL_SETTING} {previous_wall_min} -> {wall_min}")
@@ -479,6 +618,7 @@ impl ConfigReloader {
     }
 
     fn keep_last_good(&mut self, reason: String, first: bool) -> Option<String> {
+        let before = self.live.status().config;
         let turned_off = self.live.record_error(&reason);
         if self.reported_failure {
             return None;
@@ -492,9 +632,10 @@ impl ConfigReloader {
         };
         let line = format!(
             "{LOG_TAG} warning: config {} unreadable or malformed ({reason}); keeping other \
-             settings from {what}; codex.auto_use_resets 0s (disarmed){}",
+             settings from {what}; codex.auto_use_resets 0s (disarmed){}{}",
             self.path.display(),
-            ClaudeConfig::default().log_suffix(&turned_off)
+            ClaudeConfig::default().log_suffix(&turned_off),
+            saved_resets_suffix(&self.live.status().config, &before)
         );
         self.reported_failure = true;
         Some(line)

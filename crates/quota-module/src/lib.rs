@@ -24,5 +24,6 @@
 pub mod bus;
 pub mod ids;
 pub mod registration;
+pub mod reset_notice;
 pub mod usage_watch;
 pub mod vault_client;
