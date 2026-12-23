@@ -298,6 +298,10 @@ pub struct SnapshotInstall {
 /// The vault's record state for a credential taken out of use for good.
 const RETIRED_STATE: &str = "retired";
 
+/// The enumeration failure of a vault that answers and gives this module no
+/// permission at all.
+pub const NOT_GRANTED: &str = "principal is not granted";
+
 /// Shared installed scoped snapshot read synchronously by every provider.
 pub struct VaultHandleLoader {
     state: Mutex<LoaderState>,
@@ -375,7 +379,7 @@ impl VaultHandleLoader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if snapshot.grants == 0 {
-            state.enumeration_failure = Some("principal is not granted".to_string());
+            state.enumeration_failure = Some(NOT_GRANTED.to_string());
             // A vault that answers and grants nothing is a real answer for a
             // loader that never heard from it: local lanes are correct. Once a
             // grant has been seen, zero grants is deauthorisation and the

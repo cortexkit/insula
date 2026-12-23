@@ -370,10 +370,18 @@ impl HealthSnapshot {
     /// decays -- and `failing` asks the supervisor to restart us, which is an
     /// action taken on a theory rather than a measurement.)
     ///
-    /// Two independent faults, because the loop being alive and the loop being
-    /// useful are different claims and only the first was ever checked.
+    /// The first two are independent faults, because the loop being alive and the
+    /// loop being useful are different claims and only the first was ever checked.
+    /// The third is a vault that refuses this module: it then shows no limits
+    /// for any sign-in kept there, and nothing else says why.
     pub fn is_degraded(&self) -> bool {
-        (self.refresher_stalled || self.fetch_blackout) && !self.cache_poisoned
+        (self.refresher_stalled || self.fetch_blackout || self.vault_denies_access())
+            && !self.cache_poisoned
+    }
+
+    /// The vault answers, but gives this module no permission to read sign-ins.
+    pub fn vault_denies_access(&self) -> bool {
+        self.vault_enumeration_failure.as_deref() == Some(crate::vault_handles::NOT_GRANTED)
     }
 
     /// Providers currently serving usable data (fresh or transiently-stale).

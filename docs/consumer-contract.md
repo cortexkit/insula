@@ -3180,7 +3180,7 @@ Module health comes from `health.check`, not from the array:
 | Status | When |
 |---|---|
 | `failing` | the slot store is poisoned (a serving or refresher task panicked while holding it) |
-| `degraded` | `refresherStalled` or `fetchBlackout` is true |
+| `degraded` | `refresherStalled` or `fetchBlackout` is true, or `vaultEnumerationFailure` is `principal is not granted` (the vault gives insula no permission) |
 | `ok` | otherwise |
 
 Per-provider failures never change the module status: most providers lack

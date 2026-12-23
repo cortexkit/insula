@@ -1012,7 +1012,8 @@ const BUILD_COMMIT: &str = env!("CK_QUOTA_BUILD_COMMIT");
 /// Map the core health snapshot onto the subc health-report wire shape. Status
 /// ladder: `failing` when the slot store is poisoned (a serving/refresher task
 /// panicked); `degraded` when the refresher loop is stalled (wedged/dead — its
-/// last-known windows still serve, only freshness decays); otherwise `ok` with
+/// last-known windows still serve, only freshness decays) or the vault gives
+/// this module no permission at all; otherwise `ok` with
 /// per-provider staleness carried as opaque `detail`/`metrics`, because a
 /// provider lacking local creds is this prober's normal resting state.
 fn health_report(
@@ -1036,6 +1037,12 @@ fn health_report(
             Some(age) => format!("refresher stalled: last tick {}s ago", age.as_secs()),
             None => "refresher never ticked since startup".to_string(),
         })
+    } else if snapshot.vault_denies_access() {
+        Some(format!(
+            "The Credential Vault doesn't let Usage Limits read any sign-in, so limits are \
+             missing. {} providers are read without it.",
+            snapshot.serving()
+        ))
     } else if !snapshot.degraded.is_empty() || snapshot.serving() < snapshot.providers_total {
         // Serving first, then the number an operator should act on, then the
         // ones that are merely not set up here. Leading with degraded made the
@@ -3375,6 +3382,35 @@ mod tests {
             last_fetch_success_age: Some(std::time::Duration::from_secs(5)),
             fetch_blackout: false,
             cache_poisoned: false,
+        }
+    }
+
+    /// A new installation without the vault's permission showed no limits and
+    /// still said `ok`. A vault that is only away is not reported as a refusal.
+    #[test]
+    fn health_says_when_the_vault_refuses_every_sign_in() {
+        let report = |failure: Option<&str>| {
+            let mut snapshot = healthy_snapshot();
+            snapshot.fresh = 1;
+            snapshot.vault_enumeration_failure = failure.map(str::to_string);
+            let ModuleControlResponse::HealthCheck { status, detail, .. } = health_report(
+                &snapshot,
+                &test_vault(),
+                &ServeCounters::default(),
+                &Default::default(),
+                None,
+            ) else {
+                panic!("health_report must produce a HealthCheck response");
+            };
+            (status, detail.unwrap())
+        };
+        let (status, detail) = report(Some(quota_core::vault_handles::NOT_GRANTED));
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(detail.contains("Credential Vault"), "{detail}");
+        for other in [None, Some("Unavailable")] {
+            let (status, detail) = report(other);
+            assert_eq!(status, HealthStatus::Ok, "{other:?}");
+            assert!(!detail.contains("Credential Vault"), "{detail}");
         }
     }
 

@@ -11017,6 +11017,7 @@ async fn zero_grants_retains_snapshot_reports_failure_and_does_not_reap() {
         health.vault_enumeration_failure.as_deref(),
         Some("principal is not granted")
     );
+    assert!(health.vault_denies_access() && health.is_degraded());
     assert!(health.retained_vault_snapshot_age.is_some());
 }
 
