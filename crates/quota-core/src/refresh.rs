@@ -321,6 +321,10 @@ pub struct ProviderSlot {
     /// intervening reading without resolving the failure or ending the run.
     pub(crate) reported_failure: Option<ReportedFailure>,
     pub next_due_at: Instant,
+    /// Until when an HTTP 429 asked this login to wait, while that is its latest
+    /// answer. A saved reset makes the account's other logins due at once, but
+    /// not one that was told to wait.
+    pub(crate) rate_limited_until: Option<Instant>,
     pub retry_count: u32,
     /// Class of the most recent completed fetch, when it failed.
     ///
@@ -366,6 +370,7 @@ impl ProviderSlot {
             last_call_observation_at: None,
             status: SlotStatus::Pending,
             next_due_at: now,
+            rate_limited_until: None,
             retry_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
@@ -738,6 +743,7 @@ fn next_slot_after_attempt_inner(
             last_call_observation_at: prev.last_call_observation_at,
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
+            rate_limited_until: None,
             retry_count: prev.retry_count,
             last_failure_class: prev.last_failure_class,
             last_status_poll_at: None,
@@ -806,6 +812,7 @@ fn next_slot_after_attempt_inner(
             last_poll_completed_at: Some(completed),
             last_call_observation_at: prev.last_call_observation_at,
             next_due_at: completed + poll_interval(provider_name),
+            rate_limited_until: None,
             retry_count: 0,
             status: SlotStatus::StaleTransient,
             // Set only if a preserved-serving run is not already open, so the
@@ -880,6 +887,7 @@ fn next_slot_after_attempt_inner(
             },
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
+            rate_limited_until: None,
             retry_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
@@ -892,6 +900,8 @@ fn next_slot_after_attempt_inner(
             };
             let class = classify(&error);
             let retry_count = retry_base.retry_count.saturating_add(1);
+            let next_due_at =
+                completed + failure_delay(provider_name, class, retry_count, attempt.rate_limited);
             let prev_is_healthy = retry_base
                 .entry
                 .as_ref()
@@ -1012,8 +1022,8 @@ fn next_slot_after_attempt_inner(
                     prev.last_call_observation_at
                 },
                 status,
-                next_due_at: completed
-                    + failure_delay(provider_name, class, retry_count, attempt.rate_limited),
+                next_due_at,
+                rate_limited_until: attempt.rate_limited.map(|_| next_due_at),
                 retry_count,
                 last_failure_class: Some(class),
                 last_status_poll_at: None,

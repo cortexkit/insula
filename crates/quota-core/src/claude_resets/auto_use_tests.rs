@@ -4,7 +4,9 @@
 //! the stated obstacle is gone, so it cannot pass because nothing ever sends.
 
 use super::mock::{self, MockAnthropic, MockSource, ACCOUNT, BEARER};
-use crate::codex_resets::{JournalStatus, RedemptionJournal, RedemptionRecord, SavedResetError};
+use crate::codex_resets::{
+    JournalStatus, ManualReservation, RedemptionJournal, RedemptionRecord, SavedResetError,
+};
 use crate::config::{ConfigReloader, LiveQuotaConfig, QuotaConfig};
 use crate::model::{RateWindow, Usage};
 use crate::provider::{CredentialHandle, FetchAttempt, UsageProvider};
@@ -1576,4 +1578,61 @@ async fn an_account_is_due_once_after_each_automatic_request() {
         fixture.pass_the_spend_bound();
     }
     assert_eq!(fixture.sent().len(), 2);
+}
+
+/// The vault can name one login first by its account alone and later with the
+/// organization. The 30 minutes after a use hold through that change.
+#[tokio::test]
+async fn a_use_holds_the_30_minutes_when_the_account_id_gains_its_organization() {
+    let (end, _) = ends_in(10_800);
+    let weekly = |id: &str| mock::grant(id, &end, json!({"type": "weekly"}));
+    let login = "00000000-0000-4000-8000-0000000000b2";
+    let with_organization: &'static str =
+        Box::leak(format!("{login}:{}", mock::ORGANIZATION).into_boxed_str());
+    let fixture = Fixture::new(usage(0.0, 40.0, 0.0, vec![weekly("grant-a")]), DAY).await;
+    *fixture.source.next_accounts.lock().unwrap() = vec![login; 50];
+    fixture.poll().await;
+    assert_eq!(fixture.sent().len(), 1);
+
+    *fixture.source.next_accounts.lock().unwrap() = vec![with_organization; 50];
+    fixture
+        .server
+        .set_usage(usage(0.0, 40.0, 0.0, vec![weekly("grant-b")]));
+    fixture.poll().await;
+    assert_eq!(fixture.sent().len(), 1, "a second use inside 30 minutes");
+    fixture.pass_the_spend_bound();
+    fixture.provider.age_auto_use_wait(Duration::minutes(31));
+    fixture.poll().await;
+    assert_eq!(fixture.sent().len(), 2);
+}
+
+/// Two organizations of one login are separate accounts. A name without the
+/// organization can be either of them.
+#[test]
+fn a_claude_use_holds_back_the_same_login_unless_both_name_other_organizations() {
+    for (used, asked, held) in [
+        ("login", "login", true),
+        ("login", "login:one", true),
+        ("login:one", "login", true),
+        ("login:one", "login:one", true),
+        ("login:one", "login:two", false),
+        ("login", "other", false),
+        ("login:one", "other:one", false),
+    ] {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-claude-auto", "names");
+        let journal = RedemptionJournal::new(temp.path().join("redemptions.json"));
+        let now = Utc::now();
+        let reserve = |account, request| {
+            journal
+                .reserve_manual_with_grant("claude", account, request, now, Some("grant-a"))
+                .unwrap()
+        };
+        reserve(used, "request-one");
+        let answer = reserve(asked, "request-two");
+        assert_eq!(
+            matches!(answer, ManualReservation::RecentlyReset(_)),
+            held,
+            "{used} then {asked}"
+        );
+    }
 }

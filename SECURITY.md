@@ -50,7 +50,8 @@ over the connection the daemon hands it, and to providers over outbound HTTPS.
   [`docs/provider-matrix.md`](docs/provider-matrix.md).
 - **The Antigravity editor, over loopback only.** insula finds the running
   editor's language server in the process list, reads its CSRF token from that
-  process's command line, and calls it on `127.0.0.1`. That client skips
+  process's command line, and calls it on `127.0.0.1`. It looks only at
+  processes of the user it runs as. That client skips
   certificate validation (the editor serves a self-signed certificate) and
   refuses any non-loopback URL.
 

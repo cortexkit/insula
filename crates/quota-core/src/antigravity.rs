@@ -640,7 +640,7 @@ fn extract_csrf_token(command: &str) -> Option<String> {
     }
 }
 
-/// Parse `ps -ax -o pid=,command=` output into candidate Antigravity servers.
+/// Parse `ps -x -o pid=,command=` output into candidate Antigravity servers.
 #[cfg(any(target_os = "macos", test))]
 fn parse_process_list(output: &str) -> Vec<LocalServer> {
     let mut out = Vec::new();
@@ -723,12 +723,16 @@ static PORT_SCAN_GATE: Gate = Gate::new("Antigravity listening-port scan");
 
 /// The process-table scan discovery runs: the real `/bin/ps`, bounded by
 /// [`PROCESS_SCAN_TIMEOUT`]. Tests substitute their own command.
+///
+/// `-x` without `-a` lists only this user's processes. On a shared computer
+/// `-ax` also shows another person's editor with its token, and that person's
+/// quota would be served here.
 fn process_scan() -> Option<BoundedCommand> {
     #[cfg(target_os = "macos")]
     return Some(BoundedCommand::new(
         &PROCESS_SCAN_GATE,
         "/bin/ps",
-        ["-ax", "-o", "pid=,command="],
+        ["-x", "-o", "pid=,command="],
         PROCESS_SCAN_TIMEOUT,
     ));
     #[cfg(not(target_os = "macos"))]
@@ -955,11 +959,15 @@ fn read_proc_file(
     Ok(bytes)
 }
 
+/// Command lines of the processes that `uid` owns. Every user's command lines
+/// are readable in procfs, tokens included, so the owner has to be checked here.
 #[cfg(target_os = "linux")]
 fn linux_processes(
     root: &std::path::Path,
+    uid: u32,
     deadline: std::time::Instant,
 ) -> std::io::Result<Vec<(i32, String)>> {
+    use std::os::unix::fs::MetadataExt;
     scan_deadline(deadline)?;
     let entries = std::fs::read_dir(root)?;
     let mut processes = Vec::new();
@@ -976,6 +984,13 @@ fn linux_processes(
             continue;
         };
         // A disappearing or inaccessible process is normal during enumeration.
+        let Ok(owner) = entry.metadata().map(|metadata| metadata.uid()) else {
+            continue;
+        };
+        if owner != uid {
+            readable = true;
+            continue;
+        }
         let Ok(bytes) = read_proc_file(&entry.path().join("cmdline"), 64 * 1024, deadline) else {
             continue;
         };
@@ -1031,7 +1046,9 @@ fn linux_ports(
 
 #[cfg(target_os = "linux")]
 fn native_processes(deadline: std::time::Instant) -> std::io::Result<Vec<(i32, String)>> {
-    linux_processes(std::path::Path::new("/proc"), deadline)
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    linux_processes(std::path::Path::new("/proc"), uid, deadline)
 }
 
 #[cfg(target_os = "linux")]
@@ -3357,6 +3374,20 @@ mod tests {
         assert_eq!(select_proc_ports(42, &inodes, rows), vec![9000, 9001]);
     }
 
+    /// `launchd` (process 1) belongs to root, so it stands for another user.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_macos_scan_lists_only_this_users_processes() {
+        let output = process_scan().unwrap().output().await.unwrap();
+        let output = String::from_utf8_lossy(&output.stdout).into_owned();
+        let pids: Vec<u32> = output
+            .lines()
+            .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+            .collect();
+        assert!(pids.contains(&std::process::id()));
+        assert!(!pids.contains(&1), "the scan lists other users' processes");
+    }
+
     #[cfg(target_os = "linux")]
     struct ProcFixture(std::path::PathBuf);
 
@@ -3393,7 +3424,13 @@ mod tests {
         std::fs::write(proc.0.join("net/tcp"), "0: 0100007F:2328 00000000:0000 0A 0:0 00:0 0 1000 0 123\n1: 0100007F:232A 00000000:0000 0A 0:0 00:0 0 1000 0 999\n").unwrap();
         std::fs::write(proc.0.join("net/tcp6"), "0: 00000000000000000000000001000000:2329 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 124\n").unwrap();
         let deadline = std::time::Instant::now() + PROCESS_SCAN_TIMEOUT;
-        let processes = linux_processes(&proc.0, deadline).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            linux_processes(&proc.0, uid + 1, deadline).unwrap(),
+            [],
+            "another user's editor must not be found"
+        );
+        let processes = linux_processes(&proc.0, uid, deadline).unwrap();
         assert_eq!(
             processes.len(),
             1,
@@ -3414,21 +3451,22 @@ mod tests {
     #[tokio::test]
     async fn linux_unreadable_procfs_is_could_not_look_and_deadlines_are_enforced() {
         static GATE: Gate = Gate::new("unreadable procfs fixture");
+        let uid = unsafe { libc::geteuid() };
         let proc = ProcFixture::new();
         let root = proc.0.clone();
         let error = GATE
             .run_blocking(PROCESS_SCAN_TIMEOUT, move |deadline| {
-                linux_processes(&root, deadline)
+                linux_processes(&root, uid, deadline)
             })
             .await
             .unwrap_err();
         assert!(
             matches!(could_not_look("list processes", &error), FetchError::LocalSourceUnavailable(reason) if reason.contains("could not list processes"))
         );
-        assert!(linux_processes(&proc.0, std::time::Instant::now()).is_err());
+        assert!(linux_processes(&proc.0, uid, std::time::Instant::now()).is_err());
         assert!(linux_ports(&proc.0, 42, std::time::Instant::now()).is_err());
         let deadline = std::time::Instant::now() + PROCESS_SCAN_TIMEOUT;
-        assert!(linux_processes(&proc.0.join("missing"), deadline).is_err());
+        assert!(linux_processes(&proc.0.join("missing"), uid, deadline).is_err());
         assert!(linux_ports(&proc.0, 42, deadline).is_err());
     }
 

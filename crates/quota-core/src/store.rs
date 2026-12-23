@@ -410,6 +410,8 @@ impl SlotStore {
     /// readings can't show the reset themselves: a reading whose period starts
     /// before the held reset time is refused as `early_new_period`. So without
     /// this, a redeemed account kept its pre-reset reading for up to 15 minutes.
+    ///
+    /// A lane that an HTTP 429 told to wait keeps its wait.
     pub(crate) fn mark_account_due(&mut self, provider: &str, account_id: &str, now: Instant) {
         for (key, slot) in &mut self.slots {
             if key.provider == provider
@@ -419,7 +421,7 @@ impl SlotStore {
                     .and_then(|o| o.account_id.as_deref())
                     == Some(account_id)
             {
-                slot.next_due_at = now;
+                slot.next_due_at = slot.rate_limited_until.map_or(now, |until| until.max(now));
                 slot.last_call_observation_at = None;
             }
         }
@@ -1272,5 +1274,43 @@ mod redeem_due_tests {
             redeemed,
             "a redeemed account kept the 15-minute deferral and served its pre-reset reading"
         );
+    }
+
+    /// A second login of the same account that a 429 told to wait is not polled
+    /// earlier because the first login used a saved reset. Any other failure
+    /// doesn't hold the poll back.
+    #[test]
+    fn a_redeem_keeps_the_wait_after_a_429_and_no_other() {
+        use crate::provider::{FetchAttempt, FetchError, RateLimited};
+        use crate::refresh::next_slot_after_attempt;
+
+        let start = Instant::now();
+        let redeemed = start + Duration::from_secs(10);
+        let key = SlotKey::new("claude", CredentialHandle::ImplicitLocal);
+        let due_after = |status: u16, rate_limited| {
+            let failed = FetchAttempt::failure(
+                Some(AccountObservation::new(Some("acct-1".into()), None)),
+                None,
+                FetchError::ProviderStatus(status, String::new()),
+            )
+            .with_rate_limited(rate_limited);
+            let mut slot = ProviderSlot::due_now(start, Incarnation::from_counter(1));
+            slot.observation = failed.observed.clone();
+            let slot = next_slot_after_attempt(&slot, "claude", failed, start, start);
+            assert!(slot.next_due_at > redeemed, "{status}: no wait to test");
+            let mut store = SlotStore::new(start);
+            store.slots.insert(key.clone(), slot);
+            store.mark_account_due("claude", "acct-1", redeemed);
+            let slot = store.get(&key).unwrap();
+            slot.poll_due_at("claude", redeemed, false)
+        };
+        let told_to_wait = Some(RateLimited {
+            retry_after_secs: Some(600),
+        });
+        assert_eq!(
+            due_after(429, told_to_wait),
+            start + Duration::from_secs(600)
+        );
+        assert_eq!(due_after(503, None), redeemed);
     }
 }

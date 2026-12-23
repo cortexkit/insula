@@ -643,9 +643,22 @@ impl RedemptionRecord {
     /// the merged row. Both apply even if the request is still pending: the
     /// provider may already have accepted it. Only [`Self::is_for`] may match
     /// a record for request-id reuse.
+    ///
+    /// The vault names a Claude login by its account alone or by
+    /// `<account>:<organization>`, and can change from one to the other. A name
+    /// without the organization counts for every organization of the account.
     fn spend_bound_covers(&self, provider: &str, key: &str) -> bool {
         if self.provider != provider {
             return false;
+        }
+        if provider == CLAUDE_PROVIDER {
+            let parts = |id| str::split_once(id, ':').map_or((id, None), |(a, o)| (a, Some(o)));
+            let ((recorded, recorded_in), (requested, requested_in)) =
+                (parts(self.account_id.as_str()), parts(key));
+            return recorded == requested
+                && (recorded_in.is_none()
+                    || requested_in.is_none()
+                    || recorded_in == requested_in);
         }
         if !is_codex_provider(provider) {
             return self.account_id == key;
