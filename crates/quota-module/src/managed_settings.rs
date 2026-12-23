@@ -249,6 +249,15 @@ pub(super) struct Delivery {
     in_flight: Option<InFlight>,
     refresh_needed: bool,
     last_outcome: Option<ConfigAppliedRequest>,
+    /// The outcome whose report failed, until the daemon accepts it or sends a
+    /// different attempt. A second failure in a row turns the settings off.
+    failed_report: Option<ConfigAppliedRequest>,
+}
+
+fn is_same_attempt(outcome: &ConfigAppliedRequest, view: &ConfigView) -> bool {
+    Some(outcome.attempt) == view.attempt
+        && outcome.generation == view.generation
+        && outcome.project_id == view.project_id
 }
 
 impl Delivery {
@@ -263,6 +272,7 @@ impl Delivery {
             in_flight: None,
             refresh_needed: false,
             last_outcome: None,
+            failed_report: None,
         }
     }
 
@@ -338,10 +348,15 @@ impl Delivery {
         };
         let reason = format!("{op}: {reason}");
         eprintln!("{} {reason}", quota_core::LOG_TAG);
-        if !matches!(call, Call::Applied) {
-            self.live.apply_managed(Err(reason));
-            self.last_outcome = None;
+        if matches!(call, Call::Applied) && self.failed_report.is_none() {
+            // One lost report must not cost the settings that have nothing to
+            // do with resets. The daemon's present view decides what is next.
+            self.failed_report = self.last_outcome.clone();
+            self.refresh_needed = true;
+            return;
         }
+        self.live.apply_managed(Err(reason));
+        self.last_outcome = None;
     }
 
     async fn start_refresh(&mut self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
@@ -451,10 +466,16 @@ impl Delivery {
             Call::Declare if serde_json::from_slice::<ConfigDeclareReply>(&frame.body).is_ok() => {
                 self.refresh_needed = true;
             }
-            Call::Applied if serde_json::from_slice::<ConfigAppliedReply>(&frame.body).is_ok() => {}
+            Call::Applied if serde_json::from_slice::<ConfigAppliedReply>(&frame.body).is_ok() => {
+                self.failed_report = None;
+            }
             Call::Get => match serde_json::from_slice::<ConfigGetReply>(&frame.body) {
                 Ok(reply) => {
-                    let view = reply.pending.or(reply.active);
+                    // Without an attempt nobody could confirm a pending view.
+                    let view = reply
+                        .pending
+                        .filter(|view| view.attempt.is_some())
+                        .or(reply.active);
                     eprintln!(
                         "{} settings fetched at {}: generation {}",
                         quota_core::LOG_TAG,
@@ -480,11 +501,13 @@ impl Delivery {
         view: ConfigView,
         writer: &mpsc::Sender<Frame>,
     ) -> Result<(), ModuleError> {
-        if let Some(outcome) = self.last_outcome.clone().filter(|previous| {
-            Some(previous.attempt) == view.attempt
-                && previous.generation == view.generation
-                && previous.project_id == view.project_id
-        }) {
+        self.failed_report
+            .take_if(|failed| !is_same_attempt(failed, &view));
+        if let Some(outcome) = self
+            .last_outcome
+            .clone()
+            .filter(|previous| is_same_attempt(previous, &view))
+        {
             return self.request(Call::Applied, &outcome, writer).await;
         }
 
