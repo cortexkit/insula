@@ -27,12 +27,15 @@ enum Reply {
     Lost,
 }
 
+/// Makes the failure of a poll; [`FetchError`] can't be cloned.
+type Fails = fn() -> FetchError;
+
 #[derive(Clone)]
 struct Account {
     week_used: f64,
     back_in_hours: f64,
     resets: Vec<HeldReset>,
-    fails: Option<fn() -> FetchError>,
+    fails: Option<Fails>,
 }
 
 struct Stand {
@@ -553,7 +556,7 @@ async fn a_reported_reply_reading_is_not_a_reading_of_insulas_own() {
 #[tokio::test(start_paused = true)]
 async fn an_account_that_fails_may_have_room_and_a_rejected_sign_in_does_not_count() {
     for provider in PROVIDERS {
-        let cases: [(fn() -> FetchError, &str); 5] = [
+        let cases: [(Fails, &str); 5] = [
             (
                 || FetchError::ProviderStatus(503, "down".into()),
                 "reading_unknown",
