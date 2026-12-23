@@ -88,3 +88,7 @@ impl CodexProvider {
         Err(SendError::from_failure(&error))
     }
 }
+
+#[cfg(test)]
+#[path = "codex_automatic_tests.rs"]
+mod tests;

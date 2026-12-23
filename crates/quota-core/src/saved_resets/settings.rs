@@ -186,3 +186,7 @@ impl SavedResetPolicy {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;

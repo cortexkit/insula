@@ -983,3 +983,7 @@ fn bounds(
 fn left_after(seat: &Seat) -> Option<u32> {
     seat.reading()?.count()?.checked_sub(1)
 }
+
+#[cfg(test)]
+#[path = "desk_tests.rs"]
+mod tests;

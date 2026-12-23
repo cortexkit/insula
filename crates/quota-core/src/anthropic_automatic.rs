@@ -59,3 +59,7 @@ impl AnthropicProvider {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "anthropic_automatic_tests.rs"]
+mod tests;

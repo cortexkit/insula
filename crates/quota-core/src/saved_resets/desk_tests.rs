@@ -1,0 +1,1097 @@
+//! The question, insula's own uses and the journal together, over a stand-in
+//! provider. No request leaves the process. The clock of the scheduler is
+//! paused; the journal's times are moved back instead of waiting.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::codex_resets::{ConsumeOutcome, RedemptionJournal, SavedResetError, SendError};
+use crate::config::{LiveQuotaConfig, QuotaConfig};
+use crate::provider::{AccountObservation, FetchAttempt, FetchError, HandlesError, UsageProvider};
+use crate::saved_resets::reading::{Inventory, LimitKind, LimitWindow};
+use crate::saved_resets::HeldReset;
+
+const A: &str = "oauth:synthetic:a";
+const B: &str = "oauth:synthetic:b";
+
+/// What the stand-in answers to a request, and when its caller hears it.
+#[derive(Clone, Copy)]
+enum Reply {
+    Outcome(ConsumeOutcome),
+    Declined,
+    /// It's carried out, and the answer is lost.
+    Lost,
+}
+
+#[derive(Clone)]
+struct Account {
+    week_used: f64,
+    back_in_hours: f64,
+    resets: Vec<HeldReset>,
+    fails: Option<fn() -> FetchError>,
+}
+
+struct Stand {
+    provider: &'static str,
+    accounts: Mutex<Vec<(&'static str, Account)>>,
+    journal: Arc<ResetCoordinator>,
+    reply: Mutex<Reply>,
+    /// Every request as sent: its id and the reset it named.
+    sent: Mutex<Vec<(String, String)>>,
+    /// Held while requests stay unanswered.
+    answers: tokio::sync::Mutex<()>,
+    /// Held while polls stay unanswered.
+    polls: tokio::sync::Mutex<()>,
+    poll_count: AtomicUsize,
+}
+
+struct Shared(Arc<Stand>);
+
+#[async_trait::async_trait]
+impl UsageProvider for Shared {
+    fn name(&self) -> &str {
+        self.0.provider
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        let accounts = lock(&self.0.accounts);
+        let ids = accounts.iter().map(|(id, _)| *id);
+        Ok(ids
+            .map(|id| CredentialHandle::scoped(id, "oauth"))
+            .collect())
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        self.0.poll_count.fetch_add(1, Ordering::SeqCst);
+        drop(self.0.polls.lock().await);
+        let id = handle.vault_credential_id().unwrap();
+        let account = lock(&self.0.accounts)
+            .iter()
+            .find(|(known, _)| *known == id)
+            .unwrap()
+            .1
+            .clone();
+        let observed = Some(AccountObservation::new(Some(id.to_owned()), None));
+        if let Some(fails) = account.fails {
+            return FetchAttempt::failure(observed, None, fails());
+        }
+        let count = account.resets.len() as u32;
+        let reading = LimitReading {
+            limit_reached: Some(account.week_used >= 100.0),
+            windows: vec![LimitWindow {
+                kind: LimitKind::Week,
+                used_percent: account.week_used,
+                resets_at: Some(
+                    Utc::now() + chrono::Duration::seconds((account.back_in_hours * 3600.0) as i64),
+                ),
+            }],
+            inventory: Some(Inventory {
+                resets: account.resets,
+                count: Some(count),
+                ..Inventory::default()
+            }),
+        };
+        FetchAttempt::success(observed, "test", crate::model::Usage::default())
+            .with_limit_reading(reading)
+    }
+
+    async fn use_saved_reset(
+        &self,
+        _handle: &CredentialHandle,
+        account_id: &str,
+        _person_id: Option<&str>,
+        request_id: &str,
+        _kind: Option<&str>,
+    ) -> crate::codex_resets::SavedResetResult {
+        let stand = &self.0;
+        stand
+            .journal
+            .manual_redeem(
+                stand.provider,
+                account_id,
+                request_id,
+                Utc::now(),
+                Some("by-hand"),
+                |request_id, reset| async move {
+                    let reset = reset.unwrap_or_default();
+                    stand
+                        .answer(request_id, reset)
+                        .await
+                        .map_err(|_| SavedResetError::ProviderUnavailable("lost".into()))
+                },
+            )
+            .await
+    }
+
+    fn reset_journal(&self) -> Option<Arc<ResetCoordinator>> {
+        Some(Arc::clone(&self.0.journal))
+    }
+
+    async fn send_saved_reset(&self, order: SavedResetOrder) -> OrderResult {
+        let stand = &self.0;
+        stand
+            .journal
+            .send_automatic(
+                stand.provider,
+                &order.key,
+                &order.what,
+                &order.gate,
+                order.send_by,
+                |request_id, reset| stand.answer(request_id, reset),
+            )
+            .await
+    }
+}
+
+impl Stand {
+    async fn answer(&self, request_id: String, reset: String) -> Result<ConsumeOutcome, SendError> {
+        lock(&self.sent).push((request_id, reset));
+        let reply = *lock(&self.reply);
+        drop(self.answers.lock().await);
+        match reply {
+            Reply::Outcome(outcome) => Ok(outcome),
+            Reply::Declined => Err(SendError::Declined { until: None }),
+            Reply::Lost => Err(SendError::InDoubt),
+        }
+    }
+}
+
+struct Fixture {
+    provider: &'static str,
+    stand: Arc<Stand>,
+    registry: Arc<Registry>,
+    config: LiveQuotaConfig,
+    uses: mpsc::UnboundedReceiver<AutomaticUse>,
+    file: PathBuf,
+    _temp: crate::tests::ResetTempDir,
+}
+
+/// A reset of the kind that brings back the week, as both providers list one.
+fn held(provider: &str, id: &str, ends_in_hours: i64) -> HeldReset {
+    let claude = provider == "claude";
+    HeldReset {
+        id: id.into(),
+        kind: claude.then_some("weekly"),
+        ends_at: Some(Utc::now() + chrono::Duration::hours(ends_in_hours)),
+        usable: true,
+        left: 1,
+        first_request_id: claude.then(|| format!("auto-weekly-1-1-{id}")),
+    }
+}
+
+/// At its limit for more than a day, with one reset that ends in ten days. The
+/// account with the reset `ra` comes back last, so it's the one to use.
+fn at_limit(provider: &str, reset: &str) -> Account {
+    Account {
+        week_used: 100.0,
+        back_in_hours: if reset == "ra" { 31.0 } else { 30.0 },
+        resets: vec![held(provider, reset, 240)],
+        fails: None,
+    }
+}
+
+fn with_room() -> Account {
+    Account {
+        week_used: 40.0,
+        back_in_hours: 30.0,
+        resets: vec![],
+        fails: None,
+    }
+}
+
+fn settings(provider: &str, choice: &str) -> QuotaConfig {
+    serde_json::from_value(json!({provider: {"saved_resets": choice}})).unwrap()
+}
+
+impl Fixture {
+    /// Both accounts read once, with the setting `choice`.
+    async fn new(
+        provider: &'static str,
+        choice: &str,
+        accounts: &[(&'static str, Account)],
+    ) -> Self {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-saved-resets", "desk");
+        let file = temp.path().join("redemptions.json");
+        let config = LiveQuotaConfig::new(settings(provider, choice));
+        let stand = Arc::new(Stand {
+            provider,
+            accounts: Mutex::new(accounts.to_vec()),
+            journal: Arc::new(ResetCoordinator::new(RedemptionJournal::new(file.clone())).unwrap()),
+            reply: Mutex::new(Reply::Outcome(ConsumeOutcome::Reset)),
+            sent: Mutex::default(),
+            answers: tokio::sync::Mutex::default(),
+            polls: tokio::sync::Mutex::default(),
+            poll_count: AtomicUsize::new(0),
+        });
+        let mut fixture = Self {
+            provider,
+            registry: Arc::new(Registry::new(vec![])),
+            stand,
+            config,
+            uses: mpsc::unbounded_channel().1,
+            file,
+            _temp: temp,
+        };
+        fixture.start().await;
+        fixture
+    }
+
+    /// A new process over the same journal.
+    async fn start(&mut self) {
+        let shared = Box::new(Shared(Arc::clone(&self.stand)));
+        self.registry =
+            Arc::new(Registry::new(vec![shared]).with_live_config_for_test(self.config.clone()));
+        self.uses = self.registry.automatic_saved_reset_uses();
+        self.poll().await;
+    }
+
+    /// One turn of the refresher.
+    async fn poll(&self) {
+        self.registry.refresh_tick(&CancellationToken::new()).await;
+    }
+
+    /// Let the next poll be due, poll, and apply the rule as after each turn.
+    async fn next_turn(&self) {
+        tokio::time::advance(Duration::from_secs(200)).await;
+        self.poll().await;
+        self.registry.apply_saved_reset_rule(self.provider).await;
+    }
+
+    fn question(&self, refs: &[&str]) -> Question {
+        Question::from_params(&json!({"provider": self.provider, "credential_refs": refs})).unwrap()
+    }
+
+    async fn ask(&self, refs: &[&str]) -> Answer {
+        self.registry.request_saved_reset(self.question(refs)).await
+    }
+
+    /// The outcome or the reason of a question about both accounts.
+    async fn word(&self) -> &'static str {
+        word(&self.ask(&[A, B]).await)
+    }
+
+    fn sent(&self) -> Vec<(String, String)> {
+        lock(&self.stand.sent).clone()
+    }
+
+    fn resets_sent(&self) -> Vec<String> {
+        self.sent().into_iter().map(|(_, reset)| reset).collect()
+    }
+
+    fn set(&self, id: &str, account: Account) {
+        for (known, held) in lock(&self.stand.accounts).iter_mut() {
+            if *known == id {
+                *held = account.clone();
+            }
+        }
+    }
+
+    fn reply(&self, reply: Reply) {
+        *lock(&self.stand.reply) = reply;
+    }
+
+    fn choose(&self, choice: &str) {
+        self.config
+            .apply_managed(Ok(settings(self.provider, choice)));
+    }
+
+    fn journal(&self) -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(&self.file).unwrap()).unwrap()
+    }
+
+    /// Move every time in the journal `minutes` back.
+    fn pass(&self, minutes: i64) {
+        let mut records = self.journal();
+        for record in &mut records {
+            for field in ["created_at", "last_attempt_at", "resolved_at"] {
+                if let Some(at) = record.get(field).and_then(Value::as_str) {
+                    let at = chrono::DateTime::parse_from_rfc3339(at).unwrap()
+                        - chrono::Duration::minutes(minutes);
+                    record[field] = json!(at.to_rfc3339());
+                }
+            }
+        }
+        std::fs::write(&self.file, serde_json::to_vec(&records).unwrap()).unwrap();
+    }
+
+    fn noticed(&mut self) -> Vec<AutomaticUse> {
+        std::iter::from_fn(|| self.uses.try_recv().ok()).collect()
+    }
+}
+
+fn word(answer: &Answer) -> &'static str {
+    match answer {
+        Answer::Used { .. } => "used",
+        Answer::None(refusal) => refusal.reason.as_str(),
+    }
+}
+
+fn retry_minutes(answer: &Answer) -> i64 {
+    match answer {
+        Answer::None(Refusal {
+            retry_after: Some(wait),
+            ..
+        }) => (wait.num_seconds() + 59) / 60,
+        other => panic!("no wait in {other:?}"),
+    }
+}
+
+/// Let started tasks run until `reached`.
+async fn until(what: &str, reached: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if reached() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("never reached: {what}");
+}
+
+// ---- the question ----
+
+#[tokio::test(start_paused = true)]
+async fn a_question_uses_one_reset_names_it_and_answers_with_it() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let answer = fixture.ask(&[A, B]).await;
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 1, "{provider}");
+        assert_eq!(sent[0].1, "ra");
+        let Answer::Used {
+            credential_ref,
+            kind,
+            request_id,
+            remaining,
+            ..
+        } = answer
+        else {
+            panic!("{provider}: {answer:?}");
+        };
+        assert_eq!(credential_ref, A);
+        assert_eq!(kind, (provider == "claude").then_some("weekly"));
+        assert_eq!(request_id, sent[0].0);
+        assert_eq!(remaining, Some(0));
+        let record = &fixture.journal()[0];
+        assert_eq!(record["status"], "resolved");
+        assert_eq!(record["automatic"], "work_would_stop");
+        assert_eq!(
+            fixture.noticed(),
+            [AutomaticUse {
+                provider: provider.into(),
+                credential_ref: Some(A.into()),
+                request_id,
+                why: Why::WorkWouldStop,
+                remaining: Some(0),
+            }]
+        );
+    }
+}
+
+/// After a use the account is read again at once: its reading opens it.
+#[tokio::test(start_paused = true)]
+async fn after_a_use_the_account_is_read_again_at_once() {
+    let accounts = [(A, at_limit("claude", "ra")), (B, at_limit("claude", "rb"))];
+    let fixture = Fixture::new("claude", "when_work_stops", &accounts).await;
+    let before = fixture.stand.poll_count.load(Ordering::SeqCst);
+    assert_eq!(fixture.word().await, "used");
+    let polls = || fixture.stand.poll_count.load(Ordering::SeqCst) - before;
+    until("the used account's poll", || polls() == 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_polls_what_is_older_than_a_minute_at_once_and_waits_15_seconds() {
+    let accounts = [(A, at_limit("codex", "ra")), (B, at_limit("codex", "rb"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    let polls = || fixture.stand.poll_count.load(Ordering::SeqCst);
+    assert_eq!(polls(), 2);
+    tokio::time::advance(Duration::from_secs(61)).await;
+
+    // Both polls start together, and neither answers.
+    let held = fixture.stand.polls.lock().await;
+    let asked = scheduler_now();
+    assert_eq!(fixture.word().await, "reading_unknown");
+    assert_eq!(polls(), 4);
+    assert_eq!(scheduler_now() - asked, Duration::from_secs(15));
+    drop(held);
+    // The answer that nobody waited for isn't a failure of the account.
+    assert!(lock(&fixture.registry.store)
+        .snapshot()
+        .iter()
+        .all(|(_, slot)| slot.last_failure_class.is_none()));
+
+    assert_eq!(fixture.word().await, "used");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_found_with_room_by_the_fresh_poll_prevents_the_use() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        // B isn't among the accounts that the work may use.
+        fixture.set(B, with_room());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(word(&fixture.ask(&[A]).await), "account_has_room");
+        assert!(fixture.sent().is_empty());
+    }
+}
+
+/// What other programs report from a provider's replies is newer here, and it
+/// says that the account has room. It must not count, in either direction.
+#[tokio::test(start_paused = true)]
+async fn a_reported_reply_reading_is_not_a_reading_of_insulas_own() {
+    let accounts = [(A, at_limit("claude", "ra"))];
+    let fixture = Fixture::new("claude", "when_work_stops", &accounts).await;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let key = SlotKey::new("claude", CredentialHandle::scoped(A, "oauth"));
+    {
+        let mut store = lock(&fixture.registry.store);
+        let mut slot = store.get(&key).unwrap().clone();
+        slot.last_success_at = Some(scheduler_now());
+        slot.last_call_observation_at = Some(scheduler_now());
+        store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot);
+    }
+    let before = fixture.stand.poll_count.load(Ordering::SeqCst);
+    assert_eq!(fixture.word().await, "used");
+    assert!(fixture.stand.poll_count.load(Ordering::SeqCst) > before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_that_fails_may_have_room_and_a_rejected_sign_in_does_not_count() {
+    for provider in PROVIDERS {
+        let cases: [(fn() -> FetchError, &str); 5] = [
+            (
+                || FetchError::ProviderStatus(503, "down".into()),
+                "reading_unknown",
+            ),
+            // A 403 can refuse just this request.
+            (
+                || FetchError::ProviderStatus(403, "no".into()),
+                "reading_unknown",
+            ),
+            (|| FetchError::ProviderStatus(401, "no".into()), "used"),
+            (|| FetchError::Unauthorized("HTTP 401: no".into()), "used"),
+            // There is no sign-in at all.
+            (|| FetchError::NoSession("none".into()), "used"),
+        ];
+        for (fails, expected) in cases {
+            let mut other = with_room();
+            other.fails = Some(fails);
+            let accounts = [(A, at_limit(provider, "ra")), (B, other)];
+            let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+            assert_eq!(fixture.word().await, expected, "{provider} {}", fails());
+        }
+    }
+}
+
+/// A provider that couldn't list its accounts may have one with room.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_list_of_accounts_prevents_the_use() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    lock(&fixture.registry.store).reconcile_batch(
+        &crate::store::AuthoritativeHandles::new(std::iter::empty()),
+        scheduler_now(),
+    );
+    assert_eq!(fixture.word().await, "reading_unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_answers_of_the_provider_become_the_answer() {
+    for provider in PROVIDERS {
+        for (reply, expected) in [
+            (Reply::Outcome(ConsumeOutcome::Reset), "used"),
+            // Somebody else used this reset, for example another computer.
+            (Reply::Outcome(ConsumeOutcome::AlreadyRedeemed), "declined"),
+            (Reply::Outcome(ConsumeOutcome::NothingToReset), "declined"),
+            (Reply::Outcome(ConsumeOutcome::NoCredit), "declined"),
+            (Reply::Declined, "declined"),
+            (Reply::Lost, "in_doubt"),
+        ] {
+            let accounts = [(A, at_limit(provider, "ra"))];
+            let mut fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+            fixture.reply(reply);
+            assert_eq!(fixture.word().await, expected, "{provider}");
+            assert_eq!(fixture.sent().len(), 1);
+            let notices = usize::from(expected == "used");
+            assert_eq!(fixture.noticed().len(), notices, "{provider} {expected}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unusable_journal_uses_nothing() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        std::fs::write(&fixture.file, "{").unwrap();
+        assert_eq!(fixture.word().await, "failed", "{provider}");
+        assert!(fixture.sent().is_empty());
+    }
+}
+
+// ---- the bounds ----
+
+#[tokio::test(start_paused = true)]
+async fn one_use_in_ten_minutes_per_provider_and_in_thirty_per_account() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        assert_eq!(word(&fixture.ask(&[A]).await), "used");
+
+        let other = fixture.ask(&[B]).await;
+        assert_eq!(word(&other), "recently_used", "{provider}");
+        assert_eq!(retry_minutes(&other), 10);
+        fixture.pass(9);
+        assert_eq!(word(&fixture.ask(&[B]).await), "recently_used");
+        fixture.pass(1);
+        assert_eq!(word(&fixture.ask(&[B]).await), "used", "{provider}");
+
+        // A's own bound: 30 minutes after its use, 10 have passed.
+        fixture.pass(19);
+        let same = fixture.ask(&[A]).await;
+        assert_eq!(word(&same), "recently_used", "{provider}");
+        assert_eq!(retry_minutes(&same), 1);
+        fixture.pass(1);
+        // Claude's request ids are made from the grant, and this one was used.
+        fixture.set(A, at_limit(provider, "ra-next"));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(word(&fixture.ask(&[A]).await), "used", "{provider}");
+        assert_eq!(fixture.resets_sent(), ["ra", "rb", "ra-next"]);
+    }
+}
+
+/// The journal holds every use, so a manual one counts, and a person is not
+/// held back by the ten minutes.
+#[tokio::test(start_paused = true)]
+async fn a_manual_use_counts_and_is_not_held_back_by_the_ten_minutes() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let press = |account: &'static str, id: &'static str| {
+            let shared = Shared(Arc::clone(&fixture.stand));
+            async move {
+                let handle = CredentialHandle::scoped(account, "oauth");
+                let pressed = shared.use_saved_reset(&handle, account, None, id, Some("weekly"));
+                pressed.await.result.is_ok()
+            }
+        };
+        assert!(press(A, "press-0001").await);
+        assert_eq!(word(&fixture.ask(&[B]).await), "recently_used");
+        assert!(press(B, "press-0002").await, "{provider}: a person decides");
+        assert_eq!(fixture.sent().len(), 2);
+        assert!(fixture.noticed().is_empty(), "a use by hand has no notice");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_during_a_manual_use_uses_nothing() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let held = fixture.stand.answers.lock().await;
+        let shared = Shared(Arc::clone(&fixture.stand));
+        let pressing = tokio::spawn(async move {
+            let handle = CredentialHandle::scoped(A, "oauth");
+            shared
+                .use_saved_reset(&handle, A, None, "press-0001", Some("weekly"))
+                .await
+                .result
+                .is_ok()
+        });
+        until("the press was sent", || fixture.sent().len() == 1).await;
+        assert_eq!(fixture.word().await, "recently_used", "{provider}");
+        assert_eq!(word(&fixture.ask(&[B]).await), "recently_used");
+        drop(held);
+        assert!(pressing.await.unwrap());
+        assert_eq!(fixture.sent().len(), 1);
+    }
+}
+
+/// The question has decided, and a manual use gets to the journal first.
+#[tokio::test(start_paused = true)]
+async fn the_journal_decides_between_a_question_and_a_manual_use() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    let journal = Arc::clone(&fixture.stand.journal);
+    let gate: Gate = {
+        // Runs with the journal lock held, after the decision: too late for a
+        // press, so write its record here as one that came first.
+        let file = fixture.file.clone();
+        let at = Utc::now().to_rfc3339();
+        Arc::new(move || {
+            let press = json!([{"account_id": A, "redeem_request_id": "press-0001",
+                "created_at": at, "last_attempt_at": at, "attempt_count": 1,
+                "status": "pending", "outcome": null, "manual": true}]);
+            std::fs::write(&file, press.to_string()).unwrap();
+            true
+        })
+    };
+    let what = OrderedUse::New {
+        reset: held("codex", "ra", 240),
+        why: Why::WorkWouldStop,
+    };
+    let send_by = scheduler_now() + SEND_WITHIN;
+    let result = journal
+        .send_automatic("codex", A, &what, &gate, send_by, |id, reset| {
+            fixture.stand.answer(id, reset)
+        })
+        .await;
+    assert!(
+        matches!(&result, OrderResult::HeldBack(r) if r.reason == Reason::RecentlyUsed),
+        "{result:?}"
+    );
+    assert!(fixture.sent().is_empty());
+}
+
+// ---- two questions ----
+
+#[tokio::test(start_paused = true)]
+async fn an_identical_question_gets_the_running_ones_answer_and_another_one_waits() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let held = fixture.stand.answers.lock().await;
+        let ask = |refs: &[&str]| {
+            let (registry, question) = (Arc::clone(&fixture.registry), fixture.question(refs));
+            tokio::spawn(async move { registry.request_saved_reset(question).await })
+        };
+        let first = ask(&[A, B]);
+        until("the request was sent", || fixture.sent().len() == 1).await;
+        // The order of the list doesn't make another question.
+        let same = ask(&[B, A]);
+        let other = ask(&[A]).await.unwrap();
+        assert_eq!(
+            other,
+            Refusal::after(Reason::RecentlyUsed, chrono::Duration::seconds(10)).into()
+        );
+        drop(held);
+        let (first, same) = (first.await.unwrap(), same.await.unwrap());
+        assert_eq!(word(&first), "used");
+        assert_eq!(first, same);
+        assert_eq!(fixture.sent().len(), 1, "{provider}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_goes_away_does_not_stop_a_use() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    let held = fixture.stand.answers.lock().await;
+    let (registry, question) = (Arc::clone(&fixture.registry), fixture.question(&[A]));
+    let asking = tokio::spawn(async move { registry.request_saved_reset(question).await });
+    until("the request was sent", || fixture.sent().len() == 1).await;
+    asking.abort();
+    drop(held);
+    until("the answer is recorded", || {
+        fixture.journal()[0]["status"] == "resolved"
+    })
+    .await;
+}
+
+// ---- the setting ----
+
+#[tokio::test(start_paused = true)]
+async fn only_when_work_stops_answers_a_question() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        for choice in ["by_hand", "before_expiry", "sometimes"] {
+            let fixture = Fixture::new(provider, choice, &accounts).await;
+            assert_eq!(fixture.word().await, "switched_off", "{provider} {choice}");
+            assert!(fixture.sent().is_empty());
+        }
+        // Without the new setting, and with settings that can't be read.
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let older = json!({provider: {"auto_use_resets": 86_400}});
+        fixture
+            .config
+            .apply_managed(Ok(serde_json::from_value(older).unwrap()));
+        assert_eq!(fixture.word().await, "switched_off");
+        fixture.choose("when_work_stops");
+        fixture.config.apply_managed(Err("test refusal".into()));
+        assert_eq!(fixture.word().await, "switched_off");
+        assert!(fixture.sent().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn switched_to_by_hand_while_a_question_runs_nothing_is_sent() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let held = fixture.stand.polls.lock().await;
+        let (registry, question) = (Arc::clone(&fixture.registry), fixture.question(&[A]));
+        let asking = tokio::spawn(async move { registry.request_saved_reset(question).await });
+        until("the question polls", || {
+            fixture.stand.poll_count.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        fixture.choose("by_hand");
+        drop(held);
+        assert_eq!(word(&asking.await.unwrap()), "switched_off", "{provider}");
+        assert!(fixture.sent().is_empty());
+        assert!(fixture.journal().is_empty());
+    }
+}
+
+/// The same at the very last moment, when the use is decided and waits for the
+/// journal.
+#[test]
+fn switched_to_by_hand_while_a_use_waits_for_the_journal_nothing_is_sent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = runtime.block_on(Fixture::new("codex", "when_work_stops", &accounts));
+    let journal = Arc::clone(&fixture.stand.journal);
+    // The decision reads the journal once, so it's held only after that.
+    let (registry, question) = (Arc::clone(&fixture.registry), fixture.question(&[A]));
+    let config = fixture.config.clone();
+    let gate: Gate = {
+        let inner = config.clone();
+        Arc::new(move || {
+            inner.saved_reset_policy("codex").rule().choice == SavedResetUse::WhenWorkStops
+        })
+    };
+    let holding = journal.hold_journal();
+    let reached = journal.reservations_reached();
+    let stand = Arc::clone(&fixture.stand);
+    let waiting = {
+        let journal = Arc::clone(&journal);
+        runtime.spawn(async move {
+            let what = OrderedUse::New {
+                reset: held("codex", "ra", 240),
+                why: Why::WorkWouldStop,
+            };
+            let send_by = scheduler_now() + SEND_WITHIN;
+            journal
+                .send_automatic("codex", A, &what, &gate, send_by, |id, reset| {
+                    stand.answer(id, reset)
+                })
+                .await
+        })
+    };
+    while journal.reservations_reached() == reached {
+        std::thread::yield_now();
+    }
+    fixture.choose("by_hand");
+    drop(holding);
+    assert_eq!(
+        runtime.block_on(waiting).unwrap(),
+        OrderResult::NotPermitted
+    );
+    assert!(fixture.sent().is_empty());
+    assert_eq!(
+        word(&runtime.block_on(registry.request_saved_reset(question))),
+        "switched_off"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_sent_when_the_time_for_it_has_passed() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    let what = OrderedUse::New {
+        reset: held("codex", "ra", 240),
+        why: Why::WorkWouldStop,
+    };
+    let gate: Gate = Arc::new(|| true);
+    let journal = &fixture.stand.journal;
+    let answer = |id, reset| fixture.stand.answer(id, reset);
+    let late = journal.send_automatic("codex", A, &what, &gate, scheduler_now(), answer);
+    assert_eq!(late.await, OrderResult::NotPermitted);
+    assert!(fixture.sent().is_empty());
+}
+
+// ---- a request without its answer ----
+
+/// The answer is lost and insula restarts. It sends the same request again,
+/// under the same id and for the same reset, and never a second one.
+#[tokio::test(start_paused = true)]
+async fn a_use_in_doubt_is_repeated_under_its_id_after_a_restart() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.reply(Reply::Lost);
+        assert_eq!(fixture.word().await, "in_doubt");
+        assert_eq!(fixture.journal()[0]["status"], "pending");
+
+        fixture.start().await;
+        // Nothing new meanwhile, on no account.
+        assert_eq!(fixture.word().await, "in_doubt", "{provider}");
+        assert_eq!(word(&fixture.ask(&[B]).await), "in_doubt");
+        // Too early for a repeat.
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 1);
+
+        // The first request had arrived: the reset is gone from the list, and
+        // the account has room.
+        fixture.set(A, with_room());
+        fixture.reply(Reply::Outcome(ConsumeOutcome::AlreadyRedeemed));
+        fixture.pass(2);
+        fixture.next_turn().await;
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2, "{provider}");
+        assert_eq!(sent[0], sent[1]);
+        assert_eq!(fixture.journal().len(), 1);
+        assert_eq!(fixture.journal()[0]["status"], "resolved");
+        let notices = fixture.noticed();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].request_id, sent[0].0);
+        assert_eq!(notices[0].why, Why::WorkWouldStop);
+
+        // It's finished: no turn sends it again.
+        fixture.pass(60);
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 2);
+    }
+}
+
+/// The first request never arrived: the reset is still there. A repeat would
+/// use it, so it goes out only while insula would decide the same again.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_that_could_use_the_reset_needs_the_same_decision_again() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.reply(Reply::Lost);
+        assert_eq!(word(&fixture.ask(&[A]).await), "in_doubt");
+        fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+
+        fixture.pass(2);
+        fixture.set(B, with_room());
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 1, "{provider}: B has room again");
+
+        fixture.set(B, at_limit(provider, "rb"));
+        fixture.next_turn().await;
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 2, "{provider}");
+        assert_eq!(sent[0], sent[1]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn by_hand_repeats_nothing_by_itself() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    fixture.reply(Reply::Lost);
+    assert_eq!(fixture.word().await, "in_doubt");
+    fixture.choose("by_hand");
+    fixture.pass(120);
+    fixture.next_turn().await;
+    assert_eq!(fixture.sent().len(), 1);
+    // A question isn't answered with a new use either, once it's on again.
+    fixture.choose("when_work_stops");
+    assert_eq!(fixture.word().await, "in_doubt");
+    assert_eq!(fixture.sent().len(), 1);
+}
+
+/// Each repeat waits twice as long as the one before.
+#[tokio::test(start_paused = true)]
+async fn repeats_become_rarer() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    fixture.reply(Reply::Lost);
+    assert_eq!(fixture.word().await, "in_doubt");
+    for (attempt, minutes) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 16), (6, 30), (7, 30)] {
+        fixture.pass(minutes - 1);
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), attempt, "before {minutes} minutes");
+        fixture.pass(1);
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), attempt + 1, "after {minutes} minutes");
+    }
+}
+
+/// A manual ChatGPT press names no credit, so insula can't repeat it. It holds
+/// back for its half hour and then no longer.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_manual_press_does_not_block_the_account_for_good() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    fixture.reply(Reply::Lost);
+    let handle = CredentialHandle::scoped(A, "oauth");
+    let shared = Shared(Arc::clone(&fixture.stand));
+    let press = shared.use_saved_reset(&handle, A, None, "press-0001", None);
+    assert!(press.await.result.is_err());
+    fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+    fixture.pass(29);
+    assert_eq!(fixture.word().await, "recently_used");
+    fixture.pass(1);
+    fixture.next_turn().await;
+    assert_eq!(fixture.sent().len(), 1, "insula doesn't repeat it");
+    assert_eq!(fixture.word().await, "used");
+    assert_eq!(fixture.resets_sent(), ["", "ra"]);
+}
+
+/// The current version of insula reads what this one writes: it knows every
+/// field that decides something, and ignores the new one.
+#[tokio::test(start_paused = true)]
+async fn an_older_insula_reads_the_records() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.reply(Reply::Lost);
+        assert_eq!(fixture.word().await, "in_doubt");
+        let mut record = fixture.journal().remove(0);
+        let fields = record.as_object_mut().unwrap();
+        assert_eq!(fields.remove("automatic"), Some(json!("work_would_stop")));
+        let known = [
+            "account_id",
+            "attempt_count",
+            "claude_grant_id",
+            "codex_credit_id",
+            "created_at",
+            "last_attempt_at",
+            "manual",
+            "outcome",
+            "provider",
+            "redeem_request_id",
+            "status",
+        ];
+        assert!(
+            fields.keys().all(|field| known.contains(&field.as_str())),
+            "{fields:?}"
+        );
+        let selector = if provider == "codex" {
+            "codex_credit_id"
+        } else {
+            "claude_grant_id"
+        };
+        assert_eq!(fields[selector], "ra");
+        assert_eq!(fields["status"], "pending");
+    }
+}
+
+// ---- without a question ----
+
+#[tokio::test(start_paused = true)]
+async fn without_routing_insula_decides_itself_after_ten_minutes() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.next_turn().await;
+        fixture.next_turn().await;
+        assert!(fixture.sent().is_empty(), "{provider}: only 400 seconds up");
+        fixture.next_turn().await;
+        assert_eq!(fixture.resets_sent(), ["ra"], "{provider}");
+        assert_eq!(fixture.noticed()[0].why, Why::WorkWouldStop);
+        // One in ten minutes here, too.
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_routing_has_called_only_its_question_counts() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.registry.note_routing_call();
+        for _ in 0..6 {
+            fixture.next_turn().await;
+        }
+        assert!(fixture.sent().is_empty(), "{provider}");
+        assert_eq!(fixture.word().await, "used");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_routing_an_account_with_room_prevents_the_use() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, with_room())];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        for _ in 0..6 {
+            fixture.next_turn().await;
+        }
+        assert!(fixture.sent().is_empty(), "{provider}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_that_ends_soon_is_used_whether_others_have_room_or_not() {
+    for provider in PROVIDERS {
+        for choice in ["before_expiry", "when_work_stops"] {
+            let mut account = with_room();
+            account.resets = vec![held(provider, "later", 240), held(provider, "soon", 1)];
+            let accounts = [(A, account), (B, with_room())];
+            let mut fixture = Fixture::new(provider, choice, &accounts).await;
+            // Routing may be there: this doesn't depend on it.
+            fixture.registry.note_routing_call();
+            fixture.next_turn().await;
+            assert_eq!(fixture.resets_sent(), ["soon"], "{provider} {choice}");
+            let notices = fixture.noticed();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].why, Why::BeforeExpiry);
+            assert_eq!(notices[0].remaining, Some(1));
+            assert_eq!(fixture.journal()[0]["automatic"], "before_expiry");
+        }
+        let mut account = with_room();
+        account.resets = vec![held(provider, "soon", 1)];
+        let fixture = Fixture::new(provider, "by_hand", &[(A, account)]).await;
+        fixture.next_turn().await;
+        assert!(fixture.sent().is_empty(), "{provider} by hand");
+    }
+}
+
+/// Two resets that end soon on two accounts: ten minutes apart.
+#[tokio::test(start_paused = true)]
+async fn resets_that_end_soon_are_used_one_at_a_time() {
+    for provider in PROVIDERS {
+        let ending = |id| {
+            let mut account = with_room();
+            account.resets = vec![held(provider, id, 1)];
+            account
+        };
+        let accounts = [(A, ending("ra")), (B, ending("rb"))];
+        let fixture = Fixture::new(provider, "before_expiry", &accounts).await;
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 1);
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 1, "{provider}");
+        fixture.pass(11);
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 2, "{provider}");
+    }
+}
+
+/// While `saved_resets` is absent the shared rule does nothing at all.
+#[tokio::test(start_paused = true)]
+async fn the_older_settings_never_start_the_shared_rule() {
+    for provider in PROVIDERS {
+        let mut account = at_limit(provider, "ra");
+        account.resets = vec![held(provider, "soon", 1)];
+        let fixture = Fixture::new(provider, "when_work_stops", &[(A, account)]).await;
+        let older = json!({provider: {"auto_use_resets": 86_400}});
+        fixture
+            .config
+            .apply_managed(Ok(serde_json::from_value(older).unwrap()));
+        for _ in 0..6 {
+            fixture.next_turn().await;
+        }
+        assert!(fixture.sent().is_empty(), "{provider}");
+    }
+}
+
+/// The whole loop: a turn of the refresher is enough, nothing else calls the
+/// rule.
+#[tokio::test(start_paused = true)]
+async fn the_refresher_applies_the_rule_after_its_turns() {
+    let mut account = with_room();
+    account.resets = vec![held("claude", "soon", 1)];
+    let fixture = Fixture::new("claude", "before_expiry", &[(A, account)]).await;
+    let (registry, cancel) = (Arc::clone(&fixture.registry), CancellationToken::new());
+    let stop = cancel.clone();
+    let refresher = tokio::spawn(async move { registry.refresh_loop(stop).await });
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert_eq!(fixture.resets_sent(), ["soon"]);
+    cancel.cancel();
+    refresher.await.unwrap();
+}
