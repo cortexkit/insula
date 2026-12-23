@@ -26,6 +26,9 @@ insula reads the vault records granted to it in two categories:
 - `llm-provider`: OAuth logins and API keys;
 - `browser-session`: web session cookies.
 
+insula asks for both in its manifest, so an installation by `ck setup` has them
+without a command. `ck auth grants --declared` lists them.
+
 ### Log in with `ck auth`
 
 ```sh

@@ -2361,7 +2361,68 @@ fn manifest(
         requires: Vec::new(),
         must_never_reach: Vec::new(),
     }))
+    .provider_declarations(Some(provider_declarations()))
     .build()
+}
+
+/// What insula asks of two other modules. The daemon passes it on for a
+/// first-party module, so a new installation works without a permission or a
+/// settings line that somebody has to add by hand.
+///
+/// - The vault: `read` on model logins and keys and on browser sign-ins. `read`
+///   also covers listing, watching and reporting a dead one. An
+///   `apikey:openai-session` key is in neither category and keeps its own grant
+///   (see docs/credentials.md).
+/// - Connected Devices: paired phones and apps may read the usage, and phones
+///   may use a saved reset. `usage.use_saved_reset` checks its caller again and
+///   refuses a paired app, so that one isn't offered to it. The titles and
+///   descriptions stand where a person switches off what a device may do; the
+///   longest it shows are 60 and 120 characters.
+fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let operation = |name: &str, audience: &[&str], title: &str, description: &str| {
+        serde_json::json!({
+            "surface": "management", "name": name, "audience": audience,
+            "title": title, "description": description,
+        })
+    };
+    [
+        (
+            ids::CREDENTIALS_MODULE_ID,
+            serde_json::json!({"v": 1, "grants": [
+                {"category": "llm-provider", "operation": "read"},
+                {"category": "browser-session", "operation": "read"},
+            ]}),
+        ),
+        (
+            "callosum",
+            serde_json::json!({"version": 1, "phone_operations": [
+                operation(
+                    USAGE_GET_OP,
+                    &["app", "phone"],
+                    "See usage limits",
+                    "Read how much of each AI plan is used, and the credit that is left.",
+                ),
+                operation(
+                    USAGE_WATCH_OP,
+                    &["app", "phone"],
+                    "Follow usage limits",
+                    "Hear at once when a usage limit changes.",
+                ),
+                operation(
+                    USE_SAVED_RESET_OP,
+                    &["phone"],
+                    "Use a saved reset",
+                    "Use one of an account's saved resets. This can't be undone.",
+                ),
+            ]}),
+        ),
+    ]
+    .into_iter()
+    .map(|(module, declaration)| match declaration {
+        serde_json::Value::Object(declaration) => (module.to_string(), declaration),
+        _ => unreachable!("each declaration above is an object"),
+    })
+    .collect()
 }
 
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
@@ -2442,6 +2503,62 @@ mod tests {
         );
     }
 
+    /// Without these a new installation reads no sign-in at all, and its phone
+    /// is refused. Every name must be one the module really serves.
+    #[test]
+    fn manifest_asks_for_the_sign_ins_and_offers_its_phone_operations() {
+        let wire = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
+        let asked = &wire["provider_declarations"];
+        assert_eq!(
+            asked["claustrum"],
+            serde_json::json!({"v": 1, "grants": [
+                {"category": "llm-provider", "operation": "read"},
+                {"category": "browser-session", "operation": "read"},
+            ]})
+        );
+        assert_eq!(asked["callosum"]["version"], 1);
+        let offered = asked["callosum"]["phone_operations"].as_array().unwrap();
+        let audiences: Vec<_> = offered
+            .iter()
+            .map(|o| (o["name"].as_str().unwrap(), o["audience"].to_string()))
+            .collect();
+        let both = r#"["app","phone"]"#.to_string();
+        assert_eq!(
+            audiences,
+            [
+                ("usage.get", both.clone()),
+                ("usage.watch", both),
+                ("usage.use_saved_reset", r#"["phone"]"#.to_string()),
+            ]
+        );
+        let served = wire["provides"][0]["operations"].as_array().unwrap();
+        for operation in offered {
+            assert!(
+                served.iter().any(|s| s["name"] == operation["name"]),
+                "{operation} is not served"
+            );
+            for (text, most) in [("title", 60), ("description", 120)] {
+                let length = operation[text].as_str().unwrap().chars().count();
+                assert!((1..=most).contains(&length), "{operation}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_says_that_insula_runs_no_third_party_code() {
+        let wire = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
+        assert_eq!(wire["hosts_third_party_code"], false);
+    }
+
+    #[test]
+    fn the_manifest_flag_prints_the_registered_manifest() {
+        let printed = answer_informational_flag(&["--manifest".into()]).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        let registered = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
+        assert_eq!(printed, registered);
+        assert!(printed.get("provenance").is_some(), "{printed}");
+    }
+
     /// The manifest states provenance, and states ONLY what it can source.
     ///
     /// Both halves are load-bearing and the second is the one that rots: a later
@@ -2475,21 +2592,6 @@ mod tests {
     /// marks it as a watch. Without the mark, the iPhone app's `usage.watch`
     /// through callosum is refused as not exposed. The plain reads must stay
     /// unary, or the daemon would treat them as streams.
-    #[test]
-    fn manifest_says_that_insula_runs_no_third_party_code() {
-        let wire = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
-        assert_eq!(wire["hosts_third_party_code"], false);
-    }
-
-    #[test]
-    fn the_manifest_flag_prints_the_registered_manifest() {
-        let printed = answer_informational_flag(&["--manifest".into()]).unwrap();
-        let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
-        let registered = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
-        assert_eq!(printed, registered);
-        assert!(printed.get("provenance").is_some(), "{printed}");
-    }
-
     #[test]
     fn manifest_marks_only_usage_watch_as_a_watch() {
         let manifest = manifest(DEFAULT_MODULE_ID, None);
