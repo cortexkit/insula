@@ -1,0 +1,383 @@
+//! The journal's side of a use that insula decided itself, for ChatGPT and
+//! Claude: what holds it back, its record before anything is sent, and what
+//! became of it.
+//!
+//! The records are the ones that manual uses and the older automatic settings
+//! write, so each of them holds back the others, and an older insula reads
+//! them.
+
+use std::future::Future;
+
+use super::*;
+use crate::saved_resets::decide::Bounds;
+use crate::saved_resets::{Gate, HeldReset, OrderResult, OrderedUse, Refusal, Why};
+
+/// How a request ended that didn't state an outcome.
+pub(crate) enum SendError {
+    /// The provider decided against it, so nothing was used.
+    Declined { until: Option<DateTime<Utc>> },
+    /// It may have been carried out.
+    InDoubt,
+}
+
+impl SendError {
+    /// A refusal by status is a decision, except for the ones that can also
+    /// answer a request that is being carried out: 408, 409 and 425. A failure
+    /// on the provider's side or on the way says nothing.
+    pub(crate) fn from_failure(error: &FetchError) -> Self {
+        match error {
+            FetchError::ProviderStatus(408 | 409 | 425, _) => Self::InDoubt,
+            FetchError::ProviderStatus(status, _) if (400..500).contains(status) => {
+                Self::Declined { until: None }
+            }
+            FetchError::Unauthorized(_) => Self::Declined { until: None },
+            _ => Self::InDoubt,
+        }
+    }
+}
+
+/// A request without its answer.
+pub(crate) struct Unfinished {
+    pub(crate) key: String,
+    pub(crate) request_id: String,
+    /// The credit or grant that it named.
+    pub(crate) selector: String,
+    /// Absent for a manual use and for one of the older settings.
+    pub(crate) why: Option<Why>,
+    /// A person asked for it.
+    pub(crate) by_hand: bool,
+    pub(crate) attempts: u32,
+    pub(crate) last: DateTime<Utc>,
+}
+
+enum Reserved {
+    Send {
+        request_id: String,
+        selector: String,
+    },
+    HeldBack(Refusal),
+    /// The journal already holds the final answer to this very use, so the
+    /// reading that still offers it is wrong.
+    Answered,
+}
+
+impl RedemptionRecord {
+    fn undecided(&self) -> bool {
+        self.status == JournalStatus::Pending && !self.claude_declined
+    }
+
+    /// Insula started it, under this rule or under the older settings. Every
+    /// Claude record says `manual`, so there the id tells.
+    fn by_insula(&self) -> bool {
+        self.automatic.is_some()
+            || if self.is_codex() {
+                !self.manual
+            } else {
+                self.redeem_request_id.starts_with("auto-")
+            }
+    }
+
+    fn selector(&self) -> Option<&str> {
+        self.codex_credit_id
+            .as_deref()
+            .or(self.claude_grant_id.as_ref().map(|grant| grant.0.as_str()))
+    }
+}
+
+/// What `records` hold back for `provider`'s accounts `keys`. Every record
+/// counts, whoever asked for it and whatever became of it: the bounds limit
+/// how often insula may act at all, so that a mistake elsewhere can't use two.
+fn bounds_of<'a>(
+    records: &[RedemptionRecord],
+    provider: &str,
+    keys: impl Iterator<Item = &'a str> + Clone,
+    now: DateTime<Utc>,
+) -> Result<Bounds, JournalError> {
+    let account_bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
+    let provider_bound = chrono::Duration::seconds(PROVIDER_REDEMPTION_FLOOR_SECS);
+    let mut bounds = Bounds::default();
+    for record in records.iter().filter(|record| record.provider == provider) {
+        let latest = parse_record_latest_time(record)?;
+        bounds.provider_until = bounds.provider_until.max(Some(latest + provider_bound));
+        bounds.in_doubt |=
+            record.undecided() && record.by_insula() && inside_spend_bound(latest, now);
+        for key in keys.clone() {
+            if record.spend_bound_covers(provider, key) {
+                let until = bounds.account_until.entry(key.to_owned()).or_insert(latest);
+                *until = (*until).max(latest + account_bound);
+            }
+            // One that didn't name its reset can't be repeated by insula, so it
+            // holds back for the bound and no longer; see `reserve_use`.
+            if record.is_for(provider, key) && record.undecided() && record.selector().is_some() {
+                bounds.unfinished.insert(key.to_owned());
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+impl RedemptionJournal {
+    /// Write the record of a new use before anything is sent. The caller holds
+    /// the journal lock.
+    fn reserve_use(
+        &self,
+        provider: &str,
+        key: &str,
+        reset: &HeldReset,
+        why: Why,
+        now: DateTime<Utc>,
+    ) -> Result<Reserved, JournalError> {
+        let mut records = self.load()?;
+        let bounds = bounds_of(&records, provider, std::iter::once(key), now)?;
+        if let Some(refusal) = bounds.refusal(key, now) {
+            return Ok(Reserved::HeldBack(refusal));
+        }
+        let claude = provider == CLAUDE_PROVIDER;
+        // What is left here is over or can be taken up again. A request that
+        // Claude declined used nothing: for the same grant it's asked again
+        // under its own id. A manual ChatGPT request names no credit. It's older
+        // than the bound, and if it had been carried out, a reading taken now
+        // couldn't list this credit for an account that is still at its limit.
+        for record in &mut records {
+            if !record.is_for(provider, key) || record.status != JournalStatus::Pending {
+                continue;
+            }
+            if record.selector() == Some(reset.id.as_str()) {
+                record.last_attempt_at = Some(now.to_rfc3339());
+                record.attempt_count = record.attempt_count.saturating_add(1);
+                record.claude_declined = false;
+                record.automatic = Some(why.as_str().to_owned());
+                let request_id = record.redeem_request_id.clone();
+                self.save(&records)?;
+                return Ok(Reserved::Send {
+                    request_id,
+                    selector: reset.id.clone(),
+                });
+            }
+            record.status = JournalStatus::Abandoned;
+            record.claude_grant_id = None;
+        }
+        let request_id = match reset.first_request_id.as_deref() {
+            None => Uuid::new_v4().to_string(),
+            Some(first) => {
+                let mut newest = 0;
+                for record in records.iter().filter(|r| r.is_for(provider, key)) {
+                    let Some(number) = record
+                        .request_ids()
+                        .filter_map(|id| crate::claude_resets::request_number(first, id))
+                        .max()
+                    else {
+                        continue;
+                    };
+                    newest = newest.max(number);
+                    if !matches!(record.outcome, None | Some(ConsumeOutcome::NothingToReset)) {
+                        return Ok(Reserved::Answered);
+                    }
+                }
+                let next = match newest {
+                    0 => Some(first.to_owned()),
+                    newest => crate::claude_resets::request_id_after(first, newest),
+                };
+                match next {
+                    Some(id) => id,
+                    None => return Ok(Reserved::Answered),
+                }
+            }
+        };
+        let (account_id, person_id) = record_identity(provider, key);
+        records.push(RedemptionRecord {
+            account_id,
+            person_id,
+            redeem_request_id: request_id.clone(),
+            created_at: now.to_rfc3339(),
+            last_attempt_at: Some(now.to_rfc3339()),
+            attempt_count: 1,
+            status: JournalStatus::Pending,
+            outcome: None,
+            resolved_at: None,
+            // Claude's ids are made from the grant, so their records are kept
+            // for good, as those of the older automatic setting are.
+            manual: claude,
+            provider: provider.to_owned(),
+            codex_credit_id: (!claude).then(|| reset.id.clone()),
+            claude_grant_id: claude.then(|| ClaudeGrantId(reset.id.clone())),
+            claude_declined: false,
+            reply_request_ids: Vec::new(),
+            automatic: Some(why.as_str().to_owned()),
+        });
+        self.save(&records)?;
+        eprintln!("{LOG_TAG} {provider} reset journal reserve account_id={key} redeem_request_id={request_id}");
+        Ok(Reserved::Send {
+            request_id,
+            selector: reset.id.clone(),
+        })
+    }
+
+    /// Note one more attempt of a request that never got its answer.
+    fn reserve_repeat(
+        &self,
+        provider: &str,
+        key: &str,
+        request_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Reserved, JournalError> {
+        let selector = self.load()?.iter().find_map(|record| {
+            (record.is_for(provider, key)
+                && record.redeem_request_id == request_id
+                && record.undecided())
+            .then(|| record.selector().map(str::to_owned))
+            .flatten()
+        });
+        let Some(selector) = selector else {
+            return Ok(Reserved::Answered);
+        };
+        self.record_attempt_for(provider, key, request_id, now)?;
+        Ok(Reserved::Send {
+            request_id: request_id.to_owned(),
+            selector,
+        })
+    }
+
+    /// The provider decided against a request, so nothing was used. Claude's
+    /// can be asked again under the same id; OpenAI's is over.
+    fn decline(&self, provider: &str, key: &str, request_id: &str) -> Result<(), JournalError> {
+        if provider == CLAUDE_PROVIDER {
+            return self.mark_declined(provider, key, request_id);
+        }
+        let mut records = self.load()?;
+        for record in &mut records {
+            if record.is_for(provider, key)
+                && record.redeem_request_id == request_id
+                && record.status == JournalStatus::Pending
+            {
+                record.status = JournalStatus::Abandoned;
+                record.codex_credit_id = None;
+            }
+        }
+        self.save(&records)
+    }
+}
+
+impl ResetCoordinator {
+    /// What holds the next automatic use of `provider` back, for each of
+    /// `keys` and for all.
+    pub(crate) fn automatic_bounds<'a>(
+        &self,
+        provider: &str,
+        keys: impl Iterator<Item = &'a str> + Clone,
+        now: DateTime<Utc>,
+    ) -> Result<Bounds, JournalError> {
+        let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+        bounds_of(&self.journal.records()?, provider, keys, now)
+    }
+
+    /// `provider`'s requests that may have been carried out and named their
+    /// reset.
+    pub(crate) fn unfinished(&self, provider: &str) -> Result<Vec<Unfinished>, JournalError> {
+        let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut unfinished = Vec::new();
+        for record in self.journal.records()? {
+            if record.provider != provider
+                || !record.undecided()
+                || record.has_ambiguous_codex_account()
+            {
+                continue;
+            }
+            let Some(selector) = record.selector().map(str::to_owned) else {
+                continue;
+            };
+            unfinished.push(Unfinished {
+                key: record.seat_key(),
+                request_id: record.redeem_request_id.clone(),
+                selector,
+                why: record.automatic.as_deref().and_then(Why::parse),
+                by_hand: !record.by_insula(),
+                attempts: record.attempt_count,
+                last: parse_record_latest_time(&record)?,
+            });
+        }
+        Ok(unfinished)
+    }
+
+    /// Write a decided use to the journal, send it with `post`, and record what
+    /// became of it. `post` gets the request id and the reset to name.
+    ///
+    /// `gate` is asked while the journal lock is held: a manual use or a
+    /// changed setting that came first is then already seen.
+    pub(crate) async fn send_automatic<F, Fut>(
+        &self,
+        provider: &str,
+        key: &str,
+        what: &OrderedUse,
+        gate: &Gate,
+        send_by: Instant,
+        post: F,
+    ) -> OrderResult
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: Future<Output = Result<ConsumeOutcome, SendError>>,
+    {
+        let reserved = {
+            let _guard = self.lock_for_reservation();
+            if !gate() || crate::scheduler_now() >= send_by {
+                return OrderResult::NotPermitted;
+            }
+            let now = Utc::now();
+            match what {
+                OrderedUse::New { reset, why } => {
+                    self.journal.reserve_use(provider, key, reset, *why, now)
+                }
+                OrderedUse::Repeat { request_id } => {
+                    self.journal.reserve_repeat(provider, key, request_id, now)
+                }
+            }
+        };
+        let (request_id, selector) = match reserved {
+            Ok(Reserved::Send {
+                request_id,
+                selector,
+            }) => (request_id, selector),
+            Ok(Reserved::HeldBack(refusal)) => return OrderResult::HeldBack(refusal),
+            Ok(Reserved::Answered) => return OrderResult::Failed,
+            // The error isn't logged: it can quote the journal's text.
+            Err(_) => {
+                eprintln!("{LOG_TAG} warning: {provider} reset journal unusable for account_id={key}; no saved reset is used");
+                return OrderResult::Failed;
+            }
+        };
+        let answer = post(request_id.clone(), selector).await;
+        let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+        let unrecorded = || {
+            eprintln!("{LOG_TAG} warning: {provider} reset journal could not record the answer for account_id={key} redeem_request_id={request_id}");
+        };
+        match answer {
+            Ok(outcome) => {
+                let at = self
+                    .journal
+                    .resolve_for(provider, key, &request_id, outcome)
+                    .unwrap_or_else(|_| {
+                        unrecorded();
+                        Utc::now()
+                    });
+                // `already_redeemed` answers a repeat with what the first
+                // request did. To a new request it says that somebody else used
+                // this reset, for example another computer, so insula didn't.
+                let repeat = matches!(what, OrderedUse::Repeat { .. });
+                match outcome {
+                    ConsumeOutcome::Reset => OrderResult::Used { request_id, at },
+                    ConsumeOutcome::AlreadyRedeemed if repeat => {
+                        OrderResult::Used { request_id, at }
+                    }
+                    _ => OrderResult::Declined { until: None },
+                }
+            }
+            Err(SendError::Declined { until }) => {
+                if self.journal.decline(provider, key, &request_id).is_err() {
+                    unrecorded();
+                }
+                OrderResult::Declined { until }
+            }
+            Err(SendError::InDoubt) => OrderResult::InDoubt,
+        }
+    }
+}

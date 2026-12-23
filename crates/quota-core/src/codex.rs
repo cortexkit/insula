@@ -464,6 +464,10 @@ fn normalize_window(snapshot: &WindowSnapshot) -> Option<RateWindow> {
 
 #[path = "codex_call_windows.rs"]
 mod call_readings;
+
+/// The shared rule's side of ChatGPT: what a poll says, and sending a use.
+#[path = "codex_automatic.rs"]
+mod automatic;
 pub use call_readings::call_windows;
 
 #[path = "codex_monthly_limit.rs"]
@@ -935,6 +939,8 @@ pub struct CodexProvider {
     last_budget: std::sync::Mutex<std::collections::HashMap<String, Pool>>,
     /// Monthly credit limits read from their own endpoint.
     monthly_limits: Arc<monthly_limit::MonthlyLimits>,
+    /// Uses by the older settings, until the registry takes them.
+    automatic_uses: std::sync::Mutex<Vec<crate::saved_resets::AutomaticUse>>,
 }
 
 impl CodexProvider {
@@ -996,6 +1002,7 @@ impl CodexProvider {
             reset_tick_logger: ResetTickLogger::default(),
             last_budget: std::sync::Mutex::new(std::collections::HashMap::new()),
             monthly_limits: Arc::default(),
+            automatic_uses: std::sync::Mutex::default(),
         }
     }
 
@@ -1078,12 +1085,19 @@ impl CodexProvider {
     /// and keeps observing lanes, so re-arming finds current sibling readings.
     fn ensure_coordinator_if_armed(&self) {
         if self.reset_config.codex().is_enabled() {
-            self.reset_coordinator.get_or_init(|| {
+            let _ = self.open_coordinator();
+        }
+    }
+
+    /// The coordinator, built now if it wasn't before.
+    fn open_coordinator(&self) -> Result<Arc<ResetCoordinator>, String> {
+        self.reset_coordinator
+            .get_or_init(|| {
                 ResetCoordinator::from_env()
                     .map(Arc::new)
                     .map_err(|error| error.to_string())
-            });
-        }
+            })
+            .clone()
     }
 
     /// Point the local lane at `home` on a provider built by
@@ -1169,6 +1183,60 @@ impl CodexProvider {
         );
     }
 
+    /// Read the sign-in behind `handle` for a use of a saved reset, and make
+    /// sure that it's still the account and the person the use was meant for.
+    async fn resolve_reset_request(
+        &self,
+        handle: &CredentialHandle,
+        account_id: &str,
+        person_id: Option<&str>,
+    ) -> Result<ResetRequest, crate::codex_resets::SavedResetError> {
+        use crate::codex_resets::SavedResetError;
+        let (context, base_url) = if handle.is_vault() {
+            let source = self
+                .credential_source
+                .as_ref()
+                .ok_or(SavedResetError::UnknownAccount)?;
+            let credential = crate::credential_source::get_vault_credential(
+                source,
+                handle,
+                crate::credential_source::VAULT_READ_MIN_TTL_MS,
+            )
+            .await
+            .map_err(|_| SavedResetError::ProviderUnavailable("credential unavailable".into()))?;
+            (
+                ServedCodexContext::vault(handle.clone(), credential)
+                    .map_err(|_| SavedResetError::UnknownAccount)?,
+                self.vault_base(),
+            )
+        } else {
+            let home = self
+                .resolved_codex_home()
+                .ok_or(SavedResetError::UnknownAccount)?;
+            let data = crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
+                .map_err(|_| SavedResetError::UnknownAccount)?;
+            let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
+            (
+                ServedCodexContext::local(
+                    parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
+                ),
+                resolve_base_url(config_toml.as_deref()),
+            )
+        };
+        // A credential can rotate after the usage row was read. Never spend
+        // on the replacement identity using the old row's account label.
+        if !context.is_oauth || context.canonical_account_id.as_deref() != Some(account_id) {
+            return Err(SavedResetError::UnknownAccount);
+        }
+        // The same holds for the person: a seat's spend goes out only on a
+        // sign-in the vault says is still that person's, so another person
+        // signing in on the same record is never charged for it.
+        if !context.matches_seat_person(person_id) {
+            return Err(SavedResetError::UnknownAccount);
+        }
+        Ok(self.reset_request(&context, base_url, account_id))
+    }
+
     async fn fetch_context(
         &self,
         context: ServedCodexContext,
@@ -1241,7 +1309,9 @@ impl CodexProvider {
             return match usage {
                 Ok(snapshot) => {
                     let plan_type = snapshot.plan_type.clone();
+                    let reading = automatic::limit_reading(&snapshot, None, Utc::now());
                     unarmed_usage_attempt(observed, source, snapshot)
+                        .with_limit_reading(reading)
                         .with_account_info(context.account_info(plan_type))
                 }
                 Err(error) => FetchAttempt::failure(observed, Some(source.to_string()), error),
@@ -1308,6 +1378,8 @@ impl CodexProvider {
             monthly_limit::publish(&mut usage_snapshot.pools, lookup, limit);
         }
         let facts = UsageFacts::from_usage(&usage_snapshot.usage, usage_snapshot.limit_reached);
+        let reading =
+            automatic::limit_reading(&usage_snapshot, credits_snapshot.as_ref().ok(), local_now);
         let account_wall_redemption_lift =
             credits_snapshot.as_ref().ok().and_then(|(credits, _)| {
                 account_wall_redemption_lift(
@@ -1349,6 +1421,7 @@ impl CodexProvider {
                     .emit(Some(seat), Some(&facts), None, None, false, false);
                 let account_info = context.account_info(usage_snapshot.plan_type.clone());
                 return usage_attempt(observed, source, usage_snapshot)
+                    .with_limit_reading(reading)
                     .with_account_info(account_info);
             }
         };
@@ -1381,6 +1454,7 @@ impl CodexProvider {
                 false,
             );
             return usage_attempt(observed, source, usage_snapshot)
+                .with_limit_reading(reading)
                 .with_account_info(account_info)
                 .with_saved_resets(saved_resets);
         };
@@ -1396,6 +1470,7 @@ impl CodexProvider {
                 false,
             );
             return usage_attempt(observed, source, usage_snapshot)
+                .with_limit_reading(reading)
                 .with_account_info(account_info)
                 .with_saved_resets(saved_resets);
         }
@@ -1420,6 +1495,7 @@ impl CodexProvider {
                     false,
                 );
                 return usage_attempt(observed, source, usage_snapshot)
+                    .with_limit_reading(reading)
                     .with_account_info(account_info)
                     .with_saved_resets(saved_resets);
             }
@@ -1447,6 +1523,25 @@ impl CodexProvider {
                 &reset_request,
             )
             .await;
+        if let Some((request_id, why)) = result.used {
+            let used = crate::saved_resets::AutomaticUse {
+                provider: PROVIDER_NAME.to_string(),
+                credential_ref: context
+                    .vault_handle
+                    .as_ref()
+                    .and_then(CredentialHandle::vault_credential_id)
+                    .map(str::to_string),
+                request_id,
+                why,
+                remaining: u32::try_from(credits.reported_available_count)
+                    .ok()
+                    .and_then(|count| count.checked_sub(1)),
+            };
+            self.automatic_uses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(used);
+        }
         self.reset_tick_logger.emit(
             Some(seat),
             Some(&facts),
@@ -1456,6 +1551,7 @@ impl CodexProvider {
             result.relax_eligible,
         );
         usage_attempt(observed, source, usage_snapshot)
+            .with_limit_reading(reading)
             .with_account_info(account_info)
             .with_saved_resets(saved_resets)
             .with_relax_eligible(result.relax_eligible)
@@ -1606,6 +1702,26 @@ impl UsageProvider for CodexProvider {
         attempt
     }
 
+    fn reset_journal(&self) -> Option<Arc<ResetCoordinator>> {
+        self.open_coordinator().ok()
+    }
+
+    async fn send_saved_reset(
+        &self,
+        order: crate::saved_resets::SavedResetOrder,
+    ) -> crate::saved_resets::OrderResult {
+        self.send_order(order).await
+    }
+
+    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
+        std::mem::take(
+            &mut *self
+                .automatic_uses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     async fn use_saved_reset(
         &self,
         handle: &CredentialHandle,
@@ -1621,16 +1737,10 @@ impl UsageProvider for CodexProvider {
         let seat = crate::codex_resets::seat_key(account_id, person_id);
         // Manual intent is independent of auto_use_resets, but both paths must
         // share this coordinator's journal lock for whole-file writes.
-        let coordinator = match self.reset_coordinator.get_or_init(|| {
-            ResetCoordinator::from_env()
-                .map(Arc::new)
-                .map_err(|e| e.to_string())
-        }) {
+        let coordinator = match self.open_coordinator() {
             Ok(coordinator) => coordinator,
             Err(error) => {
-                return SavedResetResult::before_post(SavedResetError::ProviderUnavailable(
-                    error.clone(),
-                ))
+                return SavedResetResult::before_post(SavedResetError::ProviderUnavailable(error))
             }
         };
         match coordinator.saved_reset_outcome(&seat, request_id) {
@@ -1647,56 +1757,10 @@ impl UsageProvider for CodexProvider {
                 ))
             }
         }
-        let resolved = async {
-            let (context, base_url) = if handle.is_vault() {
-                let source = self
-                    .credential_source
-                    .as_ref()
-                    .ok_or(SavedResetError::UnknownAccount)?;
-                let credential = crate::credential_source::get_vault_credential(
-                    source,
-                    handle,
-                    crate::credential_source::VAULT_READ_MIN_TTL_MS,
-                )
-                .await
-                .map_err(|_| {
-                    SavedResetError::ProviderUnavailable("credential unavailable".into())
-                })?;
-                (
-                    ServedCodexContext::vault(handle.clone(), credential)
-                        .map_err(|_| SavedResetError::UnknownAccount)?,
-                    self.vault_base(),
-                )
-            } else {
-                let home = self
-                    .resolved_codex_home()
-                    .ok_or(SavedResetError::UnknownAccount)?;
-                let data =
-                    crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
-                        .map_err(|_| SavedResetError::UnknownAccount)?;
-                let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
-                (
-                    ServedCodexContext::local(
-                        parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
-                    ),
-                    resolve_base_url(config_toml.as_deref()),
-                )
-            };
-            // A credential can rotate after the usage row was read. Never spend
-            // on the replacement identity using the old row's account label.
-            if !context.is_oauth || context.canonical_account_id.as_deref() != Some(account_id) {
-                return Err(SavedResetError::UnknownAccount);
-            }
-            // The same holds for the person: a seat's spend goes out only on a
-            // sign-in the vault says is still that person's, so another person
-            // signing in on the same record is never charged for it.
-            if !context.matches_seat_person(person_id) {
-                return Err(SavedResetError::UnknownAccount);
-            }
-            Ok(self.reset_request(&context, base_url, account_id))
-        }
-        .await;
-        let request = match resolved {
+        let request = match self
+            .resolve_reset_request(handle, account_id, person_id)
+            .await
+        {
             Ok(request) => request,
             Err(error) => return SavedResetResult::before_post(error),
         };

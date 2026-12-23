@@ -155,6 +155,42 @@ pub(crate) struct HeldResets {
     unread: UnreadGrants,
 }
 
+impl HeldResets {
+    /// These grants of `account_id` for the shared rule. `count` is how many
+    /// resets the account has, as published.
+    pub(crate) fn inventory(
+        &self,
+        account_id: &str,
+        count: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> crate::saved_resets::reading::Inventory {
+        crate::saved_resets::reading::Inventory {
+            resets: self
+                .grants
+                .iter()
+                .map(|grant| {
+                    let request_id = auto_request_id(account_id, grant, grant.ends_at);
+                    crate::saved_resets::HeldReset {
+                        id: grant.id.clone(),
+                        kind: Some(grant.kind),
+                        ends_at: grant.ends_at,
+                        // Claude refuses any grant but the one it names next,
+                        // and an id that's too long.
+                        usable: grant.available(now)
+                            && !refused_as_not_next(self, grant)
+                            && valid_request_id(&request_id),
+                        left: grant.resets_left,
+                        first_request_id: Some(request_id),
+                    }
+                })
+                .collect(),
+            unread_ids: self.unread.ids.clone(),
+            unnamed: self.unread.unnamed,
+            count,
+        }
+    }
+}
+
 /// Grants that Claude listed and this module could not read. They are never
 /// chosen, but they are not gone either.
 #[derive(Clone, Default)]
@@ -349,7 +385,7 @@ fn refused_as_not_next(held: &HeldResets, grant: &HeldGrant) -> bool {
 /// one account or in two. Claude or the journal would then take the second use
 /// for the first, already answered. The digest tells them apart and shows
 /// neither the account id nor the grant id.
-fn auto_request_id(account_id: &str, grant: &HeldGrant, ends_at: DateTime<Utc>) -> String {
+fn auto_request_id(account_id: &str, grant: &HeldGrant, ends_at: Option<DateTime<Utc>>) -> String {
     let digest = Sha256::new()
         .chain_update(account_id)
         .chain_update([0])
@@ -359,7 +395,8 @@ fn auto_request_id(account_id: &str, grant: &HeldGrant, ends_at: DateTime<Utc>) 
     format!(
         "auto-{}-{}-{}-{digest}",
         grant.kind,
-        ends_at.timestamp(),
+        // A grant that never ends is used only because work would stop.
+        ends_at.map_or(0, |end| end.timestamp()),
         grant.resets_left
     )
 }
@@ -413,7 +450,7 @@ pub(crate) fn auto_use(
                 &grant.id,
             )
         })?;
-    let request_id = auto_request_id(account_id, grant, ends_at);
+    let request_id = auto_request_id(account_id, grant, Some(ends_at));
     // Only an absurd count of resets makes an id that Claude would refuse.
     if !valid_request_id(&request_id) {
         return None;

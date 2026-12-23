@@ -1,0 +1,985 @@
+//! Polls, decides and sends: for routing's question, and by itself.
+//!
+//! One thing at a time per provider. The journal's lock is what prevents a
+//! second use; the order here only saves work.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use tokio::sync::{mpsc, watch, Notify};
+use tokio_util::sync::CancellationToken;
+
+use super::decide::{self, Bounds, Choice, Lane, LaneState, Provider, Terms};
+use super::settings::{Rule, SavedResetPolicy};
+use super::{
+    Answer, AutomaticUse, Gate, LimitReading, OrderResult, OrderedUse, Question, Reason, Refusal,
+    SavedResetOrder, SavedResetUse, Why, PROVIDERS,
+};
+use crate::codex_resets::{ResetCoordinator, SPEND_BOUND_SECS};
+use crate::provider::CredentialHandle;
+use crate::refresh::{self, Incarnation, ProviderSlot};
+use crate::store::SlotKey;
+use crate::{scheduler_now, DueUnit, FetchOutcome, Registry, LOG_TAG};
+
+/// An account's own poll may be this old for a decision.
+const FRESH_FOR: Duration = Duration::from_secs(60);
+/// How long a question waits for the polls it asked for.
+const POLL_PATIENCE: Duration = Duration::from_secs(15);
+/// Nothing is sent later than this after the question. The slower provider,
+/// Claude, gets 25 seconds to answer, so the answer to the question is there
+/// within [`ANSWER_WITHIN`].
+const SEND_WITHIN: Duration = Duration::from_secs(19);
+const ANSWER_WITHIN: Duration = Duration::from_secs(45);
+/// What a different question hears while one is running.
+const BUSY_RETRY_SECS: i64 = 10;
+/// Insula decides that work would stop only when routing hasn't called for
+/// this long since the start.
+const WITHOUT_ROUTING_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Held readings of this age are good enough to see whether it's worth polling
+/// all accounts, and whether an unanswered request may go out again. A poll is
+/// at most 15 minutes away while reply readings arrive.
+const HELD_FOR: Duration = Duration::from_secs(20 * 60);
+/// The pause after a use that couldn't be sent, for example because the vault
+/// didn't answer.
+const FAILED_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// The first repeat of an unanswered request; each later one waits twice as
+/// long, up to the bound for one account.
+const FIRST_REPEAT_SECS: i64 = 60;
+
+/// The last poll of one sign-in that insula made itself.
+#[derive(Clone)]
+struct OwnPoll {
+    incarnation: Incarnation,
+    /// When it started: the answer is at most this old.
+    at: Instant,
+    account_id: Option<String>,
+    person_id: Option<String>,
+    result: PollResult,
+}
+
+#[derive(Clone)]
+enum PollResult {
+    Read(Arc<LimitReading>),
+    SignInRejected,
+    /// There is no sign-in here at all, so no account either.
+    NoAccount,
+    Failed,
+}
+
+/// The question in progress for one provider, or insula's own work on it.
+struct Running {
+    /// Absent for insula's own work.
+    question: Option<Question>,
+    answer: watch::Receiver<Option<Answer>>,
+}
+
+type RunningByProvider = Arc<Mutex<HashMap<String, Running>>>;
+
+/// Ends the entry in [`Desk::running`], also when the work panics.
+struct Turn {
+    provider: String,
+    running: RunningByProvider,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        lock(&self.running).remove(&self.provider);
+    }
+}
+
+enum Join {
+    Start(Turn, watch::Sender<Option<Answer>>),
+    Wait(watch::Receiver<Option<Answer>>),
+    Busy,
+}
+
+pub(crate) struct Desk {
+    started: Instant,
+    routing_called: Arc<AtomicBool>,
+    polls: Mutex<HashMap<SlotKey, OwnPoll>>,
+    /// Providers with a new poll since the rule was last applied to them.
+    polled: Mutex<HashSet<String>>,
+    running: RunningByProvider,
+    turn_ended: Notify,
+    turn_wanted: Notify,
+    uses: Mutex<Option<mpsc::UnboundedSender<AutomaticUse>>>,
+    paused_until: Mutex<HashMap<String, Instant>>,
+    /// Lines that are logged once per process.
+    told: Mutex<HashSet<String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Desk {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            routing_called: Arc::default(),
+            polls: Mutex::default(),
+            polled: Mutex::default(),
+            running: Arc::default(),
+            turn_ended: Notify::new(),
+            turn_wanted: Notify::new(),
+            uses: Mutex::default(),
+            paused_until: Mutex::default(),
+            told: Mutex::default(),
+        }
+    }
+
+    /// Keep what a finished poll says. A reported reply reading never comes
+    /// here.
+    pub(crate) fn note_poll(
+        &self,
+        key: &SlotKey,
+        prev: &ProviderSlot,
+        outcome: &FetchOutcome,
+        at: Instant,
+    ) {
+        if !PROVIDERS.contains(&key.provider.as_str()) {
+            return;
+        }
+        let mut observed = prev.observation.clone();
+        let result = match outcome {
+            FetchOutcome::Cancelled => return,
+            FetchOutcome::TimedOut | FetchOutcome::Panicked => PollResult::Failed,
+            FetchOutcome::Attempt(attempt) => {
+                if attempt.observed.is_some() {
+                    observed.clone_from(&attempt.observed);
+                }
+                match (&attempt.usage, &attempt.limit_reading) {
+                    (Ok(_), Some(reading)) => PollResult::Read(Arc::new(reading.clone())),
+                    (Ok(_), None) => PollResult::Failed,
+                    (Err(_), _) if attempt.sign_in_rejected => PollResult::SignInRejected,
+                    (Err(crate::provider::FetchError::NoSession(_)), _) => PollResult::NoAccount,
+                    (Err(_), _) => PollResult::Failed,
+                }
+            }
+        };
+        let (account_id, person_id) =
+            observed.map_or((None, None), |seen| (seen.account_id, seen.person_id));
+        let poll = OwnPoll {
+            incarnation: prev.incarnation,
+            at,
+            account_id,
+            person_id,
+            result,
+        };
+        lock(&self.polls).insert(key.clone(), poll);
+        lock(&self.polled).insert(key.provider.clone());
+    }
+
+    pub(crate) fn turn_ended(&self) {
+        self.turn_ended.notify_one();
+    }
+
+    pub(crate) async fn turn_wanted(&self) {
+        self.turn_wanted.notified().await;
+    }
+
+    /// Hand an automatic use over for the notice. It never waits.
+    pub(crate) fn announce(&self, used: AutomaticUse) {
+        if let Some(uses) = &*lock(&self.uses) {
+            let _ = uses.send(used);
+        }
+    }
+
+    fn join(&self, provider: &str, question: Option<&Question>) -> Join {
+        let mut running = lock(&self.running);
+        match running.get(provider) {
+            Some(current) if question.is_some() && current.question.as_ref() == question => {
+                Join::Wait(current.answer.clone())
+            }
+            Some(_) => Join::Busy,
+            None => {
+                let (sender, answer) = watch::channel(None);
+                running.insert(
+                    provider.to_owned(),
+                    Running {
+                        question: question.cloned(),
+                        answer,
+                    },
+                );
+                let turn = Turn {
+                    provider: provider.to_owned(),
+                    running: Arc::clone(&self.running),
+                };
+                Join::Start(turn, sender)
+            }
+        }
+    }
+
+    fn tell_once(&self, line: String) {
+        if lock(&self.told).insert(line.clone()) {
+            eprintln!("{LOG_TAG} {line}");
+        }
+    }
+}
+
+/// One sign-in of the provider with what insula's own poll says about it.
+struct Seat {
+    handle: CredentialHandle,
+    account_id: Option<String>,
+    person_id: Option<String>,
+    /// The journal's key of the account.
+    key: Option<String>,
+    listed: bool,
+    needs_sign_in: bool,
+    poll: Option<OwnPoll>,
+}
+
+impl Seat {
+    fn age(&self, now: Instant) -> Option<Duration> {
+        let poll = self.poll.as_ref()?;
+        Some(now.saturating_duration_since(poll.at))
+    }
+
+    fn reading(&self) -> Option<&LimitReading> {
+        match &self.poll.as_ref()?.result {
+            PollResult::Read(reading) => Some(reading),
+            _ => None,
+        }
+    }
+
+    fn lane(&self, max_age: Duration, now: Instant) -> Lane<'_> {
+        let age = self.age(now).unwrap_or(Duration::MAX);
+        let state = match self.poll.as_ref().map(|poll| &poll.result) {
+            _ if self.needs_sign_in => LaneState::SignInRejected,
+            Some(PollResult::Read(reading)) => LaneState::Read { reading, age },
+            Some(PollResult::SignInRejected) if age <= max_age => LaneState::SignInRejected,
+            _ => LaneState::Unknown,
+        };
+        Lane {
+            key: self.key.as_deref(),
+            listed: self.listed,
+            state,
+        }
+    }
+
+    fn credential_ref(&self) -> Option<&str> {
+        self.handle.vault_credential_id()
+    }
+}
+
+/// Who wants a use because work would stop.
+struct Wanted<'a> {
+    /// Routing's question; absent when insula decides without routing, and
+    /// then every account is listed.
+    question: Option<&'a Question>,
+    provider: &'a str,
+}
+
+/// What `decide_and_send` leaves to do: read this account again.
+type Reread = Option<String>;
+
+impl Registry {
+    /// Routing has called insula, so only its question counts from now on: it
+    /// knows whether work waits.
+    pub fn note_routing_call(&self) {
+        self.saved_resets
+            .routing_called
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The automatic uses from now on, for the notice to the person.
+    pub fn automatic_saved_reset_uses(&self) -> mpsc::UnboundedReceiver<AutomaticUse> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        *lock(&self.saved_resets.uses) = Some(sender);
+        receiver
+    }
+
+    /// Decide on `config` in a registry that was built from a provider list.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_live_config_for_test(mut self, config: crate::config::LiveQuotaConfig) -> Self {
+        self.live_config = Some(config);
+        self
+    }
+
+    /// Answer `usage.request_saved_reset`. The work goes on when the caller
+    /// goes away, and an identical question gets the same answer.
+    pub async fn request_saved_reset(self: &Arc<Self>, question: Question) -> Answer {
+        let mut answer = match self.saved_resets.join(&question.provider, Some(&question)) {
+            Join::Busy => {
+                let wait = chrono::Duration::seconds(BUSY_RETRY_SECS);
+                return Refusal::after(Reason::RecentlyUsed, wait).into();
+            }
+            Join::Wait(answer) => answer,
+            Join::Start(turn, sender) => {
+                let answer = sender.subscribe();
+                let registry = Arc::clone(self);
+                tokio::spawn(async move {
+                    let wanted = Wanted {
+                        question: Some(&question),
+                        provider: &question.provider,
+                    };
+                    let (answer, reread) = registry.decide_and_send(&wanted).await;
+                    let _ = sender.send(Some(answer));
+                    drop(turn);
+                    registry.read_again(&question.provider, reread).await;
+                });
+                answer
+            }
+        };
+        let answered = answer.wait_for(Option::is_some).await;
+        answered
+            .ok()
+            .and_then(|answer| answer.clone())
+            .unwrap_or_else(|| Refusal::new(Reason::Failed).into())
+    }
+
+    fn saved_reset_rule(&self, provider: &str) -> Rule {
+        self.live_config.as_ref().map_or(Rule::OFF, |config| {
+            config.saved_reset_policy(provider).rule()
+        })
+    }
+
+    /// Steps 1 to 9 for work that would stop: check the setting, read every
+    /// account fresh, decide, and send.
+    async fn decide_and_send(&self, wanted: &Wanted<'_>) -> (Answer, Reread) {
+        let started = scheduler_now();
+        let provider = wanted.provider;
+        let refuse = |refusal: Refusal| (Answer::None(refusal), None);
+        if self.saved_reset_rule(provider).choice != SavedResetUse::WhenWorkStops {
+            return refuse(Refusal::new(Reason::SwitchedOff));
+        }
+        self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
+            .await;
+        // The polls themselves took part of the time.
+        let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started);
+        let seats = self.seats(provider, wanted.question.map(|q| &q.credential_refs));
+        let Some(journal) = self.reset_journal(provider) else {
+            return refuse(Refusal::new(Reason::Failed));
+        };
+        let decided = self.decide_work(
+            provider,
+            &seats,
+            wanted.question.map(|q| &q.model_window_ids),
+            max_age,
+            Some(&journal),
+        );
+        let Choice { lane, reset } = match decided {
+            Ok(choice) => choice,
+            Err(refusal) => return refuse(refusal),
+        };
+        let seat = &seats[lane];
+        let kind = reset.kind;
+        let remaining = left_after(seat);
+        let what = OrderedUse::New {
+            reset,
+            why: Why::WorkWouldStop,
+        };
+        let without_routing = wanted.question.is_none();
+        let result = self
+            .send(
+                provider,
+                seat,
+                what,
+                SavedResetUse::WhenWorkStops,
+                without_routing,
+                started,
+            )
+            .await;
+        let reread = result.sent().then(|| seat.key.clone()).flatten();
+        self.log_use(provider, seat, "because work would stop", &result);
+        let answer = match result {
+            OrderResult::Used { request_id, at } => {
+                let credential_ref = seat.credential_ref().map(str::to_owned);
+                self.saved_resets.announce(AutomaticUse {
+                    provider: provider.to_owned(),
+                    credential_ref: credential_ref.clone(),
+                    request_id: request_id.clone(),
+                    why: Why::WorkWouldStop,
+                    remaining,
+                });
+                Answer::Used {
+                    provider: provider.to_owned(),
+                    credential_ref: credential_ref.unwrap_or_default(),
+                    kind,
+                    request_id,
+                    redeemed_at: at,
+                    remaining,
+                }
+            }
+            OrderResult::HeldBack(refusal) => refusal.into(),
+            OrderResult::NotPermitted
+                if self.saved_reset_rule(provider).choice != SavedResetUse::WhenWorkStops =>
+            {
+                Refusal::new(Reason::SwitchedOff).into()
+            }
+            OrderResult::NotPermitted | OrderResult::Failed => Refusal::new(Reason::Failed).into(),
+            OrderResult::Declined { until } => Refusal {
+                reason: Reason::Declined,
+                retry_after: until.map(|until| until - Utc::now()),
+            }
+            .into(),
+            OrderResult::InDoubt => Refusal::new(Reason::InDoubt).into(),
+        };
+        (answer, reread)
+    }
+
+    /// The shared decision over `seats`. Without `journal` the bounds are left
+    /// out, for a look at whether it's worth going on.
+    fn decide_work(
+        &self,
+        provider: &str,
+        seats: &[Seat],
+        models: Option<&BTreeSet<String>>,
+        max_age: Duration,
+        journal: Option<&ResetCoordinator>,
+    ) -> Result<Choice, Refusal> {
+        let failed = Refusal::new(Reason::Failed);
+        let now = Utc::now();
+        let bounds = match journal {
+            None => Bounds::default(),
+            Some(journal) => bounds(journal, provider, seats, now).ok_or(failed)?,
+        };
+        let terms = Terms {
+            provider: Provider::named(provider).ok_or(failed)?,
+            rule: self.saved_reset_rule(provider),
+            bounds: &bounds,
+            max_age,
+            now,
+        };
+        let instant = scheduler_now();
+        let lanes: Vec<_> = seats.iter().map(|s| s.lane(max_age, instant)).collect();
+        let none = BTreeSet::new();
+        decide::decide_for_work(&terms, &lanes, models.unwrap_or(&none), None)
+    }
+
+    /// Hand a decided use to the provider. It runs in a task of its own, so
+    /// that a request that's on its way is always recorded.
+    ///
+    /// `needs` is the least the setting must still allow at the last moment.
+    async fn send(
+        &self,
+        provider: &str,
+        seat: &Seat,
+        what: OrderedUse,
+        needs: SavedResetUse,
+        without_routing: bool,
+        started: Instant,
+    ) -> OrderResult {
+        let (Some(config), Some(fetcher), Some(account_id), Some(key)) = (
+            self.live_config.clone(),
+            self.providers.iter().find(|p| p.name == provider),
+            seat.account_id.clone(),
+            seat.key.clone(),
+        ) else {
+            return OrderResult::Failed;
+        };
+        let routing_called = Arc::clone(&self.saved_resets.routing_called);
+        let name = provider.to_owned();
+        let gate: Gate = Arc::new(move || {
+            let choice = config.saved_reset_policy(&name).rule().choice;
+            let allowed = match needs {
+                SavedResetUse::WhenWorkStops => choice == SavedResetUse::WhenWorkStops,
+                _ => choice.before_expiry(),
+            };
+            allowed && !(without_routing && routing_called.load(Ordering::SeqCst))
+        });
+        let order = SavedResetOrder {
+            handle: seat.handle.clone(),
+            account_id,
+            person_id: seat.person_id.clone(),
+            key,
+            what,
+            gate,
+            send_by: started + SEND_WITHIN,
+        };
+        let fetcher = Arc::clone(&fetcher.fetcher);
+        let sending = tokio::spawn(async move { fetcher.send_saved_reset(order).await });
+        match tokio::time::timeout_at((started + ANSWER_WITHIN).into(), sending).await {
+            Ok(Ok(result)) => result,
+            _ => OrderResult::InDoubt,
+        }
+    }
+
+    /// The last polls say what was before the use. Every lane of the account
+    /// is read again, and a turn of the refresher publishes the reading.
+    async fn read_again(&self, provider: &str, account: Reread) {
+        let Some(key) = account else { return };
+        let seats = self.seats(provider, None);
+        let accounts: HashSet<&str> = seats
+            .iter()
+            .filter(|seat| seat.key.as_deref() == Some(key.as_str()))
+            .filter_map(|seat| seat.account_id.as_deref())
+            .collect();
+        {
+            let mut store = lock(&self.store);
+            for account in &accounts {
+                store.mark_account_due(provider, account, scheduler_now());
+            }
+        }
+        self.poll_older_than(provider, Duration::ZERO, refresh::FETCH_DEADLINE, |slot| {
+            slot.account_id().is_some_and(|id| accounts.contains(id))
+        })
+        .await;
+        self.saved_resets.turn_wanted.notify_one();
+    }
+
+    /// Poll `provider`'s sign-ins whose own poll is older than `max_age`, all
+    /// at once, and wait `patience` at most. What isn't there by then stays
+    /// unread. A sign-in that has to be renewed is left out, and so is one that
+    /// a 429 told to wait.
+    async fn poll_older_than(
+        &self,
+        provider: &str,
+        max_age: Duration,
+        patience: Duration,
+        wanted: impl Fn(&ProviderSlot) -> bool,
+    ) {
+        let Some(provider_index) = self.providers.iter().position(|p| p.name == provider) else {
+            return;
+        };
+        let now = scheduler_now();
+        let polls = lock(&self.saved_resets.polls).clone();
+        let latched = lock(&self.latched_vault_ids).clone();
+        let due: Vec<DueUnit> = {
+            let mut store = lock(&self.store);
+            let slots = store.snapshot();
+            slots
+                .into_iter()
+                .filter(|(key, slot)| {
+                    let recent = polls.get(key).is_some_and(|poll| {
+                        poll.incarnation == slot.incarnation
+                            && now.saturating_duration_since(poll.at) <= max_age
+                            && !max_age.is_zero()
+                    });
+                    let needs_sign_in = key
+                        .handle
+                        .vault_credential_id()
+                        .is_some_and(|id| latched.contains(id));
+                    let told_to_wait = slot.rate_limited_until.is_some_and(|until| until > now);
+                    key.provider == provider
+                        && !recent
+                        && !needs_sign_in
+                        && !told_to_wait
+                        && wanted(slot)
+                })
+                .filter_map(|(key, slot)| {
+                    let (prev, attempt_sequence) = store.admit(&key, slot.incarnation)?;
+                    store.record_fetch_attempt(provider);
+                    Some(DueUnit {
+                        provider_index,
+                        key,
+                        prev,
+                        attempt_sequence,
+                    })
+                })
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let listed_versions = self
+            .vault_handle_loader
+            .as_ref()
+            .filter(|loader| loader.enumeration_failure().is_none())
+            .and_then(|loader| loader.snapshot())
+            .map(|listing| {
+                let rows = listing.rows.iter();
+                rows.map(|row| (row.credential_id.clone(), row.record_version))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stop = CancellationToken::new();
+        let all = due.len();
+        let fetches = self.run_fetches(due, all, &listed_versions, &stop, refresh::FETCH_DEADLINE);
+        tokio::pin!(fetches);
+        if tokio::time::timeout(patience, &mut fetches).await.is_err() {
+            stop.cancel();
+            fetches.await;
+        }
+    }
+
+    /// Every sign-in of `provider` that insula knows. `listed` are the vault ids
+    /// that the waiting work may use; without it, all of them.
+    fn seats(&self, provider: &str, listed: Option<&BTreeSet<String>>) -> Vec<Seat> {
+        let (slots, enumerated) = {
+            let store = lock(&self.store);
+            (store.snapshot(), store.enumeration_succeeded(provider))
+        };
+        let polls = lock(&self.saved_resets.polls).clone();
+        let latched = lock(&self.latched_vault_ids).clone();
+        let mut seats: Vec<Seat> = slots
+            .into_iter()
+            .filter(|(key, _)| key.provider == provider)
+            .filter_map(|(key, slot)| {
+                let poll = polls
+                    .get(&key)
+                    .filter(|poll| poll.incarnation == slot.incarnation)
+                    .cloned();
+                if matches!(
+                    poll.as_ref().map(|p| &p.result),
+                    Some(PollResult::NoAccount)
+                ) {
+                    return None;
+                }
+                let (account_id, person_id) = poll.as_ref().map_or((None, None), |poll| {
+                    (poll.account_id.clone(), poll.person_id.clone())
+                });
+                let id = key.handle.vault_credential_id();
+                Some(Seat {
+                    key: account_id.as_deref().map(|account| {
+                        crate::codex_resets::seat_key(account, person_id.as_deref())
+                    }),
+                    listed: listed.is_none_or(|listed| id.is_some_and(|id| listed.contains(id))),
+                    needs_sign_in: id.is_some_and(|id| latched.contains(id)),
+                    account_id,
+                    person_id,
+                    handle: key.handle,
+                    poll,
+                })
+            })
+            .collect();
+        // A second sign-in of an account that another one read says nothing
+        // more when it fails. Several people can share one ChatGPT workspace,
+        // though, and as long as the vault doesn't know them all, the one that
+        // failed may be somebody with room.
+        let read: HashSet<String> = seats
+            .iter()
+            .filter(|seat| seat.reading().is_some())
+            .filter_map(|seat| seat.key.clone())
+            .collect();
+        seats.retain(|seat| {
+            let same_account = seat.reading().is_none()
+                && seat.key.as_ref().is_some_and(|key| read.contains(key))
+                && (provider != crate::codex::PROVIDER_NAME
+                    || !seat.handle.is_vault()
+                    || seat
+                        .account_id
+                        .as_deref()
+                        .is_some_and(|account| self.codex_people_known(provider, account)));
+            !same_account
+        });
+        if !enumerated {
+            // There may be accounts that insula can't name.
+            seats.push(Seat {
+                handle: CredentialHandle::implicit(),
+                account_id: None,
+                person_id: None,
+                key: None,
+                listed: false,
+                needs_sign_in: false,
+                poll: None,
+            });
+        }
+        seats.sort_by(|left, right| left.handle.sort_cmp(&right.handle));
+        seats
+    }
+
+    fn reset_journal(&self, provider: &str) -> Option<Arc<ResetCoordinator>> {
+        let journal = self
+            .providers
+            .iter()
+            .find(|p| p.name == provider)?
+            .fetcher
+            .reset_journal();
+        if journal.is_none() {
+            self.saved_resets.tell_once(format!(
+                "warning: the journal of saved resets can't be used, so no saved reset of \
+                 {provider} is used by itself"
+            ));
+        }
+        journal
+    }
+
+    /// Apply the rule after each turn that polled a provider, until dropped.
+    pub(crate) async fn use_saved_resets_by_rule(&self) {
+        loop {
+            self.saved_resets.turn_ended.notified().await;
+            for provider in PROVIDERS {
+                self.apply_saved_reset_rule(provider).await;
+            }
+        }
+    }
+
+    /// Insula's own uses of `provider`'s saved resets: first finish a request
+    /// without an answer, then a reset that would end unused, then work that
+    /// would stop, if there's no routing. One at a time.
+    pub(crate) async fn apply_saved_reset_rule(&self, provider: &str) {
+        let Some(config) = self.live_config.as_ref() else {
+            return;
+        };
+        let SavedResetPolicy::Rule(rule) = config.saved_reset_policy(provider) else {
+            return;
+        };
+        for ignored in config.ignored_reset_settings(provider) {
+            self.saved_resets.tell_once(format!(
+                "{ignored} is ignored because {provider}.saved_resets is set"
+            ));
+        }
+        let now = scheduler_now();
+        let paused = lock(&self.saved_resets.paused_until)
+            .get(provider)
+            .is_some_and(|until| *until > now);
+        if !rule.choice.before_expiry()
+            || paused
+            || !lock(&self.saved_resets.polled).remove(provider)
+        {
+            return;
+        }
+        let Join::Start(turn, _answer) = self.saved_resets.join(provider, None) else {
+            // A question is running. Look again after the next turn.
+            lock(&self.saved_resets.polled).insert(provider.to_owned());
+            return;
+        };
+        let reread = self.use_by_itself(provider, rule).await;
+        drop(turn);
+        self.read_again(provider, reread).await;
+    }
+
+    async fn use_by_itself(&self, provider: &str, rule: Rule) -> Reread {
+        let journal = self.reset_journal(provider)?;
+        let seats = self.seats(provider, None);
+        if let Some((seat, result)) = self
+            .repeat_unfinished(provider, rule, &seats, &journal)
+            .await
+        {
+            self.pause_after(provider, &result);
+            return result.sent().then(|| seat.key.clone()).flatten();
+        }
+        if let Some((seat, result)) = self
+            .use_before_expiry(provider, rule, &seats, &journal)
+            .await
+        {
+            self.pause_after(provider, &result);
+            return result.sent().then(|| seat.key.clone()).flatten();
+        }
+        let up = scheduler_now().saturating_duration_since(self.saved_resets.started);
+        if rule.choice != SavedResetUse::WhenWorkStops
+            || self.saved_resets.routing_called.load(Ordering::SeqCst)
+            || up < WITHOUT_ROUTING_AFTER
+        {
+            return None;
+        }
+        // Polling every account costs requests, so look at what is held first.
+        self.decide_work(provider, &seats, None, HELD_FOR, Some(&journal))
+            .ok()?;
+        let wanted = Wanted {
+            question: None,
+            provider,
+        };
+        let (answer, reread) = self.decide_and_send(&wanted).await;
+        if answer == Answer::None(Refusal::new(Reason::Failed)) {
+            self.pause_after(provider, &OrderResult::Failed);
+        }
+        reread
+    }
+
+    fn pause_after(&self, provider: &str, result: &OrderResult) {
+        if *result == OrderResult::Failed {
+            lock(&self.saved_resets.paused_until)
+                .insert(provider.to_owned(), scheduler_now() + FAILED_PAUSE);
+        }
+    }
+
+    /// Send a request again whose answer never arrived, under its own id. It
+    /// must be a while ago, and either harmless or what insula would decide
+    /// now; see [`decide::may_repeat`].
+    async fn repeat_unfinished<'a>(
+        &self,
+        provider: &str,
+        rule: Rule,
+        seats: &'a [Seat],
+        journal: &ResetCoordinator,
+    ) -> Option<(&'a Seat, OrderResult)> {
+        let started = scheduler_now();
+        let now = Utc::now();
+        let bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
+        for request in journal.unfinished(provider).ok()? {
+            let wait = if request.by_hand {
+                // The person may be trying again right now.
+                bound
+            } else {
+                let doubled = FIRST_REPEAT_SECS << request.attempts.saturating_sub(1).min(5);
+                chrono::Duration::seconds(doubled).min(bound)
+            };
+            let since = now - request.last;
+            if since < wait {
+                continue;
+            }
+            // The reading must be newer than the request, or it can't show what
+            // the request did.
+            let newest = FRESH_FOR.min(since.to_std().unwrap_or_default());
+            let found = seats.iter().enumerate().find(|(_, seat)| {
+                seat.key.as_deref() == Some(request.key.as_str())
+                    && seat.age(started).is_some_and(|age| age < newest)
+                    && seat.reading().is_some()
+            });
+            let Some((index, seat)) = found else { continue };
+            let reading = seat.reading()?;
+            let bounds = Bounds::default();
+            let terms = Terms {
+                provider: Provider::named(provider)?,
+                rule,
+                bounds: &bounds,
+                max_age: HELD_FOR,
+                now,
+            };
+            let only = Some(request.selector.as_str());
+            let decided_again = || {
+                let mut lanes: Vec<_> = seats.iter().map(|s| s.lane(HELD_FOR, started)).collect();
+                for (other, lane) in lanes.iter_mut().enumerate() {
+                    lane.listed = other == index;
+                }
+                matches!(
+                    decide::decide_before_expiry(&terms, &lanes[index], only),
+                    Some(Ok(_))
+                ) || decide::decide_for_work(&terms, &lanes, &BTreeSet::new(), only).is_ok()
+            };
+            if !decide::may_repeat(reading, &request.selector, decided_again, now) {
+                continue;
+            }
+            let listed = reading.resets().iter().any(|r| r.id == request.selector);
+            let remaining = if listed {
+                left_after(seat)
+            } else {
+                reading.count()
+            };
+            let what = OrderedUse::Repeat {
+                request_id: request.request_id.clone(),
+            };
+            let result = self
+                .send(
+                    provider,
+                    seat,
+                    what,
+                    SavedResetUse::BeforeExpiry,
+                    false,
+                    started,
+                )
+                .await;
+            self.log_use(
+                provider,
+                seat,
+                "asked for before, without an answer",
+                &result,
+            );
+            if let (OrderResult::Used { request_id, .. }, Some(why), false) =
+                (&result, request.why, request.by_hand)
+            {
+                self.saved_resets.announce(AutomaticUse {
+                    provider: provider.to_owned(),
+                    credential_ref: seat.credential_ref().map(str::to_owned),
+                    request_id: request_id.clone(),
+                    why,
+                    remaining,
+                });
+            }
+            return Some((seat, result));
+        }
+        None
+    }
+
+    /// Use the reset that ends first of those that would end unused.
+    async fn use_before_expiry<'a>(
+        &self,
+        provider: &str,
+        rule: Rule,
+        seats: &'a [Seat],
+        journal: &ResetCoordinator,
+    ) -> Option<(&'a Seat, OrderResult)> {
+        let started = scheduler_now();
+        let now = Utc::now();
+        let bounds = bounds(journal, provider, seats, now)?;
+        let terms = Terms {
+            provider: Provider::named(provider)?,
+            rule,
+            bounds: &bounds,
+            max_age: FRESH_FOR,
+            now,
+        };
+        let mut chosen: Option<(&Seat, super::HeldReset)> = None;
+        for seat in seats {
+            let lane = seat.lane(FRESH_FOR, started);
+            let decided = decide::decide_before_expiry(&terms, &lane, None);
+            if let Some(key) = seat.key.as_deref() {
+                let withheld = decided.as_ref().and_then(|d| d.as_ref().err());
+                let line = withheld.map(|refusal| {
+                    format!(
+                        "{provider} reset withheld for account_id={key} reason={}: a saved reset \
+                         that ends soon is not used yet",
+                        refusal.reason.as_str()
+                    )
+                });
+                journal.announce_withheld(key, line.as_deref());
+            }
+            if let Some(Ok(reset)) = decided {
+                if chosen
+                    .as_ref()
+                    .is_none_or(|(_, first)| reset.ends_at < first.ends_at)
+                {
+                    chosen = Some((seat, reset));
+                }
+            }
+        }
+        let (seat, reset) = chosen?;
+        let what = OrderedUse::New {
+            reset,
+            why: Why::BeforeExpiry,
+        };
+        let result = self
+            .send(
+                provider,
+                seat,
+                what,
+                SavedResetUse::BeforeExpiry,
+                false,
+                started,
+            )
+            .await;
+        self.log_use(provider, seat, "before it expires", &result);
+        if let OrderResult::Used { request_id, .. } = &result {
+            self.saved_resets.announce(AutomaticUse {
+                provider: provider.to_owned(),
+                credential_ref: seat.credential_ref().map(str::to_owned),
+                request_id: request_id.clone(),
+                why: Why::BeforeExpiry,
+                remaining: left_after(seat),
+            });
+        }
+        Some((seat, result))
+    }
+
+    /// One line per use. The provider's own text isn't in the result, so it
+    /// can't get into the log.
+    fn log_use(&self, provider: &str, seat: &Seat, why: &str, result: &OrderResult) {
+        let outcome = match result {
+            OrderResult::HeldBack(_) => return,
+            OrderResult::NotPermitted => "not sent, the settings or the time changed",
+            OrderResult::Failed => "not sent, the sign-in or the journal can't be used",
+            OrderResult::Used { .. } => "used",
+            OrderResult::Declined { .. } => "declined, nothing was used",
+            OrderResult::InDoubt => "no clear answer, the same request goes out again",
+        };
+        eprintln!(
+            "{LOG_TAG} {provider} ({}): saved reset {why}: {outcome}",
+            seat.handle.stable_id()
+        );
+    }
+}
+
+/// What the journal holds back for these accounts, or `None` when it can't be
+/// read, and then nothing may be used.
+fn bounds(
+    journal: &ResetCoordinator,
+    provider: &str,
+    seats: &[Seat],
+    now: chrono::DateTime<Utc>,
+) -> Option<Bounds> {
+    let keys = seats.iter().filter_map(|seat| seat.key.as_deref());
+    journal.automatic_bounds(provider, keys, now).ok()
+}
+
+/// How many saved resets the account has after one more use.
+fn left_after(seat: &Seat) -> Option<u32> {
+    seat.reading()?.count()?.checked_sub(1)
+}

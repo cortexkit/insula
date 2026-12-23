@@ -1131,7 +1131,13 @@ pub struct AnthropicProvider {
     /// Accounts an automatic request was sent for, until the scheduler takes
     /// them; see [`UsageProvider::take_redeemed_accounts`].
     redeemed: Arc<Mutex<Vec<String>>>,
+    /// Uses by the older setting, until the registry takes them.
+    automatic_uses: Arc<Mutex<Vec<crate::saved_resets::AutomaticUse>>>,
 }
+
+/// The shared rule's side of Claude: sending a use that it decided.
+#[path = "anthropic_automatic.rs"]
+mod automatic;
 
 impl AnthropicProvider {
     /// A provider whose every Anthropic endpoint is under `base_url` (a local
@@ -1237,6 +1243,7 @@ impl AnthropicProvider {
             auto_uses: Arc::default(),
             auto_use_backoff: Arc::default(),
             redeemed: Arc::default(),
+            automatic_uses: Arc::default(),
         }
     }
 
@@ -1568,12 +1575,13 @@ impl AnthropicProvider {
         account_id: Option<&str>,
         held: Option<&crate::claude_resets::HeldResets>,
         usage: &Usage,
+        count: Option<u32>,
     ) {
         let policy = self.config.claude();
         let (true, Some(account_id), Some(held)) = (policy.is_enabled(), account_id, held) else {
             return;
         };
-        let limit_secs = policy.auto_use_resets;
+        let limit_secs = policy.older_limit_secs();
         let now = chrono::Utc::now();
         let Some(choice) = crate::claude_resets::auto_use(account_id, held, usage, limit_secs, now)
         else {
@@ -1593,14 +1601,15 @@ impl AnthropicProvider {
         let (held, usage) = (held.clone(), usage.clone());
         let task = tokio::spawn(async move {
             provider
-                .run_auto_use(&handle, &account, choice, &held, &usage)
+                .run_auto_use(&handle, &account, choice, &held, &usage, count)
                 .await;
         });
         started.insert(account_id.to_string(), task);
     }
 
     /// Send the chosen use, or log why it is withheld when that changed.
-    /// `held` and `usage` are the reading that it was chosen from.
+    /// `held` and `usage` are the reading that it was chosen from, and `count` is
+    /// how many resets it published.
     async fn run_auto_use(
         &self,
         handle: &CredentialHandle,
@@ -1608,8 +1617,11 @@ impl AnthropicProvider {
         choice: crate::claude_resets::AutoUse,
         held: &crate::claude_resets::HeldResets,
         usage: &Usage,
+        count: Option<u32>,
     ) {
-        use crate::codex_resets::{ClaudeSpendFence, SavedResetError, SPEND_BOUND_SECS};
+        use crate::codex_resets::{
+            ClaudeSpendFence, ConsumeOutcome, SavedResetError, SPEND_BOUND_SECS,
+        };
         let handle_id = handle.stable_id();
         let what = format!(
             "the {} saved reset ending {}",
@@ -1651,11 +1663,12 @@ impl AnthropicProvider {
         }
         // With the setting and the time as they are at each call.
         let may_repeat = |grant_id: &str| {
-            let limit_secs = self.config.claude().auto_use_resets;
+            let limit_secs = self.config.claude().older_limit_secs();
             crate::claude_resets::may_repeat(held, grant_id, usage, limit_secs, chrono::Utc::now())
         };
         let chosen_grant = choice.grant_id.clone();
         let mut repeated_grant = None;
+        let mut repeats_own_use = false;
         let fence =
             coordinator.claude_spend_fence(account_id, &choice.request_id, &chosen_grant, now);
         let (request_id, grant, action) = match fence {
@@ -1672,6 +1685,7 @@ impl AnthropicProvider {
                 }
                 let same_use =
                     crate::claude_resets::request_number(&choice.request_id, &request_id).is_some();
+                repeats_own_use = same_use;
                 let action = if same_use {
                     "automatic use of"
                 } else {
@@ -1695,7 +1709,7 @@ impl AnthropicProvider {
                 // or refused in that time must stop this use. The coordinator
                 // asks once more when it holds the journal lock.
                 let permitted = || {
-                    let limit_secs = self.config.claude().auto_use_resets;
+                    let limit_secs = self.config.claude().older_limit_secs();
                     let now = chrono::Utc::now();
                     crate::claude_resets::qualifies(held, &chosen_grant, usage, limit_secs, now)
                         && repeated_grant.as_deref().is_none_or(may_repeat)
@@ -1742,6 +1756,25 @@ impl AnthropicProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(account_id.to_string());
+        // To a first request, `already_redeemed` says that something else used
+        // the reset. A manual request that was only repeated here isn't insula's.
+        let own_use = match spent.result {
+            Ok((ConsumeOutcome::Reset, _)) => repeated_grant.is_none() || repeats_own_use,
+            Ok((ConsumeOutcome::AlreadyRedeemed, _)) => repeats_own_use,
+            _ => false,
+        };
+        if own_use {
+            self.automatic_uses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(crate::saved_resets::AutomaticUse {
+                    provider: PROVIDER_NAME.to_string(),
+                    credential_ref: handle.vault_credential_id().map(str::to_string),
+                    request_id: request_id.clone(),
+                    why: crate::saved_resets::Why::BeforeExpiry,
+                    remaining: count.and_then(|count| count.checked_sub(1)),
+                });
+        }
         let outcome = match spent.result {
             Ok((outcome, _)) => outcome.as_code(),
             Err(error) => {
@@ -1845,7 +1878,6 @@ impl AnthropicProvider {
                 ))
             }
         }
-        let handle_id = handle.stable_id();
         if !has_grant {
             match coordinator.has_pending_saved_reset_for(PROVIDER_NAME, account_id) {
                 Ok(true) => {}
@@ -1862,10 +1894,22 @@ impl AnthropicProvider {
                 }
             }
         }
+        self.read_spend_sign_in(handle, account_id)
+            .await
+            .map_err(SavedResetResult::before_post)
+    }
+
+    /// Read the sign-in and the organization that a use of `account_id`'s saved
+    /// reset is sent with.
+    async fn read_spend_sign_in(
+        &self,
+        handle: &CredentialHandle,
+        account_id: &str,
+    ) -> Result<PreparedSpend, crate::codex_resets::SavedResetError> {
+        use crate::codex_resets::SavedResetError;
+        let handle_id = handle.stable_id();
         let (Some(source), true) = (self.credential_source.as_ref(), handle.is_vault()) else {
-            return Err(SavedResetResult::before_post(
-                SavedResetError::UnknownAccount,
-            ));
+            return Err(SavedResetError::UnknownAccount);
         };
         let mut credential = match crate::credential_source::get_vault_credential(
             source,
@@ -1876,23 +1920,21 @@ impl AnthropicProvider {
         {
             Ok(credential) => credential,
             Err(_) => {
-                return Err(SavedResetResult::before_post(
-                    SavedResetError::ProviderUnavailable("credential unavailable".into()),
+                return Err(SavedResetError::ProviderUnavailable(
+                    "credential unavailable".into(),
                 ))
             }
         };
         // A credential can rotate after the poll that held these grants. Never
         // spend through a replacement identity using the old account's grant.
         if canonical_account_id(credential.account_id.clone()).as_deref() != Some(account_id) {
-            return Err(SavedResetResult::before_post(
-                SavedResetError::UnknownAccount,
-            ));
+            return Err(SavedResetError::UnknownAccount);
         }
         let record_version = credential.record_version;
         let Ok(bearer) = crate::credential_source::take_utf8_payload(&mut credential.payload)
         else {
-            return Err(SavedResetResult::before_post(
-                SavedResetError::ProviderUnavailable("credential unreadable".into()),
+            return Err(SavedResetError::ProviderUnavailable(
+                "credential unreadable".into(),
             ));
         };
         let organization = match organization_in_account(account_id) {
@@ -1906,9 +1948,9 @@ impl AnthropicProvider {
                 organization,
                 record_version,
             }),
-            Err(reason) => Err(SavedResetResult::before_post(
-                SavedResetError::ProviderUnavailable(format!("organization unavailable: {reason}")),
-            )),
+            Err(reason) => Err(SavedResetError::ProviderUnavailable(format!(
+                "organization unavailable: {reason}"
+            ))),
         }
     }
 
@@ -1957,12 +1999,14 @@ impl AnthropicProvider {
         match result {
             Ok((usage, overage, resets, shape, _)) => {
                 self.settle_shape(handle_id, shape);
+                let reading = crate::saved_resets::LimitReading::claude(&usage, None);
                 success_attempt(
                     Some(AccountObservation::new(None, None)),
                     "oauth",
                     usage,
                     self.settle_overage(handle_id, overage),
                 )
+                .with_limit_reading(reading)
                 .with_saved_resets(self.settle_resets(handle_id, resets))
             }
             Err(error) => FetchAttempt::failure(None, None, error).with_rate_limited(rate_limited),
@@ -2022,14 +2066,24 @@ impl AnthropicProvider {
         }
         match result {
             Ok((usage, overage, resets, shape, held)) => {
+                let count = resets
+                    .as_ref()
+                    .ok()
+                    .and_then(|resets| resets.as_ref())
+                    .map(|resets| resets.available_count);
                 self.settle_shape(handle_id, shape);
                 let account_id = observed
                     .as_ref()
                     .and_then(|observed| observed.account_id.as_deref());
-                self.start_auto_use(handle, account_id, held.as_ref(), &usage);
+                self.start_auto_use(handle, account_id, held.as_ref(), &usage, count);
+                let inventory = account_id
+                    .zip(held.as_ref())
+                    .map(|(account, held)| held.inventory(account, count, chrono::Utc::now()));
+                let reading = crate::saved_resets::LimitReading::claude(&usage, inventory);
                 self.hold_grants(handle_id, observed.as_ref(), held);
                 let pool = self.settle_overage(handle_id, overage);
                 let mut attempt = success_attempt(observed, "vault", usage, pool)
+                    .with_limit_reading(reading)
                     .with_account_info(account_info)
                     .with_saved_resets(self.settle_resets(handle_id, resets));
                 self.subscription
@@ -2046,6 +2100,26 @@ impl AnthropicProvider {
 impl UsageProvider for AnthropicProvider {
     fn name(&self) -> &str {
         PROVIDER_NAME
+    }
+
+    fn reset_journal(&self) -> Option<Arc<crate::codex_resets::ResetCoordinator>> {
+        self.reset_coordinator().ok().cloned()
+    }
+
+    async fn send_saved_reset(
+        &self,
+        order: crate::saved_resets::SavedResetOrder,
+    ) -> crate::saved_resets::OrderResult {
+        self.send_order(order).await
+    }
+
+    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
+        std::mem::take(
+            &mut *self
+                .automatic_uses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn take_redeemed_accounts(&self) -> Vec<String> {
