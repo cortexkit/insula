@@ -484,3 +484,39 @@ async fn watch_revoked_enrollment_confirms_not_found_without_a_retry_loop() {
     assert_eq!(stub.client.vault_list_watch(), "refused");
     assert_eq!(stub.opens.load(Ordering::Relaxed), 2);
 }
+
+/// A start with only a hand-made permission in force left a restarted module
+/// without its accounts for a minute, although the daemon recognised it after a
+/// second. The stub's list never carries the declared categories.
+#[tokio::test]
+async fn watch_asks_again_soon_while_the_module_is_not_recognised() {
+    let mut stub = Stub::new(Opening::Notice).await;
+    stub.client.recognition = Some(Mutex::default());
+    let reads = |stub: &Stub| stub.reads.load(Ordering::Relaxed);
+
+    assert_eq!(stub.turn().await.unwrap(), Err(VaultGetError::NotFound));
+    assert!(stub.turn().await.is_none(), "not on every scheduler turn");
+    assert_eq!(reads(&stub), 1);
+
+    // The scheduler is woken by itself, and the list is then due.
+    let woken = async {
+        loop {
+            stub.client.scoped_changed().await;
+            if let Some(result) = stub.turn().await {
+                return result;
+            }
+        }
+    };
+    let result = tokio::time::timeout(RECOGNITION_RETRY * 3, woken).await;
+    assert_eq!(result.unwrap(), Err(VaultGetError::NotFound));
+    assert_eq!(reads(&stub), 2);
+
+    // Nobody recognised it within the grace: the short list counts.
+    let long_ago = Instant::now() - RECOGNITION_GRACE;
+    stub.client.recognition = Some(Mutex::new(Recognition {
+        first_list: Some(long_ago),
+        in_force: false,
+    }));
+    stub.minute().await;
+    assert!(stub.turn().await.unwrap().is_ok());
+}

@@ -338,7 +338,19 @@ impl InventoryWatch {
                     0
                 },
             );
-            if self.next_attempt.is_none() {
+            if client.recognition_pending(now) {
+                // The daemon recognises a module a second or two after its start,
+                // and the ordinary backoff would leave it without its accounts
+                // for a minute.
+                self.failures = 0;
+                self.next_attempt = Some(now + RECOGNITION_RETRY);
+                self.last_read = now.checked_sub(POLL_INTERVAL - RECOGNITION_RETRY);
+                let state = Arc::clone(&client.state);
+                tokio::spawn(async move {
+                    tokio::time::sleep(RECOGNITION_RETRY).await;
+                    state.watch_changed.notify_one();
+                });
+            } else if self.next_attempt.is_none() {
                 self.retry_later();
             }
         }

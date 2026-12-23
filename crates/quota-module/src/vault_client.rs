@@ -1062,7 +1062,18 @@ struct Recognition {
     in_force: bool,
 }
 
+/// How soon a list is asked for again while the module isn't recognised yet.
+const RECOGNITION_RETRY: Duration = Duration::from_secs(2);
+
 impl Recognition {
+    /// Whether the permissions may still come into force within the grace.
+    fn pending(&self, now: Instant) -> bool {
+        !self.in_force
+            && self
+                .first_list
+                .is_some_and(|first| now.saturating_duration_since(first) < RECOGNITION_GRACE)
+    }
+
     fn admits(&mut self, tuples: &[ScopedGrant], now: Instant) -> bool {
         self.in_force = self.in_force
             || DECLARED_CATEGORIES.iter().all(|category| {
@@ -2149,18 +2160,34 @@ impl VaultClient {
             .call(body)
             .await
             .map_err(ClientFailure::vault_error)?;
-        let result = decode_list_scoped_response(&frame.body)?;
-        let admitted = self.recognition.as_ref().is_none_or(|recognition| {
-            recognition
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .admits(&result.grant_tuples, Instant::now())
-        });
+        let result = decode_list_scoped_response(&frame.body);
+        let Some(recognition) = &self.recognition else {
+            return result;
+        };
+        // A refusal has no permissions at all, and starts the grace as well.
+        let tuples = match &result {
+            Ok(list) => list.grant_tuples.as_slice(),
+            Err(VaultGetError::NotFound) => &[],
+            Err(_) => return result,
+        };
+        let admitted = recognition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admits(tuples, Instant::now());
         if admitted {
-            Ok(result)
+            result
         } else {
             Err(VaultGetError::NotFound)
         }
+    }
+
+    fn recognition_pending(&self, now: Instant) -> bool {
+        self.recognition.as_ref().is_some_and(|recognition| {
+            recognition
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending(now)
+        })
     }
 
     /// Fetch a scoped credential using only the caller's principal.
