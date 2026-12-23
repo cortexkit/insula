@@ -37,8 +37,9 @@ person, and it still answers a repeated request without a new reset. A missing
 or empty journal is what's unsafe, because an older version can then take over
 an old journal from an earlier location, with a reset that never finished.
 
-Before you go back to a version without `claude.auto_use_resets`, remove that
-setting from the managed settings. An older version refuses settings with a key
+Before you go back to a version without `codex.saved_resets`,
+`claude.saved_resets` and `saved_resets`, or without `claude.auto_use_resets`,
+remove those settings from the managed settings. An older version refuses settings with a key
 that it does not know, and then uses its defaults.
 
 ## Verify
@@ -114,7 +115,38 @@ A missing file applies defaults, and a file that cannot be read or parsed
 disarms automatic resets while keeping other last good values. `health.check`
 reports the effective policy, source, last successful apply, and any current
 settings error under `quotaConfig`.
-Example Codex configuration:
+
+When insula uses saved resets by itself is one choice per provider:
+
+```jsonc
+{
+  // "by_hand", "before_expiry" or "when_work_stops" (which includes the second)
+  "codex": { "saved_resets": "when_work_stops" },
+  "claude": { "saved_resets": "before_expiry" },
+  // Only in the file, in seconds, for both providers. These are the defaults.
+  "saved_resets": {
+    // Use a reset that ends within this time if part of its limit is used.
+    "before_expiry_secs": 7200,
+    // Use a reset that ends within this time if the account is at its limit.
+    "at_limit_before_expiry_secs": 172800,
+    // Don't use one for a limit that comes back sooner than this.
+    "min_wait_secs": 10800
+  }
+}
+```
+
+The [consumer contract](consumer-contract.md#saved-resets-one-rule-for-chatgpt-and-claude)
+has the whole rule. For ChatGPT, only OpenAI's own `limit_reached` puts an
+account at its limit. A window at 100% without it doesn't count, and without AI
+Model Routing such an account can stay like that until OpenAI refuses a request.
+
+An unknown value, or a time that isn't a whole number of seconds, switches
+automatic use off for that provider and is reported as a settings error. Once
+`saved_resets` is set for a provider, whatever its value, the older settings
+below have no effect for it, and the log says so once. While it is absent, they
+work exactly as they always did.
+
+The older Codex settings:
 
 ```jsonc
 {
@@ -140,7 +172,7 @@ original scheduled reset. An invalid value (anything other than a nonnegative
 integer) disables the exception and is reported as a config error without
 changing `auto_use_resets`.
 
-Claude saved resets have a setting of their own:
+The older Claude setting:
 
 ```jsonc
 {

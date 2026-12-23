@@ -7,7 +7,7 @@ Usage Limits shows how much of each AI plan you have used, when each limit reset
 - **Reads limits.** For plans such as Claude, ChatGPT, Antigravity, Cursor, Grok or Kimi: how much of the 5-hour, weekly or monthly limit is used, and when it resets.
 - **Reads balances.** For prepaid services such as OpenRouter, DeepSeek or the Claude Console: how much credit is left and when it expires.
 - **Handles several accounts of one provider.** Each account has its own row.
-- **Counts saved resets.** ChatGPT and Claude sometimes give an account resets to use later. Usage Limits shows how many there are, and uses one when you ask for it.
+- **Counts saved resets.** ChatGPT and Claude sometimes give an account resets to use later. Usage Limits shows how many there are. It uses one when you ask for it, or by itself if you allow that in the settings.
 
 Modules and apps that use it:
 
@@ -21,6 +21,7 @@ It uses:
 - **Credential Vault** for your sign-ins and API keys.
 - **Model Runner** and the sign-in plugins pass on the quota figures that come with model answers, so it has to ask the providers less often.
 - **Message Bus** tells the other modules when a figure changes.
+- **Alfonso** shows you a notice each time a saved reset was used by itself.
 
 ## How to use it
 
@@ -41,6 +42,8 @@ ck quota
 
 **Use a saved reset.** Open the account's limits in the phone app and choose to use a reset. The desktop app can do the same in its signed release. A saved reset can't be undone. After one, the same account can't use another for 30 minutes.
 
+**Let saved resets be used by themselves.** Choose for ChatGPT and for Claude when that may happen. With **Before it expires**, a reset is used only when it would end unused. With **When work would stop, and before it expires**, one is also used when something wants to run and every account of the provider is at its limit for three hours or longer. While any account of the provider still has room, or can't be read, nothing is used. You get a notice about each one: which account, why, and how many are left.
+
 ## Features
 
 - **Many providers.** The [provider list](https://github.com/cortexkit/insula/blob/master/docs/provider-matrix.md) names each one, what is read, and how.
@@ -53,7 +56,7 @@ ck quota
 - **What it can reach.** It connects to the providers you have an account with, and sends each sign-in or key only to the provider it belongs to. A LiteLLM or other proxy gets a key only at the address you set.
 - **What it reads on your computer.** The sign-ins the vault allows it, some environment variables, and the sign-in or usage files of a few apps, such as Codex, OpenCode, Cursor and the JetBrains IDEs. It doesn't read your browser.
 - **What it stores.** One file, which records saved resets so that none is used twice: `redemptions.json` in `~/.local/state/cortexkit/insula/` on macOS and Linux, and in `%LOCALAPPDATA%\cortexkit\insula\` on Windows. Limits are kept in memory only. It never writes a sign-in or key to disk.
-- **What it changes.** It can use a saved reset, only when you ask for it or switch that on in the settings. When a provider rejects a sign-in, it tells the vault, which then asks you to sign in again.
+- **What it changes.** It can use a saved reset, only when you ask for it or switch that on in the settings. AI Model Routing can ask for one when work would stop, but Usage Limits checks the rule itself. No other module, and no phone or app, can ask for that. When a provider rejects a sign-in, it tells the vault, which then asks you to sign in again.
 - **What others can see.** Every module on your computer can read the limits, with the account's email and plan. Change notices on the message bus carry no email.
 - **Known limits.**
   - When a provider refuses a request, up to 200 characters of its answer are shown as the reason. Known key formats are removed from it.
@@ -64,9 +67,39 @@ ck quota
 
 Change them on the **Usage Limits** page in Settings in Alfonso Desktop. A change applies at once, without a restart. If the settings can't be read, automatic resets are off.
 
+### `/codex/saved_resets`
+
+When Usage Limits uses a saved ChatGPT reset by itself:
+
+- **Only by hand** (`by_hand`): never.
+- **Before it expires** (`before_expiry`): when the account is at its limit and the reset ends within two days, or when the reset ends within two hours and part of the weekly limit is used. The reset isn't used if the limit comes back within three hours anyway.
+- **When work would stop, and before it expires** (`when_work_stops`): also when every ChatGPT account is at its limit and the first of them comes back only in three hours or more. The account that would come back last gets the reset, and the reset that ends first is used.
+
+At most one reset is used in 10 minutes, and one per account in 30 minutes. An account counts as at its limit only when OpenAI says so. At 100% without that word it doesn't. Without AI Model Routing an account can stay like that until OpenAI refuses a request.
+
+Once this is set, `/codex/auto_use_resets` and `/codex/redeem_on_account_wall_min_reset_secs` have no effect, and the page shows OpenAI's own percent. Default: not set, and those two settings work as before.
+
+### `/claude/saved_resets`
+
+The same choice for Claude, with the same rules. A Claude reset must also bring back the limit that is reached: a weekly or a full reset for the week, a full one for the week and the five hours together, and a session reset for the five hours alone. Claude must say that the reset can be used now.
+
+Once this is set, `/claude/auto_use_resets` has no effect. Default: not set, and that setting works as before.
+
+### `/saved_resets/before_expiry_secs`
+
+Only in the settings file. A saved reset that ends within this many seconds is used if part of its limit is used. Default: `7200` (two hours).
+
+### `/saved_resets/at_limit_before_expiry_secs`
+
+Only in the settings file. A saved reset that ends within this many seconds is used as soon as the account is at its limit. Default: `172800` (two days).
+
+### `/saved_resets/min_wait_secs`
+
+Only in the settings file. No saved reset is used for a limit that comes back sooner than this many seconds. Default: `10800` (three hours).
+
 ### `/codex/auto_use_resets`
 
-Lets Usage Limits use a saved ChatGPT reset by itself. The value is a number of seconds, from `0` to `2592000` (30 days). With a value above 0, a reset is used in two cases:
+An older setting. It has no effect once `/codex/saved_resets` is set. Lets Usage Limits use a saved ChatGPT reset by itself. The value is a number of seconds, from `0` to `2592000` (30 days). With a value above 0, a reset is used in two cases:
 
 - It would expire within that time, and some of the limit is used.
 - Every ChatGPT account has reached its limit. Then the account whose limit would come back last gets the reset.
@@ -75,11 +108,11 @@ At most one reset is used in 10 minutes. Default: `0`, which never uses one.
 
 ### `/codex/redeem_on_account_wall_min_reset_secs`
 
-Lets an account that has reached its limit use a saved reset even though another account still has room, if its own limit comes back only after at least this many seconds. It works only when `/codex/auto_use_resets` is above 0. Default: `0`, which is off.
+An older setting. It has no effect once `/codex/saved_resets` is set. Lets an account that has reached its limit use a saved reset even though another account still has room, if its own limit comes back only after at least this many seconds. It works only when `/codex/auto_use_resets` is above 0. Default: `0`, which is off.
 
 ### `/claude/auto_use_resets`
 
-Lets Usage Limits use a saved Claude reset by itself shortly before it ends. The value is a number of seconds, from `0` to `2592000` (30 days). A reset is used when it ends within that time, Claude says that it can be used now, and some of the limit it restores is used. The account doesn't have to be at its limit.
+An older setting. It has no effect once `/claude/saved_resets` is set. Lets Usage Limits use a saved Claude reset by itself shortly before it ends. The value is a number of seconds, from `0` to `2592000` (30 days). A reset is used when it ends within that time, Claude says that it can be used now, and some of the limit it restores is used. The account doesn't have to be at its limit.
 
 Claude is sometimes read only every 15 minutes, so set at least `3600` (one hour). `7200` is a good value. A larger one uses resets earlier, not better. Default: `0`, which never uses one.
 
@@ -110,4 +143,4 @@ Common problems:
 - **An account shows "sign in again" or a rejected sign-in.** The provider no longer accepts it. Run `ck auth login`, pick the provider, and use the same id with `--replace`. For a browser session, sign in to the website again and store the new session.
 - **A reading is marked as old.** The provider couldn't be reached or asked for a pause. It is tried again by itself, usually within five minutes. After Claude has asked for a pause, it can take 30 minutes or longer.
 - **A limit is missing although the plan has one.** The provider didn't report it. For Kimi, for example, the monthly limit is sometimes left out. A missing limit means "unknown".
-- **A ChatGPT account shows 0% although it has been used.** This is normal with automatic resets switched on. As long as the account holds a saved reset, it counts as unused until it's almost at its limit, because the reset would fill it up again. Switch automatic resets off to see the provider's own figure.
+- **A ChatGPT account shows 0% although it has been used.** This is normal while `/codex/auto_use_resets` is above 0. As long as the account holds a saved reset, it counts as unused until it's almost at its limit, because the reset would fill it up again. Set `/codex/saved_resets`, or switch automatic resets off, to see the provider's own figure.

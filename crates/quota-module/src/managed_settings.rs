@@ -3,6 +3,10 @@
 use std::{collections::BTreeSet, sync::OnceLock, time::Duration};
 
 use quota_core::config::{LiveQuotaConfig, QuotaConfig};
+use quota_core::saved_resets::settings::{
+    AT_LIMIT_BEFORE_EXPIRY_SECS, BEFORE_EXPIRY_SECS, MIN_WAIT_SECS,
+};
+use quota_core::saved_resets::SavedResetUse;
 use serde::Serialize;
 use serde_json::{json, Value};
 use subc_config::{
@@ -41,23 +45,66 @@ fn object(title: &str, description: &str, properties: Value) -> Value {
     })
 }
 
+/// `saved_resets` of one provider. It has no default: while it's absent, the
+/// provider's older settings keep their effect.
+fn saved_resets(provider: &str) -> Value {
+    let choices: Vec<_> = SavedResetUse::ALL
+        .iter()
+        .map(|choice| json!({"const": choice.as_str(), "title": choice.title()}))
+        .collect();
+    leaf(
+        json!({"type": "string", "oneOf": choices}),
+        "Use saved resets",
+        &format!(
+            "When Usage Limits uses one of {provider}'s saved resets by itself. Once this is set, the older settings below have no effect."
+        ),
+    )
+}
+
 pub(super) fn schema_document() -> Value {
     let seconds = || json!({"type":"integer", "minimum":0, "default":0});
     let string = || json!({"type":"string"});
+    // Without a declared default: the code has them, and a review of any other
+    // change then doesn't list three settings that nobody wrote.
+    let time = |title: &str, what: &str, default: u64| {
+        let shape = json!({"type":"integer", "minimum":0});
+        leaf(
+            shape,
+            title,
+            &format!("{what} In seconds; {default} if it isn't set."),
+        )
+    };
+    let mut times = object(
+        "Saved resets",
+        "Times for the use of saved resets",
+        json!({
+            "before_expiry_secs": time("Last chance before a reset ends",
+                "A saved reset that ends within this time is used if part of its limit is used.", BEFORE_EXPIRY_SECS),
+            "at_limit_before_expiry_secs": time("A reset that ends soon, at the limit",
+                "A saved reset that ends within this time is used as soon as the account is at its limit.", AT_LIMIT_BEFORE_EXPIRY_SECS),
+            "min_wait_secs": time("Shortest wait worth a reset",
+                "No saved reset is used for a limit that comes back sooner than this.", MIN_WAIT_SECS),
+        }),
+    );
+    // Only the settings file changes these; the page doesn't show them.
+    times["x-ck-hidden"] = json!(true);
     let mut root = object(
         "Usage Limits",
         "Settings for provider usage and limits",
         json!({
             "codex": object("Codex", "Codex saved reset policy", json!({
+                "saved_resets": saved_resets("ChatGPT"),
                 "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
                     "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit."),
                 "redeem_on_account_wall_min_reset_secs": leaf(seconds(), "Use a reset on a limited account",
                     "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled."),
             })),
             "claude": object("Claude", "Claude saved reset policy", json!({
+                "saved_resets": saved_resets("Claude"),
                 "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
                     "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets."),
             })),
+            "saved_resets": times,
             "muse": object("Meta Muse", "Meta team selection", json!({
                 "team_id": leaf(string(), "Team ID", "Select a team only when more than one Meta team matches."),
             })),
@@ -98,6 +145,12 @@ impl Invalid {
             | "/codex/auto_use_resets"
             | "/codex/redeem_on_account_wall_min_reset_secs"
             | "/claude/auto_use_resets"
+            | "/codex/saved_resets"
+            | "/claude/saved_resets"
+            | "/saved_resets"
+            | "/saved_resets/before_expiry_secs"
+            | "/saved_resets/at_limit_before_expiry_secs"
+            | "/saved_resets/min_wait_secs"
             | "/muse/team_id"
             | "/litellm/base_url" => format!("{}: {}", self.path, self.reason),
             _ => self.reason.to_owned(),

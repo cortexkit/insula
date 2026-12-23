@@ -335,7 +335,7 @@ the workspace was one row may have used any seat's sign-in, so it holds every
 seat of that workspace for its 30 minutes, and a seat's spend holds the one-row
 form the same way.
 
-The operation works even with `codex.auto_use_resets = 0`. Automation can defer
+The operation works whatever the settings say about automatic use. Automation can defer
 when another Codex account still has capacity, and it spaces new redemptions
 across Codex accounts by at least ten minutes. Manual intent bypasses those
 automatic rules, **not** the account bound or journal. Its reservation still
@@ -415,6 +415,64 @@ success shape before `redeemed_at`; current success replies always carry the fie
 Rows split per person, the one-row form, and the seat spend, replay,
 `person_required` and `unknown_account` replies are pinned in
 `test-vectors/quota-wire-v4/`.
+
+### `usage.request_saved_reset`: routing asks, insula decides
+
+This **Mutate** operation is for AI Model Routing only: a route whose principal the
+daemon attests as `reserved:striatum`. Every other caller gets `forbidden` before
+its parameters are read. It isn't offered to phones or apps.
+
+```json
+{"method":"usage.request_saved_reset","params":{"provider":"claude","credential_refs":["oauth:anthropic","oauth:anthropic:second"],"model_window_ids":["seven_day_opus"]}}
+```
+
+- `provider`: `codex` or `claude`.
+- `credential_refs`: 1 to 64 vault ids, as in `credentialRef`: the accounts that the
+  waiting work may use. A reset is used only on one of these. The list says nothing
+  about the provider's other accounts; insula looks at all that it knows.
+- `model_window_ids`: 0 to 16 ids from `extraRateWindows`, the model limits that the
+  work counts against. Optional. An id that no listed account reports is ignored.
+
+Unknown members are ignored. A malformed request gets `invalid_request`.
+
+insula polls each account whose own poll is older than 60 seconds, waits 15 seconds
+at most, and decides by
+[its own rule](#saved-resets-one-rule-for-chatgpt-and-claude). The answer comes
+within 45 seconds:
+
+```json
+{"result":{"outcome":"used","provider":"claude","credential_ref":"oauth:anthropic:second","kind":"weekly","request_id":"auto-weekly-1798761600-1-0123456789abcdef","redeemed_at":"2026-12-23T14:55:55.037000000+00:00","remaining":0}}
+{"result":{"outcome":"none","reason":"comes_back_soon","retry_after_ms":5400000}}
+```
+
+`kind` is absent for `codex`, and `remaining` when it isn't known. After `used` the
+account's next reading opens it, not this answer.
+
+| `reason` | Meaning |
+|---|---|
+| `switched_off` | the setting isn't `when_work_stops`, or the settings can't be read |
+| `account_has_room` | an account of the provider isn't at its limit |
+| `reading_unknown` | an account couldn't be read, so it may have room |
+| `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
+| `reset_time_unknown` | a limit doesn't say when it comes back |
+| `no_fitting_reset` | no listed account has a saved reset that brings back all its used-up limits |
+| `recently_used` | one was used less than 10 minutes ago for this provider, or 30 minutes for this account; `retry_after_ms` says how long to wait |
+| `declined` | the provider didn't accept it; nothing was used |
+| `in_doubt` | the provider's answer didn't arrive; insula repeats the same request itself |
+| `failed` | something else; nothing was sent |
+
+Treat an unknown `reason` like `failed`, and an unknown `outcome` like `none`. A lost
+connection says nothing about a use. Ask again: the use goes on without the caller,
+and the journal prevents a second one. While a question runs, an identical one gets
+its answer. A different one for the same provider gets `recently_used` with 10
+seconds.
+
+Samples: `test-vectors/saved-reset-v1/`.
+
+**Proven by:** `only_routing_may_ask_for_a_saved_reset`,
+`the_answer_after_a_use_has_exactly_the_agreed_members`,
+`an_identical_question_gets_the_running_ones_answer_and_another_one_waits` and
+`committed_saved_reset_v1_vectors_match`.
 
 ## 4. Freshness
 
@@ -1297,6 +1355,13 @@ no headroom* and let the provider's own error prove refusal.
 
 #### `usedPercent` can be lower than what the provider reported
 
+Everything in this part belongs to the older settings `codex.auto_use_resets`,
+`codex.redeem_on_account_wall_min_reset_secs` and `claude.auto_use_resets`. Once
+`codex.saved_resets` is set, with any of its values, there is no relaxation:
+`usedPercent` is OpenAI's own figure and `rawUsedPercent` is absent.
+[The next part](#saved-resets-one-rule-for-chatgpt-and-claude) has the rule that
+then applies.
+
 Codex grants banked quota-reset credits (`savedResets`), and when
 `codex.auto_use_resets` is above zero this module may spend one. It spends one
 in exactly two cases:
@@ -1418,6 +1483,76 @@ is always what Claude reported.
 `the_number_of_a_request_after_not_limited_survives_a_restart`,
 `a_lost_reply_after_not_limited_repeats_the_newest_id`,
 `the_published_reading_is_the_same_with_the_setting_on_and_off`.
+
+<a id="saved-resets-one-rule-for-chatgpt-and-claude"></a>
+
+#### Saved resets: one rule for ChatGPT and Claude
+
+`codex.saved_resets` and `claude.saved_resets` say when insula uses a saved reset
+by itself: `by_hand` (never), `before_expiry`, or `when_work_stops`, which
+includes the second. The rule is the same for both providers. Every state that
+isn't clear ends in using nothing.
+
+**At its limit.** For ChatGPT only OpenAI's own `limit_reached` counts. A window
+at 100% without it isn't at its limit, whether OpenAI says `false` or nothing.
+Without AI Model Routing such an account can stay like that until OpenAI refuses a
+request. For Claude it's a window at 100%: the five hours, the week, or a model's
+week that the waiting work counts against.
+
+**Which reset fits.** It must bring back every limit that is reached. For ChatGPT a
+credit fits when the week is reached, and never for the five hours alone. For
+Claude:
+
+| At its limit | Kinds that fit |
+|---|---|
+| the five hours only | `session` |
+| the week only | `weekly`, `full` |
+| both | `full` |
+| a model's week only | `model_weekly` |
+
+Claude must say that the reset can be used now, and if it names a next reset, only
+that one is used. A reset in its last 60 seconds is not used.
+
+**When work would stop** (`when_work_stops`). Every account of the provider that
+insula knows must be at its limit, by insula's own poll of the last minute. An
+account that can't be read may have room. One whose sign-in the provider (HTTP
+401) or the vault rejected doesn't count. The first account to come back must be
+at least three hours away. The account that comes back last gets the reset, and on
+it the reset that ends first is used. AI Model Routing says when work waits, with
+[`usage.request_saved_reset`](#usagerequest_saved_reset-routing-asks-insula-decides).
+If it hasn't called insula in the first ten minutes after the start, insula
+applies the rule itself after its polls, until routing calls.
+
+**Before it expires** (`before_expiry` and `when_work_stops`), whatever the other
+accounts have:
+
+- the account is at its limit for three more hours or longer, and a fitting reset
+  ends within 48 hours;
+- a reset ends within 2 hours, and a limit that it brings back is at least 1% used.
+  For ChatGPT that is the week.
+
+**Bounds.** At most one use in 10 minutes per provider and in 30 minutes per
+account. Every request counts, also a manual one and one that used nothing. A
+person's own press isn't held back by the 10 minutes.
+
+**An answer that never arrives.** insula sends the same request again under the
+same id, after 1, 2, 4, 8, 16 and then every 30 minutes, also after a restart. It
+does so only if the reset is gone from the list, so that a repeat is harmless, or
+if insula would decide the same use again now. Meanwhile it starts no other use for
+that provider for 30 minutes.
+
+insula always names the reset that it uses (`credit_id`, `grant_id`). After a use it
+reads the account again at once. The person gets a notice from the module that keeps
+notices, never with an email address.
+
+**Proven by:** `only_a_reset_that_brings_back_every_limit_fits`,
+`an_account_with_room_that_is_not_listed_prevents_the_use`,
+`chatgpt_at_100_percent_without_openais_word_has_room`,
+`the_account_that_comes_back_last_uses_the_reset_that_ends_first`,
+`one_use_in_ten_minutes_per_provider_and_in_thirty_per_account`,
+`a_use_in_doubt_is_repeated_under_its_id_after_a_restart`,
+`once_routing_has_called_only_its_question_counts` and
+`the_zero_percent_relaxation_belongs_to_the_older_setting`.
 
 <a id="an-exhausted-window-may-carry-no-reset-at-all"></a>
 
@@ -3068,6 +3203,22 @@ is kept and completeness is computed against it. `vaultEnumerationFailure` is
 then non-null and `retainedVaultSnapshotAgeSecs` gives the retained listing's
 age. A consumer that prunes accounts can read both to judge how current the
 claim is.
+
+#### `savedResetUse` says when saved resets are used
+
+`usage.get` has a third member beside `result` and `completeProviders`:
+
+```json
+{"savedResetUse":{"codex":"by_hand","claude":"when_work_stops"}}
+```
+
+It says per provider when insula uses a saved reset by itself: `by_hand`,
+`before_expiry` or `when_work_stops`. An absent member or an unknown value means
+`by_hand`. While a provider's `saved_resets` isn't set, its older setting shows as
+`before_expiry` when it is on. Settings that can't be read show as `by_hand`. The
+answer `switched_off` to a question always wins over an older `savedResetUse`.
+
+**Proven by:** `usage_get_says_when_each_providers_resets_are_used`.
 
 <a id="telling-an-identity-transition-from-a-broken-handle"></a>
 
