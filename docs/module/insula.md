@@ -75,7 +75,7 @@ When Usage Limits uses a saved ChatGPT reset by itself:
 - **Before it expires** (`before_expiry`): when the account is at its limit and the reset ends within two days, or when the reset ends within two hours and part of the weekly limit is used. The reset isn't used if the limit comes back within three hours anyway.
 - **When work would stop, and before it expires** (`when_work_stops`): also when every ChatGPT account is at its limit and the first of them comes back only in three hours or more. The account that would come back last gets the reset, and the reset that ends first is used.
 
-At most one reset is used in 10 minutes, and one per account in 30 minutes. An account counts as at its limit only when OpenAI says so. At 100% without that word it doesn't. Without AI Model Routing an account can stay like that until OpenAI refuses a request.
+At most one reset is used in 10 minutes, and one per account in 30 minutes. An account counts as at its limit only when OpenAI says so. An account that shows 100% while OpenAI still accepts requests doesn't count. Without AI Model Routing an account can stay like that until OpenAI refuses a request.
 
 Once this is set, `/codex/auto_use_resets` and `/codex/redeem_on_account_wall_min_reset_secs` have no effect, and the page shows OpenAI's own percent. Default: not set, and those two settings work as before.
 

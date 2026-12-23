@@ -1545,6 +1545,12 @@ insula always names the reset that it uses (`credit_id`, `grant_id`). After a us
 reads the account again at once. The person gets a notice from the module that keeps
 notices, never with an email address.
 
+The log has one line per new use, with what it was decided on, because the poll
+afterwards replaces that reading: the reset's kind and end, the windows with their
+percent and return time, and the age of the oldest reading. For work that would
+stop these are the windows at their limit, and before the end those that the reset
+brings back. The line has no reset id.
+
 **Proven by:** `only_a_reset_that_brings_back_every_limit_fits`,
 `an_account_with_room_that_is_not_listed_prevents_the_use`,
 `chatgpt_at_100_percent_without_openais_word_has_room`,

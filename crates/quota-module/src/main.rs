@@ -1421,8 +1421,8 @@ async fn handle_usage_request(
         corr,
     };
 
-    // Any call from routing means that it's there, and then only its question
-    // decides whether work would stop.
+    // Any call from AI Model Routing shows that it is running. From then on
+    // insula uses a reset for waiting work only when routing asks for one.
     let routing = serve.routing_routes.contains(channel, epoch);
     if routing {
         registry.note_routing_call();

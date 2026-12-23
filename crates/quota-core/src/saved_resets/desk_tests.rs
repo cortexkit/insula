@@ -11,6 +11,7 @@ use super::*;
 use crate::codex_resets::{ConsumeOutcome, RedemptionJournal, SavedResetError, SendError};
 use crate::config::{LiveQuotaConfig, QuotaConfig};
 use crate::provider::{AccountObservation, FetchAttempt, FetchError, HandlesError, UsageProvider};
+use crate::saved_resets::grounds::minute;
 use crate::saved_resets::reading::{Inventory, LimitKind, LimitWindow};
 use crate::saved_resets::HeldReset;
 
@@ -46,6 +47,8 @@ struct Stand {
     /// Held while polls stay unanswered.
     polls: tokio::sync::Mutex<()>,
     poll_count: AtomicUsize,
+    /// Runs once, after the decision and before the journal is reached.
+    before_sending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Shared(Arc<Stand>);
@@ -132,6 +135,10 @@ impl UsageProvider for Shared {
 
     async fn send_saved_reset(&self, order: SavedResetOrder) -> OrderResult {
         let stand = &self.0;
+        let change = lock(&stand.before_sending).take();
+        if let Some(change) = change {
+            change();
+        }
         stand
             .journal
             .send_automatic(
@@ -225,6 +232,7 @@ impl Fixture {
             answers: tokio::sync::Mutex::default(),
             polls: tokio::sync::Mutex::default(),
             poll_count: AtomicUsize::new(0),
+            before_sending: Mutex::default(),
         });
         let mut fixture = Self {
             provider,
@@ -317,6 +325,21 @@ impl Fixture {
         std::fs::write(&self.file, serde_json::to_vec(&records).unwrap()).unwrap();
     }
 
+    /// When the held reading says that A's week comes back, as the log has it.
+    fn week_of_a_is_back(&self) -> String {
+        let seats = self.registry.seats(self.provider, None);
+        let seat = seats.iter().find(|s| s.credential_ref() == Some(A));
+        minute(
+            seat.unwrap().reading().unwrap().windows[0]
+                .resets_at
+                .unwrap(),
+        )
+    }
+
+    fn use_lines(&self) -> Vec<String> {
+        lock(&self.registry.saved_resets.use_lines).clone()
+    }
+
     fn noticed(&mut self) -> Vec<AutomaticUse> {
         std::iter::from_fn(|| self.uses.try_recv().ok()).collect()
     }
@@ -389,6 +412,74 @@ async fn a_question_uses_one_reset_names_it_and_answers_with_it() {
             }]
         );
     }
+}
+
+/// The poll after a use replaces the reading that it was decided on, so the
+/// log line has to say what that reading was.
+#[tokio::test(start_paused = true)]
+async fn the_log_says_on_what_a_use_for_waiting_work_was_decided() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let back = fixture.week_of_a_is_back();
+        assert_eq!(fixture.word().await, "used");
+        let kind = if provider == "claude" { "weekly, " } else { "" };
+        let ends = minute(accounts[0].1.resets[0].ends_at.unwrap());
+        assert_eq!(
+            fixture.use_lines(),
+            [format!(
+                "{provider} ({A}): saved reset because work would stop: used; \
+                 {kind}ends {ends}; week 100% until {back}; oldest reading 12 s"
+            )]
+        );
+    }
+}
+
+/// For the other reason: the windows that the reset brings back, with room.
+#[tokio::test(start_paused = true)]
+async fn the_log_says_on_what_a_use_before_the_end_was_decided() {
+    for provider in PROVIDERS {
+        let mut account = with_room();
+        account.resets = vec![held(provider, "soon", 1)];
+        let ends = minute(account.resets[0].ends_at.unwrap());
+        let fixture = Fixture::new(provider, "before_expiry", &[(A, account)]).await;
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let back = fixture.week_of_a_is_back();
+        fixture.registry.apply_saved_reset_rule(provider).await;
+        let kind = if provider == "claude" { "weekly, " } else { "" };
+        assert_eq!(
+            fixture.use_lines(),
+            [format!(
+                "{provider} ({A}): saved reset before it expires: used; \
+                 {kind}ends {ends}; week 40% until {back}; oldest reading 7 s"
+            )]
+        );
+    }
+}
+
+#[test]
+fn the_log_names_every_window_that_decided_and_no_id() {
+    let at = |text: &str| Some(text.parse().unwrap());
+    let window = |kind, resets_at| LimitWindow {
+        kind,
+        used_percent: 100.0,
+        resets_at,
+    };
+    let mut reset = held("claude", "secret-id", 1);
+    reset.kind = Some("full");
+    reset.ends_at = at("2027-01-02T08:00:30Z");
+    let windows = [
+        window(LimitKind::FiveHours, at("2026-12-23T21:00:00Z")),
+        window(LimitKind::Week, at("2026-12-28T18:00:00Z")),
+        window(LimitKind::Model("secret-model".into()), None),
+    ];
+    assert_eq!(
+        grounds::describe(&reset, &windows, Duration::from_millis(12_900)),
+        "full, ends 2027-01-02T08:00Z; week 100% until 2026-12-28T18:00Z, \
+         5 hours 100% until 2026-12-23T21:00Z, a model's week 100% until an unknown time; \
+         oldest reading 12 s"
+    );
 }
 
 /// After a use the account is read again at once: its reading opens it.
@@ -700,8 +791,11 @@ async fn only_when_work_stops_answers_a_question() {
         let accounts = [(A, at_limit(provider, "ra"))];
         for choice in ["by_hand", "before_expiry", "sometimes"] {
             let fixture = Fixture::new(provider, choice, &accounts).await;
+            tokio::time::advance(Duration::from_secs(61)).await;
             assert_eq!(fixture.word().await, "switched_off", "{provider} {choice}");
             assert!(fixture.sent().is_empty());
+            // The accounts aren't even polled for it.
+            assert_eq!(fixture.stand.poll_count.load(Ordering::SeqCst), 1);
         }
         // Without the new setting, and with settings that can't be read.
         let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
@@ -735,6 +829,46 @@ async fn switched_to_by_hand_while_a_question_runs_nothing_is_sent() {
         assert_eq!(word(&asking.await.unwrap()), "switched_off", "{provider}");
         assert!(fixture.sent().is_empty());
         assert!(fixture.journal().is_empty());
+    }
+}
+
+/// The setting changes after the decision, for a question and for a reset that
+/// ends soon.
+#[tokio::test(start_paused = true)]
+async fn switched_to_by_hand_after_the_decision_nothing_is_sent() {
+    for provider in PROVIDERS {
+        let mut account = at_limit(provider, "ra");
+        account.resets = vec![held(provider, "ra", 1)];
+        let fixture = Fixture::new(provider, "when_work_stops", &[(A, account)]).await;
+        let switch_off = || {
+            let config = fixture.config.clone();
+            let change = move || config.apply_managed(Ok(settings(provider, "by_hand")));
+            *lock(&fixture.stand.before_sending) = Some(Box::new(change));
+        };
+        switch_off();
+        assert_eq!(fixture.word().await, "switched_off", "{provider}");
+        fixture.choose("before_expiry");
+        switch_off();
+        fixture.registry.apply_saved_reset_rule(provider).await;
+        assert!(lock(&fixture.stand.before_sending).is_none());
+        assert!(fixture.sent().is_empty(), "{provider}");
+    }
+}
+
+/// Routing calls for the first time just after insula has decided by itself.
+#[tokio::test(start_paused = true)]
+async fn when_routing_calls_after_insulas_own_decision_nothing_is_sent() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        let registry = Arc::downgrade(&fixture.registry);
+        let call = move || registry.upgrade().unwrap().note_routing_call();
+        *lock(&fixture.stand.before_sending) = Some(Box::new(call));
+        for _ in 0..6 {
+            fixture.next_turn().await;
+        }
+        assert!(lock(&fixture.stand.before_sending).is_none());
+        assert!(fixture.sent().is_empty(), "{provider}");
     }
 }
 
@@ -999,6 +1133,7 @@ async fn once_routing_has_called_only_its_question_counts() {
             fixture.next_turn().await;
         }
         assert!(fixture.sent().is_empty(), "{provider}");
+        assert!(fixture.use_lines().is_empty(), "it isn't even tried");
         assert_eq!(fixture.word().await, "used");
     }
 }
@@ -1077,6 +1212,7 @@ async fn the_older_settings_never_start_the_shared_rule() {
             fixture.next_turn().await;
         }
         assert!(fixture.sent().is_empty(), "{provider}");
+        assert!(fixture.use_lines().is_empty(), "it isn't even tried");
     }
 }
 

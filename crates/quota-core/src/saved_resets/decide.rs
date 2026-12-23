@@ -182,10 +182,12 @@ pub(crate) struct Terms<'a> {
 }
 
 /// Use this reset of this lane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Choice {
     pub(crate) lane: usize,
     pub(crate) reset: HeldReset,
+    /// The windows that hold the account at its limit.
+    pub(crate) windows: Vec<LimitWindow>,
 }
 
 /// Whether to use a reset because work would stop.
@@ -262,6 +264,7 @@ pub(crate) fn decide_for_work(
             let choice = Choice {
                 lane: *index,
                 reset: reset.clone(),
+                windows: windows.iter().map(|window| (*window).clone()).collect(),
             };
             Some((comes_back(windows)?, lane.key?, choice))
         })
@@ -318,6 +321,19 @@ pub(crate) fn decide_before_expiry(
         Some(refusal) => Err(refusal),
         None => Ok(reset.clone()),
     })
+}
+
+/// The windows of `reading` that `reset` brings back.
+pub(crate) fn brought_back(
+    provider: Provider,
+    reading: &LimitReading,
+    reset: &HeldReset,
+) -> Vec<LimitWindow> {
+    let windows = reading.windows.iter();
+    windows
+        .filter(|window| provider.brings_back(reset, window))
+        .cloned()
+        .collect()
 }
 
 /// The named model weeks that a listed account reports. Any other id is

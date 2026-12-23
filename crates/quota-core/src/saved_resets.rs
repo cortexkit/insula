@@ -7,6 +7,7 @@
 //! - [`reading`]: what an account's own poll says about its limits and resets.
 //! - [`decide`]: the decision, a pure function that both providers share.
 //! - [`desk`]: polls, decides and sends, for a question or by itself.
+//! - [`grounds`]: what a use was decided on, for the log.
 //! - [`wire`]: the question and the answer as routing sends and reads them.
 //!
 //! Every use goes through the redemption journal in [`crate::codex_resets`],
@@ -14,6 +15,7 @@
 
 pub(crate) mod decide;
 pub(crate) mod desk;
+mod grounds;
 pub(crate) mod reading;
 pub mod settings;
 pub mod wire;

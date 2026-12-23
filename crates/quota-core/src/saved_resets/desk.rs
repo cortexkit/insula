@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::decide::{self, Bounds, Choice, Lane, LaneState, Provider, Terms};
+use super::grounds;
 use super::settings::{Rule, SavedResetPolicy};
 use super::{
     Answer, AutomaticUse, Gate, LimitReading, OrderResult, OrderedUse, Question, Reason, Refusal,
@@ -109,6 +110,8 @@ pub(crate) struct Desk {
     paused_until: Mutex<HashMap<String, Instant>>,
     /// Lines that are logged once per process.
     told: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    use_lines: Mutex<Vec<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,6 +133,8 @@ impl Desk {
             uses: Mutex::default(),
             paused_until: Mutex::default(),
             told: Mutex::default(),
+            #[cfg(test)]
+            use_lines: Mutex::default(),
         }
     }
 
@@ -340,8 +345,8 @@ impl Registry {
         })
     }
 
-    /// Steps 1 to 9 for work that would stop: check the setting, read every
-    /// account fresh, decide, and send.
+    /// For work that would stop: check the setting, read every account fresh,
+    /// decide, and send.
     async fn decide_and_send(&self, wanted: &Wanted<'_>) -> (Answer, Reread) {
         let started = scheduler_now();
         let provider = wanted.provider;
@@ -364,11 +369,20 @@ impl Registry {
             max_age,
             Some(&journal),
         );
-        let Choice { lane, reset } = match decided {
+        let Choice {
+            lane,
+            reset,
+            windows,
+        } = match decided {
             Ok(choice) => choice,
             Err(refusal) => return refuse(refusal),
         };
         let seat = &seats[lane];
+        // Every account's reading counted, not only the chosen one's.
+        let now = scheduler_now();
+        let counted = seats.iter().filter(|seat| seat.reading().is_some());
+        let oldest = counted.filter_map(|seat| seat.age(now)).max();
+        let decided_on = grounds::describe(&reset, &windows, oldest.unwrap_or_default());
         let kind = reset.kind;
         let remaining = left_after(seat);
         let what = OrderedUse::New {
@@ -387,7 +401,13 @@ impl Registry {
             )
             .await;
         let reread = result.sent().then(|| seat.key.clone()).flatten();
-        self.log_use(provider, seat, "because work would stop", &result);
+        self.log_use(
+            provider,
+            seat,
+            "because work would stop",
+            &result,
+            Some(&decided_on),
+        );
         let answer = match result {
             OrderResult::Used { request_id, at } => {
                 let credential_ref = seat.credential_ref().map(str::to_owned);
@@ -862,6 +882,7 @@ impl Registry {
                 seat,
                 "asked for before, without an answer",
                 &result,
+                None,
             );
             if let (OrderResult::Used { request_id, .. }, Some(why), false) =
                 (&result, request.why, request.by_hand)
@@ -922,6 +943,9 @@ impl Registry {
             }
         }
         let (seat, reset) = chosen?;
+        let windows = decide::brought_back(terms.provider, seat.reading()?, &reset);
+        let age = seat.age(started).unwrap_or_default();
+        let decided_on = grounds::describe(&reset, &windows, age);
         let what = OrderedUse::New {
             reset,
             why: Why::BeforeExpiry,
@@ -936,7 +960,13 @@ impl Registry {
                 started,
             )
             .await;
-        self.log_use(provider, seat, "before it expires", &result);
+        self.log_use(
+            provider,
+            seat,
+            "before it expires",
+            &result,
+            Some(&decided_on),
+        );
         if let OrderResult::Used { request_id, .. } = &result {
             self.saved_resets.announce(AutomaticUse {
                 provider: provider.to_owned(),
@@ -950,8 +980,16 @@ impl Registry {
     }
 
     /// One line per use. The provider's own text isn't in the result, so it
-    /// can't get into the log.
-    fn log_use(&self, provider: &str, seat: &Seat, why: &str, result: &OrderResult) {
+    /// can't get into the log. `decided_on` comes from [`grounds::describe`]; a
+    /// repeated request has none, because an earlier line has it.
+    fn log_use(
+        &self,
+        provider: &str,
+        seat: &Seat,
+        why: &str,
+        result: &OrderResult,
+        decided_on: Option<&str>,
+    ) {
         let outcome = match result {
             OrderResult::HeldBack(_) => return,
             OrderResult::NotPermitted => "not sent, the settings or the time changed",
@@ -960,10 +998,14 @@ impl Registry {
             OrderResult::Declined { .. } => "declined, nothing was used",
             OrderResult::InDoubt => "no clear answer, the same request goes out again",
         };
-        eprintln!(
-            "{LOG_TAG} {provider} ({}): saved reset {why}: {outcome}",
+        let decided_on = decided_on.map(|on| format!("; {on}")).unwrap_or_default();
+        let line = format!(
+            "{provider} ({}): saved reset {why}: {outcome}{decided_on}",
             seat.handle.stable_id()
         );
+        eprintln!("{LOG_TAG} {line}");
+        #[cfg(test)]
+        lock(&self.saved_resets.use_lines).push(line);
     }
 }
 
