@@ -1490,6 +1490,7 @@ pay-as-you-go". Such pools are listed in `usage.unmeteredPools`:
 - Antigravity publishes only the two group kinds above this way. Any other
   bucketless group is left out, because guessing `included` could send paid
   work to it.
+- Samples, one with an unknown `charge`: `test-vectors/quota-wire-v5/`.
 
 <a id="spend-is-money-and-it-fails-in-the-opposite-direction-from-a-window"></a>
 

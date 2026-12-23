@@ -552,3 +552,157 @@ async fn committed_quota_wire_v4_vectors_match() {
     }
     assert!(differences.is_empty(), "committed quota wire v4 vectors differ: {}. Regenerate with INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v4_vectors_match", differences.join(", "));
 }
+
+const V5_README: &str = "# Quota wire v5: pools the provider doesn't measure\n\n\
+Synthetic identities only, and a fixed clock. Every file is the exact `usage.get` reply of\n\
+the module's handler, driven by a stub provider through the real Registry.\n\n\
+Some accounts have an allowance for which the provider reports no usage, for example\n\
+Antigravity sign-ins of a company. Such a pool is in `usage.unmeteredPools` with `id`,\n\
+`title`, `charge` and `modelScope`. It is neither 0% nor 100% used. The entry is a normal\n\
+reading: it has no `errorClass` and may have no window at all.\n\n\
+`usage-get-unmetered.json` has two accounts of one provider. The first has two unmetered\n\
+pools and no window: `included` (the account has an allowance, its use is unknown) and\n\
+`pay_as_you_go` (every request costs money beyond the plan). The second has a measured\n\
+window, as before.\n\n\
+`usage-get-unknown-charge.json` has a `charge` value that no reader knows. It must decode,\n\
+and it means the same as `pay_as_you_go`, the cautious side.\n\n\
+Regenerate with:\n\
+`INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v5_vectors_match`\n\n\
+v1 to v4 remain as they are. Consumers may verify SHA256SUMS with `shasum -a 256 -c SHA256SUMS`.\n";
+
+/// Accounts of one Antigravity stub, by credential id.
+struct UnmeteredProvider {
+    accounts: Vec<&'static str>,
+}
+
+#[async_trait]
+impl UsageProvider for UnmeteredProvider {
+    fn name(&self) -> &str {
+        "antigravity"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok(self
+            .accounts
+            .iter()
+            .map(|id| CredentialHandle::scoped(*id, "oauth"))
+            .collect())
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        use quota_core::model::UnmeteredPool;
+        let pool = |id: &str, title: &str, charge: &str| UnmeteredPool {
+            id: id.into(),
+            title: Some(title.into()),
+            charge: charge.into(),
+            model_scope: Some("subset".into()),
+        };
+        let (account, usage) = match handle.stable_id() {
+            "antigravity:google:company" => (
+                "member@example.com",
+                Usage {
+                    unmetered_pools: Some(vec![
+                        pool("gemini", "Gemini Models", "included"),
+                        pool("3p", "Third-Party Models", "pay_as_you_go"),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            "antigravity:google:future" => (
+                "member@example.com",
+                Usage {
+                    unmetered_pools: Some(vec![pool("gemini", "Gemini Models", "future_kind")]),
+                    ..Default::default()
+                },
+            ),
+            _ => (
+                "personal@example.com",
+                Usage {
+                    extra_rate_windows: Some(vec![ExtraWindow {
+                        id: Some("gemini-weekly".into()),
+                        title: Some("Gemini Models weekly".into()),
+                        window: Some(RateWindow {
+                            model_scope: Some("subset".into()),
+                            ..window(42.0, 10080, "weekly", "2026-01-19T12:00:00Z")
+                        }),
+                    }]),
+                    ..Default::default()
+                },
+            ),
+        };
+        let observed = Some(AccountObservation::new(Some(account.into()), None));
+        let mut attempt = FetchAttempt::success(observed, "vault", usage);
+        attempt.value_observed_at = Some(FETCHED_AT.parse().unwrap());
+        attempt
+    }
+}
+
+async fn generated_v5_files() -> Vec<(String, Vec<u8>)> {
+    let mut files = vec![("README.md".to_owned(), V5_README.as_bytes().to_vec())];
+    for (name, accounts) in [
+        (
+            "usage-get-unmetered.json",
+            vec!["antigravity:google:company", "antigravity:google:personal"],
+        ),
+        (
+            "usage-get-unknown-charge.json",
+            vec!["antigravity:google:future"],
+        ),
+    ] {
+        let registry = Arc::new(Registry::new(vec![Box::new(UnmeteredProvider {
+            accounts,
+        })]));
+        registry.refresh_tick(&CancellationToken::new()).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        handle_usage_request(
+            request(5, 7, 91, USAGE_GET_OP, false),
+            &tx,
+            &registry,
+            &Arc::new(ServeCounters::default()),
+        )
+        .await
+        .unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        files.push((name.to_owned(), response.body));
+    }
+    let mut sums = String::new();
+    for (name, bytes) in &files {
+        use sha2::Digest as _;
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        sums.push_str(&format!("{digest}  {name}\n"));
+    }
+    files.push(("SHA256SUMS".into(), sums.into_bytes()));
+    files
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_quota_wire_v5_vectors_match() {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/quota-wire-v5");
+    let files = generated_v5_files().await;
+    if std::env::var_os("INSULA_WRITE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(directory.join(name), bytes).unwrap();
+        }
+    }
+    let mut differences = Vec::new();
+    for (name, bytes) in &files {
+        if std::fs::read(directory.join(name)).ok().as_ref() != Some(bytes) {
+            differences.push(name.clone());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if !files.iter().any(|(expected, _)| *expected == name) {
+                differences.push(name);
+            }
+        }
+    }
+    assert!(differences.is_empty(), "committed quota wire v5 vectors differ: {}. Regenerate with INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v5_vectors_match", differences.join(", "));
+}
