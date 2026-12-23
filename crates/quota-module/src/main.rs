@@ -65,7 +65,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
-use vault_client::VaultClient;
+use vault_client::{VaultClient, DECLARED_CATEGORIES};
 
 const USAGE_GET_OP: &str = "usage.get";
 const USE_SAVED_RESET_OP: &str = "usage.use_saved_reset";
@@ -440,10 +440,10 @@ async fn run(
     // client's own frame-drop counters, which the CredentialSource trait does
     // not expose because they are a property of THIS transport rather than of
     // credential lookup.
-    let vault = Arc::new(VaultClient::new_with_claims(
-        config.connection_file_path.clone(),
-        claims.clone(),
-    ));
+    let vault = Arc::new(
+        VaultClient::new_with_claims(config.connection_file_path.clone(), claims.clone())
+            .waiting_for_declared_permissions(),
+    );
     // Process-lifetime consumption counters. Reset on restart like every other
     // process-lifetime metric here, which is why the AGES matter more than the
     // totals for an operator: a fresh process legitimately shows zero served.
@@ -2395,10 +2395,8 @@ fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDecl
     [
         (
             ids::CREDENTIALS_MODULE_ID,
-            serde_json::json!({"v": 1, "grants": [
-                {"category": "llm-provider", "operation": "read"},
-                {"category": "browser-session", "operation": "read"},
-            ]}),
+            serde_json::json!({"v": 1, "grants": DECLARED_CATEGORIES
+                .map(|category| serde_json::json!({"category": category, "operation": "read"}))}),
         ),
         (
             "callosum",

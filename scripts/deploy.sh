@@ -131,6 +131,16 @@ if ! git merge-base --is-ancestor "$origin_sha" HEAD; then
   exit 1
 fi
 
+# CortexKit recognises a development build as its own only if GitHub has its
+# commit. An unrecognised build loses the permissions of its manifest, so the
+# vault then hides nearly every sign-in from it.
+if [ -z "$(git for-each-ref --contains HEAD --format='%(refname)' refs/remotes/origin/)" ] \
+  && ! git ls-remote --heads origin | grep "^$(git rev-parse HEAD)" >/dev/null; then
+  echo "REFUSING: GitHub doesn't have this commit yet. Push it to a train branch first:" >&2
+  echo "  git push origin HEAD:refs/heads/train/<name>" >&2
+  exit 1
+fi
+
 if [ "$(git rev-parse HEAD)" != "$origin_sha" ]; then
   echo "  deploying commits not yet landed on origin/master (CI still required):"
   git --no-pager log --oneline --reverse "$origin_sha..HEAD"
@@ -191,14 +201,15 @@ mv "$DEST.new" "$DEST"
 
 # The CortexKit service treats a development build as one of ours only if a
 # record names its exact bytes when it starts. Signing changes the bytes, so the
-# record is written from the placed file, before the restart. It is refused for a
-# commit that GitHub doesn't have yet; the build then still runs, unrecognised.
+# record is written from the placed file, before the restart.
 origin_record="$(cd .. && pwd)/subconscious/scripts/fleet/write-dev-origin-record.sh"
 if [ -f "$origin_record" ] \
   && bash "$origin_record" insula --repo "$PWD" --staged "$DEST" --write >/dev/null; then
   echo "  origin record written: CortexKit recognises this build as its own"
 else
-  echo "  !! no origin record: CortexKit will list this build as not its own" >&2
+  echo "REFUSING to restart: no origin record, so CortexKit wouldn't recognise this build." >&2
+  echo "  The new program is in place but not started. Repair the record, then restart insula." >&2
+  exit 1
 fi
 
 ck module restart insula >/dev/null 2>&1

@@ -1037,6 +1037,43 @@ impl Drop for PendingGuard {
 pub struct VaultClient {
     state: Arc<ClientState>,
     watch: AsyncMutex<watch::InventoryWatch>,
+    /// Holds back a partial list after a start; `None` accepts every list.
+    recognition: Option<Mutex<Recognition>>,
+}
+
+/// The categories insula's manifest asks the vault for.
+pub const DECLARED_CATEGORIES: [&str; 2] = ["llm-provider", "browser-session"];
+
+/// How long after the first list a list without the declared categories is
+/// refused. Longer than the second or two the daemon needs to recognise a
+/// module after its start.
+const RECOGNITION_GRACE: Duration = Duration::from_secs(20);
+
+/// Whether the declared permissions have been seen in force.
+///
+/// Until the daemon has recognised this module, the vault answers with only the
+/// permissions that a person gave it by hand, if any. Such a list looks complete
+/// and isn't: published, it says that every other account is gone. It is treated
+/// like the refusal that a module without any permission gets. After the grace
+/// it is accepted, because then nobody recognises this build.
+#[derive(Default)]
+struct Recognition {
+    first_list: Option<Instant>,
+    in_force: bool,
+}
+
+impl Recognition {
+    fn admits(&mut self, tuples: &[ScopedGrant], now: Instant) -> bool {
+        self.in_force = self.in_force
+            || DECLARED_CATEGORIES.iter().all(|category| {
+                tuples.iter().any(|tuple| {
+                    tuple.selector_kind.as_deref() == Some("category")
+                        && tuple.selector.as_deref() == Some(category)
+                })
+            });
+        let first = *self.first_list.get_or_insert(now);
+        self.in_force || now.saturating_duration_since(first) >= RECOGNITION_GRACE
+    }
 }
 
 /// Reuses the vault transport with a separate connection and route lease so a
@@ -1175,7 +1212,15 @@ impl VaultClient {
         Self {
             state: Arc::new(state),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
+            recognition: None,
         }
+    }
+
+    /// For the module itself, whose manifest asks for [`DECLARED_CATEGORIES`].
+    #[must_use]
+    pub fn waiting_for_declared_permissions(mut self) -> Self {
+        self.recognition = Some(Mutex::default());
+        self
     }
 
     #[cfg(test)]
@@ -1186,6 +1231,7 @@ impl VaultClient {
                 request_timeout,
             )),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
+            recognition: None,
         }
     }
 }
@@ -2103,7 +2149,18 @@ impl VaultClient {
             .call(body)
             .await
             .map_err(ClientFailure::vault_error)?;
-        decode_list_scoped_response(&frame.body)
+        let result = decode_list_scoped_response(&frame.body)?;
+        let admitted = self.recognition.as_ref().is_none_or(|recognition| {
+            recognition
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .admits(&result.grant_tuples, Instant::now())
+        });
+        if admitted {
+            Ok(result)
+        } else {
+            Err(VaultGetError::NotFound)
+        }
     }
 
     /// Fetch a scoped credential using only the caller's principal.
@@ -2249,6 +2306,37 @@ fn snapshot_from_wire(result: CompleteScopedListResult) -> ScopedSnapshot {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Seen live on 23 December 2026: a restart left only one hand-made exact
+    /// permission in force, and its one-row list hid every other account.
+    #[test]
+    fn a_list_without_the_declared_permissions_waits_for_recognition() {
+        let tuple = |kind: &str, selector: &str| ScopedGrant {
+            selector_kind: Some(kind.to_string()),
+            selector: Some(selector.to_string()),
+            operation: Some("read".to_string()),
+        };
+        let by_hand = || vec![tuple("exact", "apikey:example:one")];
+        let half = || vec![tuple("category", "llm-provider")];
+        let all = || {
+            let mut tuples = by_hand();
+            tuples.extend(DECLARED_CATEGORIES.map(|category| tuple("category", category)));
+            tuples
+        };
+        let start = Instant::now();
+        let just_before = start + RECOGNITION_GRACE - Duration::from_millis(1);
+
+        let mut recognised = Recognition::default();
+        assert!(!recognised.admits(&by_hand(), start));
+        assert!(!recognised.admits(&half(), just_before));
+        assert!(recognised.admits(&all(), just_before));
+        // Once seen in force, a later smaller list is a real change.
+        assert!(recognised.admits(&by_hand(), just_before));
+
+        let mut never = Recognition::default();
+        assert!(!never.admits(&by_hand(), start));
+        assert!(never.admits(&by_hand(), start + RECOGNITION_GRACE));
+    }
 
     /// A refused identity claim is its own outcome, not an unknown route code.
     ///

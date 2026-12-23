@@ -118,6 +118,7 @@ class DeployPolicyTests(unittest.TestCase):
     def test_ahead_master_accepts_and_lists_unlanded_commits(self):
         first = self.commit("first-local-change")
         second = self.commit("second-local-change")
+        self.git("push", "origin", "HEAD:refs/heads/train/local-change")
         result = self.deploy("--dry-run")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("commits not yet landed", result.stdout)
@@ -125,6 +126,13 @@ class DeployPolicyTests(unittest.TestCase):
         self.assertIn(f"{second[:7]} second-local-change", result.stdout)
         self.assertIn(f"buildCommit={second[:12]}", result.stdout)
         self.assertIn("nothing built, signed, installed or restarted", result.stdout)
+
+    def test_commit_that_github_does_not_have_refuses(self):
+        self.commit("first-local-change")
+        self.git("push", "origin", "HEAD:refs/heads/train/local-change")
+        self.commit("second-local-change")
+        self.refuses("GitHub doesn't have this commit yet", "--dry-run")
+        self.refuses("GitHub doesn't have this commit yet", override=True)
 
     def test_equal_master_accepts_without_unlanded_list(self):
         result = self.deploy("--dry-run")
