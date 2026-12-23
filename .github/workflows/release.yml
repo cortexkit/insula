@@ -77,6 +77,21 @@ jobs:
           fi
           printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
 
+      # docs.cortexkit.io takes the module's page from the release, under this
+      # name. A rehearsal keeps it as an artifact beside the ZIPs.
+      - name: Package the documentation page
+        run: |
+          set -euo pipefail
+          cp insula/docs/module/insula.md module-insula.md
+          sha256sum module-insula.md > module-insula.md.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-insula
+          path: |
+            module-insula.md
+            module-insula.md.sha256
+
   build:
     name: Build ${{ matrix.asset }}
     needs: [gate, verify]
@@ -358,5 +373,7 @@ jobs:
           files: |
             assets/*.zip
             assets/*.zip.sha256
+            assets/module-insula.md
+            assets/module-insula.md.sha256
             assets/release-manifest.json
           body_path: insula/.cortexkit/release-notes/${{ github.ref_name }}.md

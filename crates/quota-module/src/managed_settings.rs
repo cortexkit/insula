@@ -41,7 +41,7 @@ fn object(title: &str, description: &str, properties: Value) -> Value {
     })
 }
 
-fn schema_document() -> Value {
+pub(super) fn schema_document() -> Value {
     let seconds = || json!({"type":"integer", "minimum":0, "default":0});
     let string = || json!({"type":"string"});
     let mut root = object(

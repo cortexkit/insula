@@ -288,6 +288,41 @@ async fn declaration_has_a_closed_annotated_schema_and_module_user_file() {
     }
 }
 
+/// The docs site looks up each setting by its heading in the module's page.
+#[test]
+fn the_docs_page_has_a_heading_for_each_setting_and_no_other() {
+    fn leaves(object: &Value, path: &str, found: &mut Vec<String>) {
+        for (name, child) in object["properties"].as_object().unwrap() {
+            let path = format!("{path}/{name}");
+            if child.get("properties").is_some() {
+                leaves(child, &path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let mut settings = Vec::new();
+    leaves(
+        &crate::managed_settings::schema_document(),
+        "",
+        &mut settings,
+    );
+    settings.sort();
+
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/module/insula.md");
+    let page = fs::read_to_string(page).unwrap();
+    let section = page.split("\n## Settings\n").nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let mut headings: Vec<String> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("### `")?.strip_suffix('`'))
+        .map(str::to_owned)
+        .collect();
+    headings.sort();
+    assert!(!settings.is_empty());
+    assert_eq!(headings, settings);
+}
+
 #[tokio::test]
 async fn delivery_prefers_pending_acks_its_attempt_and_refetches_on_change() {
     let home = ConfigHome::new();

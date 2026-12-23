@@ -62,6 +62,7 @@ reads a browser or an API key. See the [capture instructions](docs/consumer-cont
 
 | Doc | What it answers |
 |---|---|
+| [`docs/module/insula.md`](docs/module/insula.md) | the page for people who use it (Usage Limits on docs.cortexkit.io) |
 | [`docs/architecture.md`](docs/architecture.md) | how the two crates fit together, from enumeration to serving |
 | [`docs/consumer-contract.md`](docs/consumer-contract.md) | what `usage.get`, `usage.drops` and the health metrics promise a consumer, and what they don't |
 | [`docs/provider-matrix.md`](docs/provider-matrix.md) | every registered provider: credential sources, endpoints, published windows |
