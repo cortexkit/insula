@@ -1258,6 +1258,7 @@ impl RedemptionJournal {
                 && record.claude_grant_id.as_ref().map(|id| id.0.as_str()) != grant
             {
                 record.status = JournalStatus::Abandoned;
+                record.claude_grant_id = None;
                 let old_id = record.redeem_request_id.clone();
                 self.save(&records)?;
                 eprintln!("{LOG_TAG} {provider} reset journal abandoned account_id={account_id} redeem_request_id={old_id}: declined by the provider");

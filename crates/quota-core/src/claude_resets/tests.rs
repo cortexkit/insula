@@ -802,6 +802,9 @@ async fn a_declined_request_does_not_block_a_later_spend() {
     ] {
         let (fixture, sent) = grants_sent_around_an_answer(200, reply).await;
         assert_eq!(sent, ["grant-sooner", "grant-later"], "{reply}");
+        // Neither the abandoned nor the finished request keeps its grant id.
+        let journal = std::fs::read_to_string(&fixture.journal).unwrap();
+        assert!(!journal.contains("grant-"), "{journal}");
         // The declined press never turns into a spend or a success.
         assert!(fixture
             .spend("phone-request-0001", "session")

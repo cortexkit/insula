@@ -1807,6 +1807,11 @@ impl Registry {
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
             }
+            for provider in &self.providers {
+                for account in provider.fetcher.take_redeemed_accounts() {
+                    store.mark_account_due(&provider.name, &account, turn_start);
+                }
+            }
             if authoritative_vault_install {
                 for (key, mut slot) in store.snapshot() {
                     let CredentialHandle::Vault { credential_id, .. } = &key.handle else {

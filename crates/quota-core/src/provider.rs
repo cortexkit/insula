@@ -466,6 +466,13 @@ pub trait UsageProvider: Send + Sync {
         )
     }
 
+    /// Accounts for which this provider sent an automatic saved-reset request
+    /// since the last call. The scheduler polls them at once: the held reading
+    /// is from before the reset, and reply readings can't replace it.
+    fn take_redeemed_accounts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether this provider authenticates with a web session cookie, which it
     /// reads from a `cookie:<domain>` vault deposit.
     fn is_cookie_based(&self) -> bool {

@@ -1551,3 +1551,29 @@ async fn logged_scenario() {
         assert!(!journal.contains(private), "{journal}");
     }
 }
+
+/// The scheduler polls the account at once after a request, also when its
+/// answer was lost, and only then.
+#[tokio::test]
+async fn an_account_is_due_once_after_each_automatic_request() {
+    let (end, _) = ends_in(10_800);
+    let weekly = mock::grant("grant-w", &end, json!({"type": "weekly"}));
+    let fixture = Fixture::new(usage(0.0, 0.0, 0.0, vec![weekly.clone()]), DAY).await;
+    fixture.poll().await;
+    assert_eq!(fixture.provider.take_redeemed_accounts(), [""; 0]);
+
+    fixture
+        .server
+        .set_usage(usage(0.0, 40.0, 0.0, vec![weekly]));
+    for (status, reply) in [(503, "{}"), (200, RESET)] {
+        fixture.server.set_reply(status, reply);
+        fixture.provider.age_auto_use_wait(Duration::minutes(31));
+        fixture.poll().await;
+        assert_eq!(fixture.provider.take_redeemed_accounts(), [ACCOUNT]);
+        // The next poll is held back by the 30 minutes and sends nothing.
+        fixture.poll().await;
+        assert_eq!(fixture.provider.take_redeemed_accounts(), [""; 0]);
+        fixture.pass_the_spend_bound();
+    }
+    assert_eq!(fixture.sent().len(), 2);
+}

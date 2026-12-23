@@ -77,6 +77,12 @@ At most one reset is used in 10 minutes. Default: `0`, which never uses one.
 
 Lets an account that has reached its limit use a saved reset even though another account still has room, if its own limit comes back only after at least this many seconds. It works only when `/codex/auto_use_resets` is above 0. Default: `0`, which is off.
 
+### `/claude/auto_use_resets`
+
+Lets Usage Limits use a saved Claude reset by itself shortly before it ends. The value is a number of seconds, from `0` to `2592000` (30 days). A reset is used when it ends within that time, Claude says that it can be used now, and some of the limit it restores is used. The account doesn't have to be at its limit.
+
+Claude is sometimes read only every 15 minutes, so set at least `3600` (one hour). `7200` is a good value. A larger one uses resets earlier, not better. Default: `0`, which never uses one.
+
 ### `/muse/team_id`
 
 The Meta team whose limits to read. You only need it when more than one team fits your Muse plan. Default: not set, and the team is found automatically.

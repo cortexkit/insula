@@ -1128,6 +1128,9 @@ pub struct AnthropicProvider {
     /// stated for longer is forgotten then, so one more request can be sent in
     /// it. Claude answers that with the cooldown again and nothing is used.
     auto_use_backoff: Arc<Mutex<HashMap<String, AutoUseWait>>>,
+    /// Accounts an automatic request was sent for, until the scheduler takes
+    /// them; see [`UsageProvider::take_redeemed_accounts`].
+    redeemed: Arc<Mutex<Vec<String>>>,
 }
 
 impl AnthropicProvider {
@@ -1233,6 +1236,7 @@ impl AnthropicProvider {
             reset_coordinator: Arc::default(),
             auto_uses: Arc::default(),
             auto_use_backoff: Arc::default(),
+            redeemed: Arc::default(),
         }
     }
 
@@ -1733,6 +1737,11 @@ impl AnthropicProvider {
                 };
             }
         };
+        // Whatever the answer: after a lost one the reset may have happened.
+        self.redeemed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(account_id.to_string());
         let outcome = match spent.result {
             Ok((outcome, _)) => outcome.as_code(),
             Err(error) => {
@@ -2037,6 +2046,15 @@ impl AnthropicProvider {
 impl UsageProvider for AnthropicProvider {
     fn name(&self) -> &str {
         PROVIDER_NAME
+    }
+
+    fn take_redeemed_accounts(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .redeemed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {

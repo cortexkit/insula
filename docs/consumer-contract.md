@@ -1385,7 +1385,8 @@ reason changes:
 | `lookup_failed` | the credential or the organization could not be read; tried again after 5 minutes |
 | `journal_unusable` | the redemption journal could not be read or written |
 
-The account does not have to be at its limit. Both ways to spend share the
+The account does not have to be at its limit. After each automatic request the
+account is polled again at once. Both ways to spend share the
 30-minute bound and the journal. Claude windows are never relaxed: `usedPercent`
 is always what Claude reported.
 

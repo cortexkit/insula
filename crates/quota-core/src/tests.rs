@@ -14375,3 +14375,57 @@ fn bundled_sqlite_has_the_wal_reset_fix() {
         "bundled SQLite {version} predates the WAL-reset fix in 3.51.3"
     );
 }
+
+/// A provider that spent a saved reset by itself reports the account, and the
+/// next turn polls it although its normal poll isn't due yet.
+#[tokio::test(start_paused = true)]
+async fn an_automatically_redeemed_account_is_polled_on_the_next_turn() {
+    struct Redeeming {
+        fetches: Arc<AtomicUsize>,
+        redeemed: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UsageProvider for Redeeming {
+        fn name(&self) -> &str {
+            "claude"
+        }
+
+        fn take_redeemed_accounts(&self) -> Vec<String> {
+            std::mem::take(&mut *self.redeemed.lock().unwrap())
+        }
+
+        async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            FetchAttempt::success(
+                Some(AccountObservation::new(Some("acct-1".into()), None)),
+                "api",
+                Usage::default(),
+            )
+        }
+    }
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let redeemed = Arc::new(Mutex::new(Vec::new()));
+    let registry = Registry::new(vec![Box::new(Redeeming {
+        fetches: Arc::clone(&fetches),
+        redeemed: Arc::clone(&redeemed),
+    })]);
+    let cancel = CancellationToken::new();
+    for _ in 0..2 {
+        registry.refresh_tick(&cancel).await;
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "the poll isn't due yet");
+    redeemed.lock().unwrap().push("another-account".into());
+    registry.refresh_tick(&cancel).await;
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    redeemed.lock().unwrap().push("acct-1".into());
+    for _ in 0..2 {
+        registry.refresh_tick(&cancel).await;
+    }
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        2,
+        "polled at once, and once"
+    );
+}
