@@ -744,6 +744,224 @@ async fn an_expired_get_disarms_and_reports_a_timeout() {
     assert_eq!(timed_out["lastError"], "config.get: request timed out");
 }
 
+/// The daemon's answer while attempt 11 of generation 5 is pending.
+fn pending_delivery() -> ConfigGetReply {
+    ConfigGetReply::new(
+        Some(view(4, None, json!({"codex":{"auto_use_resets":0}}))),
+        Some(view(5, Some(11), json!({"codex":{"auto_use_resets":600}}))),
+    )
+}
+
+impl Wire {
+    async fn refuse(&mut self, corr: u64) {
+        let error = ErrorBody::new("invalid_request", "outcome not recorded");
+        self.send(FrameType::Error, corr, &error).await;
+    }
+
+    /// Answer a `config.get` with `reply` and return the report that follows.
+    async fn report_after(
+        &mut self,
+        get: u64,
+        reply: &ConfigGetReply,
+    ) -> (u64, ConfigAppliedRequest) {
+        self.send(FrameType::Response, get, reply).await;
+        self.next_request().await
+    }
+}
+
+#[tokio::test]
+async fn a_refused_outcome_report_is_sent_once_more_and_then_disarms() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (report, first) = wire.report_after(get, &pending_delivery()).await;
+    let applied = wire.health().await;
+    assert_eq!(applied["codexAutoUseResetsSecs"], 600);
+
+    wire.refuse(report).await;
+    let get = wire.next_get().await;
+    assert_eq!(wire.health().await, applied, "one failure changes nothing");
+    let (report, second) = wire.report_after(get, &pending_delivery()).await;
+    assert_eq!(second, first);
+
+    wire.refuse(report).await;
+    // The health reply must be next: no third report and no config.get.
+    let disarmed = wire.health().await;
+    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["lastError"], "config.applied: request refused");
+
+    // The same attempt gets no new count, so one more failure is enough.
+    let get = wire.get_after_hint(5).await;
+    let (report, third) = wire.report_after(get, &pending_delivery()).await;
+    assert_eq!(third, first);
+    let again = wire.health().await;
+    assert_eq!(again["codexAutoUseResetsSecs"], 600);
+    assert!(again["lastError"].is_null());
+    wire.refuse(report).await;
+    assert_eq!(wire.health().await["codexResetsArmed"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_outcome_report_is_sent_once_more_and_then_disarms() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (_unanswered, first) = wire.report_after(get, &pending_delivery()).await;
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let get = wire.next_get().await;
+    assert_eq!(wire.health().await["codexResetsArmed"], true);
+    let (_unanswered, second) = wire.report_after(get, &pending_delivery()).await;
+    assert_eq!(second, first);
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let disarmed = wire.health().await;
+    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["lastError"], "config.applied: request timed out");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_report_and_then_an_accepted_one_keeps_the_new_settings() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (_unanswered, first) = wire.report_after(get, &pending_delivery()).await;
+    let applied = wire.health().await;
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let get = wire.next_get().await;
+    wire.send(FrameType::Response, get, &pending_delivery())
+        .await;
+    assert_eq!(wire.outcome().await, first);
+    assert_eq!(wire.health().await, applied);
+    assert_eq!(applied["codexResetsArmed"], true);
+    assert!(applied["lastError"].is_null());
+
+    // The accepted report starts the count again: this failure is a first one.
+    let get = wire.get_after_hint(5).await;
+    let (report, _) = wire.report_after(get, &pending_delivery()).await;
+    wire.refuse(report).await;
+    wire.next_get().await;
+    assert_eq!(wire.health().await, applied);
+}
+
+#[tokio::test]
+async fn another_view_after_a_failed_report_replaces_it_and_starts_the_count_again() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (report, _) = wire.report_after(get, &pending_delivery()).await;
+    wire.refuse(report).await;
+
+    let get = wire.next_get().await;
+    let newer = view(6, Some(12), json!({"codex":{"auto_use_resets":900}}));
+    let newer = ConfigGetReply::new(None, Some(newer));
+    let (report, outcome) = wire.report_after(get, &newer).await;
+    assert_eq!((outcome.generation, outcome.attempt), (6, 12));
+    wire.refuse(report).await;
+    let get = wire.next_get().await;
+    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 900);
+
+    let active = view(7, None, json!({"codex":{"auto_use_resets":1200}}));
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(active), None),
+    )
+    .await;
+    let health = wire.health().await;
+    assert_eq!(health["codexAutoUseResetsSecs"], 1200);
+    assert!(health["lastError"].is_null());
+}
+
+#[tokio::test]
+async fn a_notice_during_a_report_that_is_then_refused_starts_one_fetch() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (report, _) = wire.report_after(get, &pending_delivery()).await;
+    wire.send(FrameType::Push, 0, &ConfigChanged::new(6, vec![]))
+        .await;
+    wire.refuse(report).await;
+
+    let get = wire.next_get().await;
+    let active = view(6, None, json!({"codex":{"auto_use_resets":900}}));
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(active), None),
+    )
+    .await;
+    // The health reply must be next: the notice and the refusal share a fetch.
+    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 900);
+}
+
+#[tokio::test]
+async fn a_failed_report_of_refused_settings_is_sent_once_more() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let bad = view(5, Some(11), json!({"codex":{"auto_use_resets":"soon"}}));
+    let bad = ConfigGetReply::new(None, Some(bad));
+    let (report, first) = wire.report_after(get, &bad).await;
+    assert_eq!(first.result, ConfigApplyResult::Nack);
+    wire.refuse(report).await;
+
+    let get = wire.next_get().await;
+    assert_eq!(wire.health().await["lastError"], first.reasons[0]);
+    let (report, second) = wire.report_after(get, &bad).await;
+    assert_eq!(second, first);
+    wire.refuse(report).await;
+    let health = wire.health().await;
+    assert_eq!(health["codexResetsArmed"], false);
+    assert_eq!(health["lastError"], "config.applied: request refused");
+}
+
+#[tokio::test]
+async fn a_failed_get_after_a_failed_report_disarms() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let (report, _) = wire.report_after(get, &pending_delivery()).await;
+    wire.refuse(report).await;
+    let get = wire.next_get().await;
+    wire.refuse(get).await;
+    let disarmed = wire.health().await;
+    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["lastError"], "config.get: request refused");
+}
+
+#[tokio::test]
+async fn a_pending_view_without_an_attempt_leaves_the_active_view_in_force() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let active = view(4, None, json!({"codex":{"auto_use_resets":300}}));
+    let mut pending = view(5, Some(11), json!({"codex":{"auto_use_resets":600}}));
+    pending.attempt = None;
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(active), Some(pending.clone())),
+    )
+    .await;
+    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 300);
+
+    let get = wire.get_after_hint(5).await;
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(None, Some(pending)),
+    )
+    .await;
+    let disarmed = wire.health().await;
+    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(
+        disarmed["lastError"],
+        "config.get: reply did not include a settings view"
+    );
+}
+
 async fn assert_settings_reject_route(channel: u16, epoch: u32) {
     let (writer, mut sent) = mpsc::channel(4);
     let live = LiveQuotaConfig::daemon_managed();
