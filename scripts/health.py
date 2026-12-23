@@ -28,8 +28,10 @@ import sys
 from pathlib import Path
 
 DAEMON_CLI_CANDIDATES = (
-    Path.home() / "Work/Projects/CortexKit/subconscious/target/release/ck",
+    # The installed one first: it matches the running service, and a build tree
+    # can hold an old program or lie on a disk that doesn't answer.
     Path.home() / ".local/share/cortexkit/bin/ck",
+    Path.home() / "Work/Projects/CortexKit/subconscious/target/release/ck",
 )
 MODULE_ID = "insula"
 CALL_TIMEOUT_SECS = 45

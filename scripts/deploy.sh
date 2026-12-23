@@ -189,6 +189,18 @@ if ! "$DEST.new" --version >/dev/null 2>&1; then
 fi
 mv "$DEST.new" "$DEST"
 
+# The CortexKit service treats a development build as one of ours only if a
+# record names its exact bytes when it starts. Signing changes the bytes, so the
+# record is written from the placed file, before the restart. It is refused for a
+# commit that GitHub doesn't have yet; the build then still runs, unrecognised.
+origin_record="$(cd .. && pwd)/subconscious/scripts/fleet/write-dev-origin-record.sh"
+if [ -f "$origin_record" ] \
+  && bash "$origin_record" insula --repo "$PWD" --staged "$DEST" --write >/dev/null; then
+  echo "  origin record written: CortexKit recognises this build as its own"
+else
+  echo "  !! no origin record: CortexKit will list this build as not its own" >&2
+fi
+
 ck module restart insula >/dev/null 2>&1
 echo "  restarted; waiting out the health refresh"
 # Past the first refresh: a module answers `unknown` for the first seconds after

@@ -115,6 +115,14 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
             Some("--version" | "-V") => {
                 return Some(format!("{} {}", BINARY_NAME, env!("CARGO_PKG_VERSION")))
             }
+            // Deploy tools read `provenance.build_git_sha` from it, to know
+            // which commit a program file was built from before it runs.
+            Some("--manifest") => {
+                return Some(
+                    serde_json::to_string(&manifest(DEFAULT_MODULE_ID, None))
+                        .expect("the manifest serializes for registration too"),
+                )
+            }
             Some("--help" | "-h") => {
                 return Some(format!(
                     "{name} {version}\n\n\
@@ -127,7 +135,8 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
                      connection file and the module id. Doctor runs without the daemon.\n\n\
                      FLAGS:\n    \
                        -V, --version    print the version and exit\n    \
-                       -h, --help       print this message and exit\n\n\
+                       -h, --help       print this message and exit\n    \
+                       --manifest       print the module manifest as JSON and exit\n\n\
                      ENVIRONMENT:\n    \
                        SUBC_MODULE_ID   module id to register under (default: {module})\n\
                        CK_QUOTA_STATE_DIR  redemption journal directory",
@@ -2442,6 +2451,15 @@ mod tests {
     /// marks it as a watch. Without the mark, the iPhone app's `usage.watch`
     /// through callosum is refused as not exposed. The plain reads must stay
     /// unary, or the daemon would treat them as streams.
+    #[test]
+    fn the_manifest_flag_prints_the_registered_manifest() {
+        let printed = answer_informational_flag(&["--manifest".into()]).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        let registered = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
+        assert_eq!(printed, registered);
+        assert!(printed.get("provenance").is_some(), "{printed}");
+    }
+
     #[test]
     fn manifest_marks_only_usage_watch_as_a_watch() {
         let manifest = manifest(DEFAULT_MODULE_ID, None);
