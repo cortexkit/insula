@@ -310,7 +310,8 @@ fn the_docs_page_has_a_heading_for_each_setting_and_no_other() {
     settings.sort();
 
     let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/module/insula.md");
-    let page = fs::read_to_string(page).unwrap();
+    // Git on Windows checks the page out with CRLF line ends.
+    let page = fs::read_to_string(page).unwrap().replace("\r\n", "\n");
     let section = page.split("\n## Settings\n").nth(1).unwrap();
     let section = section.split("\n## ").next().unwrap();
     let mut headings: Vec<String> = section
