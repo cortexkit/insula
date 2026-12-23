@@ -1655,8 +1655,8 @@ impl AnthropicProvider {
         let fence =
             coordinator.claude_spend_fence(account_id, &choice.request_id, &chosen_grant, now);
         let (request_id, grant, action) = match fence {
-            Ok(ClaudeSpendFence::Open) => {
-                (choice.request_id, Some(choice.grant_id), "automatic use of")
+            Ok(ClaudeSpendFence::Open { request_id }) => {
+                (request_id, Some(choice.grant_id), "automatic use of")
             }
             // The journal supplies the grant that this request named first.
             Ok(ClaudeSpendFence::Unfinished {
@@ -1666,7 +1666,9 @@ impl AnthropicProvider {
                 if !may_repeat(&grant_id) {
                     return withhold("pending");
                 }
-                let action = if request_id == choice.request_id {
+                let same_use =
+                    crate::claude_resets::request_number(&choice.request_id, &request_id).is_some();
+                let action = if same_use {
                     "automatic use of"
                 } else {
                     "an earlier unfinished request was repeated before"
@@ -1675,6 +1677,7 @@ impl AnthropicProvider {
                 (request_id, None, action)
             }
             Ok(ClaudeSpendFence::Recent) => return withhold("spend_bound"),
+            Ok(ClaudeSpendFence::LimitNotReached) => return withhold("limit_not_reached"),
             Ok(ClaudeSpendFence::Answered) => return withhold("already_answered"),
             Err(_) => return withhold_and_wait("journal_unusable", spend_bound),
         };

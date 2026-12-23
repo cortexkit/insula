@@ -147,7 +147,7 @@ Claude saved resets have a setting of their own:
   "claude": {
     // Seconds before a Claude saved reset ends at which insula may use it.
     // 0 (the default) never uses one. Clamped to 30 days.
-    "auto_use_resets": 86400
+    "auto_use_resets": 7200
   }
 }
 ```
@@ -158,9 +158,10 @@ used now and the limit it restores is at least 1% used. The account does not
 have to be at its limit. At most one reset is used per account in 30 minutes,
 and a manual use counts too. `usedPercent` is never changed. insula checks after
 each Claude poll. Two polls can be 15 minutes apart, so set at least an hour
-(`3600`). The value must be a whole number of seconds. Managed settings refuse
-anything else, and in the file of an older daemon anything else means `0`. When
-a reset that ends soon is not used, the log
+(`3600`). A larger value uses resets earlier, not better. The value must be a
+whole number of seconds. Managed settings refuse anything else, and in the file
+of an older daemon anything else means `0`. When a reset that ends soon is not
+used, the log
 [says why](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).
 
 Each use spends one of the account's Claude saved resets. Codex redemption

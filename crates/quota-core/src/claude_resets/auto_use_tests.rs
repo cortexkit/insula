@@ -640,6 +640,93 @@ async fn the_request_id_is_the_same_after_a_lost_reply_and_a_restart() {
     assert_eq!(fixture.sent().len(), 2);
 }
 
+/// The same use asked for again after a `not_limited` answer.
+fn numbered((grant, first_id): &(String, String), number: u32) -> (String, String) {
+    (grant.clone(), format!("{first_id}-{number}"))
+}
+
+const NOT_LIMITED: &str = r#"{"result":"not_limited","reason":"not_limited"}"#;
+const RESET: &str = r#"{"result":"reset"}"#;
+
+/// Claude uses a grant with `use_requires_limit` only at the limit. An answer
+/// before that used nothing, so the use is asked for again under a new id, and
+/// `reset` ends it.
+#[tokio::test]
+async fn not_limited_first_and_reset_later_uses_the_grant_once() {
+    let (end, unix) = ends_in(10_800);
+    let weekly = mock::grant("grant-w", &end, json!({"type": "weekly"}));
+    let fixture = Fixture::new(usage(0.0, 5.0, 0.0, vec![weekly]), DAY).await;
+    fixture.server.set_reply(200, NOT_LIMITED);
+    fixture.poll().await;
+    let first = sent("grant-w", format!("auto-weekly-{unix}-1"));
+    assert_eq!(fixture.sent(), vec![first.clone()]);
+
+    fixture.server.set_reply(200, RESET);
+    fixture.poll().await;
+    assert_eq!(fixture.sent().len(), 1, "the 30 minutes hold");
+    fixture.pass_the_spend_bound();
+    fixture.poll().await;
+    let used = vec![first.clone(), numbered(&first, 2)];
+    assert_eq!(fixture.sent(), used);
+    for _ in 0..2 {
+        fixture.pass_the_spend_bound();
+        fixture.poll().await;
+    }
+    assert_eq!(fixture.sent(), used, "`reset` is final");
+}
+
+#[tokio::test]
+async fn the_number_of_a_request_after_not_limited_survives_a_restart() {
+    let (end, unix) = ends_in(10_800);
+    let weekly = mock::grant("grant-w", &end, json!({"type": "weekly"}));
+    let mut fixture = Fixture::new(usage(0.0, 5.0, 0.0, vec![weekly]), DAY).await;
+    fixture.server.set_reply(200, NOT_LIMITED);
+    let first = sent("grant-w", format!("auto-weekly-{unix}-1"));
+    let mut expected = vec![first.clone()];
+    for number in 2..=4 {
+        fixture.poll().await;
+        fixture.restart();
+        fixture.poll().await;
+        assert_eq!(fixture.sent(), expected, "a restart keeps the 30 minutes");
+        fixture.pass_the_spend_bound();
+        expected.push(numbered(&first, number));
+    }
+    // The newest number counts, not how many records are left.
+    let mut records: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.journal).unwrap()).unwrap();
+    records.as_array_mut().unwrap().remove(0);
+    std::fs::write(&fixture.journal, records.to_string()).unwrap();
+    fixture.poll().await;
+    assert_eq!(fixture.sent(), expected);
+}
+
+#[tokio::test]
+async fn a_lost_reply_after_not_limited_repeats_the_newest_id() {
+    let (end, unix) = ends_in(10_800);
+    let weekly = mock::grant("grant-w", &end, json!({"type": "weekly"}));
+    let mut fixture = Fixture::new(usage(0.0, 5.0, 0.0, vec![weekly]), DAY).await;
+    let first = sent("grant-w", format!("auto-weekly-{unix}-1"));
+    let newest = numbered(&first, 2);
+    fixture.server.set_reply(200, NOT_LIMITED);
+    fixture.poll().await;
+    fixture.server.set_reply(503, "{}");
+    fixture.pass_the_spend_bound();
+    fixture.poll().await;
+    assert_eq!(fixture.sent(), vec![first.clone(), newest.clone()]);
+
+    fixture
+        .server
+        .set_reply(200, r#"{"result":"already_used"}"#);
+    fixture.pass_the_spend_bound();
+    fixture.restart();
+    fixture.poll().await;
+    let all = vec![first, newest.clone(), newest];
+    assert_eq!(fixture.sent(), all);
+    fixture.pass_the_spend_bound();
+    fixture.poll().await;
+    assert_eq!(fixture.sent(), all, "`already_used` is final");
+}
+
 /// The reply was lost but the use landed: Claude now states one reset fewer,
 /// so the next use would have a new id. It must wait for the old request's
 /// answer, which Claude gives without using anything.
@@ -1389,6 +1476,8 @@ fn logs_state_each_use_and_each_new_reason_without_identifying_the_grant() {
             "refused",
             "backoff",
             "spend_bound",
+            "nothing_to_reset",
+            "limit_not_reached",
             "reset",
             "spend_bound",
         ],
@@ -1449,12 +1538,14 @@ async fn logged_scenario() {
     }
     fixture.restart();
     fixture.poll().await;
-    fixture.server.set_reply(200, r#"{"result":"reset"}"#);
-    fixture.pass_the_spend_bound();
-    for _ in 0..3 {
-        fixture.poll().await;
+    for reply in [NOT_LIMITED, RESET] {
+        fixture.server.set_reply(200, reply);
+        fixture.pass_the_spend_bound();
+        for _ in 0..3 {
+            fixture.poll().await;
+        }
     }
-    assert_eq!(fixture.sent().len(), 2);
+    assert_eq!(fixture.sent().len(), 3);
     let journal = std::fs::read_to_string(&fixture.journal).unwrap();
     for private in ["grant-", "synthetic grant label", "example.com"] {
         assert!(!journal.contains(private), "{journal}");

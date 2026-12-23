@@ -662,8 +662,14 @@ impl RedemptionRecord {
     }
 
     fn answers(&self, request_id: &str) -> bool {
-        self.redeem_request_id == request_id
-            || self.reply_request_ids.iter().any(|id| id == request_id)
+        self.request_ids().any(|id| id == request_id)
+    }
+
+    /// The id that was sent, and those of later presses that it answers.
+    fn request_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.redeem_request_id)
+            .chain(&self.reply_request_ids)
+            .map(String::as_str)
     }
 
     fn outcome(&self) -> Result<(ConsumeOutcome, DateTime<Utc>), JournalError> {
@@ -778,10 +784,14 @@ pub enum Reservation {
 /// What the journal allows an automatic Claude use to send; see
 /// [`ResetCoordinator::claude_spend_fence`].
 pub(crate) enum ClaudeSpendFence {
-    Open,
+    /// A request for this use may be sent, under this id.
+    Open { request_id: String },
     /// Inside the 30-minute bound of an earlier request.
     Recent,
-    /// This request id already has its answer.
+    /// Inside the bound of a request for this same use that Claude answered
+    /// with `not_limited`.
+    LimitNotReached,
+    /// This use already has its final answer.
     Answered,
     /// An earlier request is not finished: Claude has not decided it, or it
     /// declined this same grant. Only that request may be sent, under its own
@@ -2659,8 +2669,12 @@ impl ResetCoordinator {
         }))
     }
 
-    /// Whether an automatic use of the Claude grant `grant_id` under
-    /// `request_id` may be sent now.
+    /// Whether an automatic use of the Claude grant `grant_id` may be sent now,
+    /// and under which id. `first_id` is the id of the first request for it.
+    ///
+    /// After `not_limited`, which used nothing, the use is asked for again
+    /// under the next number. The newest number in the journal counts, so an
+    /// answered id is never taken twice.
     ///
     /// It follows the reservation's rule: a request that Claude declined is
     /// over once another grant is asked for, and any other unfinished request
@@ -2671,7 +2685,7 @@ impl ResetCoordinator {
     pub(crate) fn claude_spend_fence(
         &self,
         account_id: &str,
-        request_id: &str,
+        first_id: &str,
         grant_id: &str,
         now: DateTime<Utc>,
     ) -> Result<ClaudeSpendFence, JournalError> {
@@ -2680,7 +2694,23 @@ impl ResetCoordinator {
         let mut own = records
             .iter()
             .filter(|record| record.is_for(CLAUDE_PROVIDER, account_id));
+        // The newest finished request for this use, and whether any of them
+        // got a final answer.
+        let (mut newest, mut finished) = (0, false);
         for record in own.clone() {
+            if let Some(number) = record
+                .request_ids()
+                .filter_map(|id| crate::claude_resets::request_number(first_id, id))
+                .max()
+                .filter(|_| record.status != JournalStatus::Pending)
+            {
+                newest = newest.max(number);
+                if record.outcome != Some(ConsumeOutcome::NothingToReset) {
+                    finished = true;
+                } else if inside_spend_bound(parse_record_latest_time(record)?, now) {
+                    return Ok(ClaudeSpendFence::LimitNotReached);
+                }
+            }
             // Whatever became of it, a request holds the bound.
             if record.status != JournalStatus::Resolved
                 && inside_spend_bound(parse_record_latest_time(record)?, now)
@@ -2691,10 +2721,7 @@ impl ResetCoordinator {
         if recent_spend_bound_at(&records, CLAUDE_PROVIDER, account_id, now)?.is_some() {
             return Ok(ClaudeSpendFence::Recent);
         }
-        if own
-            .clone()
-            .any(|record| record.status != JournalStatus::Pending && record.answers(request_id))
-        {
+        if finished {
             return Ok(ClaudeSpendFence::Answered);
         }
         let pending = own.find(|record| record.status == JournalStatus::Pending);
@@ -2710,7 +2737,13 @@ impl ResetCoordinator {
             },
             // The reservation abandons a declined request for another grant, and
             // one that names no grant.
-            _ => ClaudeSpendFence::Open,
+            _ if newest == 0 => ClaudeSpendFence::Open {
+                request_id: first_id.to_string(),
+            },
+            _ => crate::claude_resets::request_id_after(first_id, newest)
+                .map_or(ClaudeSpendFence::Answered, |request_id| {
+                    ClaudeSpendFence::Open { request_id }
+                }),
         })
     }
 

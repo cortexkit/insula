@@ -1362,6 +1362,11 @@ cannot be read. If Claude declined it (`ineligible` or
 marked abandoned and the new request starts. Either way at least 30 minutes pass
 between two requests.
 
+Claude can answer `not_limited`: that reset works only while its limit is
+reached. Nothing was used, so the reset is asked for again after the 30 minutes,
+under a new request id that ends in a number (`-2`, `-3`, ...). `reset` and
+`already_used` are final.
+
 When a reset inside the time limit is not used, the log says why, once until the
 reason changes:
 `claude reset withheld for account_id=<id> reason=<code>: ...`. The codes are:
@@ -1372,9 +1377,10 @@ reason changes:
 | `not_usable_now` | Claude does not say that the reset can be used now |
 | `not_next_grant` | Claude names another reset as the next one |
 | `spend_bound` | a request for this account was sent in the last 30 minutes |
+| `limit_not_reached` | Claude answered in the last 30 minutes that this reset needs its limit reached (`not_limited`) |
 | `backoff` | the last automatic request failed; it waits until the cooldown that Claude stated ends, or for 30 minutes |
 | `pending` | an earlier request is not finished, and its own reset does not meet the conditions or cannot be read |
-| `already_answered` | Claude has already answered the request for this use |
+| `already_answered` | the request for this use has its final answer |
 | `account_changed` | the credential now belongs to another account; tried again after 5 minutes |
 | `lookup_failed` | the credential or the organization could not be read; tried again after 5 minutes |
 | `journal_unusable` | the redemption journal could not be read or written |
@@ -1407,6 +1413,9 @@ is always what Claude reported.
 `a_declined_request_is_not_repeated_for_a_different_grant`,
 `a_declined_request_for_the_same_grant_is_repeated_once_in_30_minutes`,
 `a_manual_and_an_automatic_use_block_each_other_for_30_minutes`,
+`not_limited_first_and_reset_later_uses_the_grant_once`,
+`the_number_of_a_request_after_not_limited_survives_a_restart`,
+`a_lost_reply_after_not_limited_repeats_the_newest_id`,
 `the_published_reading_is_the_same_with_the_setting_on_and_off`.
 
 <a id="an-exhausted-window-may-carry-no-reset-at-all"></a>

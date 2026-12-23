@@ -291,7 +291,8 @@ pub(crate) struct AutoUse {
     pub(crate) grant_id: String,
     pub(crate) kind: &'static str,
     pub(crate) ends_at: DateTime<Utc>,
-    /// The same for every attempt at this one use, also after a restart.
+    /// The id of the first request for this use, the same after a restart. The
+    /// journal decides which number is sent; see [`request_id_after`].
     pub(crate) request_id: String,
     pub(crate) withheld: Option<&'static str>,
 }
@@ -342,7 +343,7 @@ fn refused_as_not_next(held: &HeldResets, grant: &HeldGrant) -> bool {
         .is_some_and(|next| *next != grant.id)
 }
 
-/// The request id of one automatic use of `grant`.
+/// The id of the first request for one automatic use of `grant`.
 ///
 /// Kind, end and resets left can be equal for two grants of one promotion, in
 /// one account or in two. Claude or the journal would then take the second use
@@ -361,6 +362,25 @@ fn auto_request_id(account_id: &str, grant: &HeldGrant, ends_at: DateTime<Utc>) 
         ends_at.timestamp(),
         grant.resets_left
     )
+}
+
+/// Which request for the use whose first id is `first_id` has the id `id`, or
+/// `None` when it is a request for something else.
+pub(crate) fn request_number(first_id: &str, id: &str) -> Option<u32> {
+    match id.strip_prefix(first_id)? {
+        "" => Some(1),
+        rest => rest.strip_prefix('-')?.parse().ok(),
+    }
+}
+
+/// The id of the request after request `number` for the same use, or `None`
+/// when Claude would refuse it as too long.
+///
+/// Claude and the journal both keep the answer to an id, so a use that Claude
+/// answered with `not_limited` needs a new one to be asked for again.
+pub(crate) fn request_id_after(first_id: &str, number: u32) -> Option<String> {
+    let id = format!("{first_id}-{}", number.checked_add(1)?);
+    valid_request_id(&id).then_some(id)
 }
 
 /// The grant to use automatically, of those of `account_id` that end within
