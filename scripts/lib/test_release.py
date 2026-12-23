@@ -338,6 +338,22 @@ esac
         self.assertEqual(self.git("for-each-ref", "refs/tags"), "")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_a_bump_that_landed_with_a_rehearsal_is_tagged_as_it_is(self):
+        for path in ("crates/quota-core/Cargo.toml", "crates/quota-module/Cargo.toml", "Cargo.lock"):
+            file = self.repo / path
+            file.write_text(file.read_text().replace("0.2.0", "0.2.1"))
+        self.notes()
+        sha = self.git("rev-parse", "HEAD")
+        self.env["LIVE_FIXTURE"] = "1"
+        passed = self.invoke("0.2.1")
+        self.assertEqual(passed.returncode, 0, passed.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), sha)
+        calls = self.calls.read_text()
+        self.assertIn(f"git tag -a v0.2.1 {sha}", calls)
+        self.assertIn("real_daemon_e2e", calls)
+        for skipped in ("git commit", "cargo update", "train release"):
+            self.assertNotIn(skipped, calls)
+
     def test_failure_after_mocked_tag_names_publication_boundary(self):
         self.notes()
         self.env.update(LIVE_FIXTURE="1", WORKFLOW_RC="1")

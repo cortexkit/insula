@@ -51,6 +51,11 @@ uploads the ZIPs and checksum sidecars as workflow artifacts. It checks each
 binary's `--version` against the crate version, without requiring a release tag.
 It does not create a tag or publish a GitHub Release.
 
+When the core that `release-manifest.json` names isn't public yet, the release
+command refuses. Land the version bump on its own then, rehearse, and run the
+release command when the core is out: it sees that the crates carry the version
+already, commits nothing, and tags the landed commit.
+
 Each ZIP contains the executable and the generated `THIRD-PARTY-NOTICES.md` at
 its root. The workflow verifies the notices against a fresh generation before
 checksumming and uploading the finished ZIP.

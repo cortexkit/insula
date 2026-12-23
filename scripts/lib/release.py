@@ -71,6 +71,12 @@ def crate_updates(version):
     return replacements
 
 
+def is_bumped(version):
+    """Whether both crates carry `version` already, from a rehearsal's landing."""
+    crates = [Path(f"crates/{name}/Cargo.toml") for name in ("quota-core", "quota-module")]
+    return all(tomllib.loads(p.read_text())["package"]["version"] == version for p in crates)
+
+
 def bump(version):
     for path, updated in crate_updates(version):
         path.write_text(updated)
@@ -131,7 +137,10 @@ def main():
     elif command == "bump":
         bump(*args)
     elif command == "check-crates":
-        crate_updates(*args)
+        if not is_bumped(*args):
+            crate_updates(*args)
+    elif command == "is-bumped":
+        return 0 if is_bumped(*args) else 1
     elif command == "check-lock":
         check_lock(*args)
     elif command == "publication":

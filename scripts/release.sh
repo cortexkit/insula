@@ -87,6 +87,10 @@ notes=".cortexkit/release-notes/$tag.md"
 [ -s "$notes" ] || refuse "missing or empty $notes"
 floor=$("$python" "$helper" floor release-manifest.json) || refuse "invalid release-manifest.json requires_core"
 "$python" "$helper" check-crates "$version" || refuse "crate version bump is not valid"
+# A rehearsal before the public core exists lands the bump first. Then this
+# release has nothing left to commit: master already is the release commit.
+bumped=0
+if "$python" "$helper" is-bumped "$version"; then bumped=1; fi
 [ "$(git config user.email)" = '94532+ualtinok@users.noreply.github.com' ] || refuse "git user.email is not the release identity"
 gh auth status || refuse "GitHub CLI is not authenticated"
 
@@ -111,7 +115,7 @@ curl --fail --location --silent --show-error --max-time 120 "$core_url" -o "$scr
 curl --fail --location --silent --show-error --max-time 60 "$core_url.sha256" -o "$scratch/$asset.sha256" || refuse "cannot download core checksum"
 core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch") || refuse "public core checksum/executable verification failed"
 
-if [ "$dry_run" = 0 ]; then
+if [ "$dry_run" = 0 ] && [ "$bumped" = 0 ]; then
     cp Cargo.lock "$scratch/Cargo.lock.before"
     cp crates/quota-core/Cargo.toml "$scratch/quota-core.before"
     cp crates/quota-module/Cargo.toml "$scratch/quota-module.before"
@@ -139,6 +143,7 @@ if [ "$dry_run" = 1 ]; then
     exit 0
 fi
 
+if [ "$bumped" = 0 ]; then
 # Commit only the intended bump. Foreign edits must not hitch a ride on a release.
 foreign=$(git status --porcelain --untracked-files=all -- . ':!Cargo.lock' ':!crates/quota-core/Cargo.toml' ':!crates/quota-module/Cargo.toml')
 [ -z "$foreign" ] || refuse "foreign changes appeared during release preparation: $foreign"
@@ -150,9 +155,10 @@ MSG
 then
     refuse "cannot commit version bump"
 fi
+fi
 release_sha=$(git rev-parse HEAD)
 bump_uncommitted=0
-scripts/train.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
+[ "$bumped" = 1 ] || scripts/train.sh "release-$version" || refuse "release train failed; bump commit $release_sha remains local or on its train branch"
 git fetch origin '+refs/heads/master:refs/remotes/origin/master' || refuse "cannot verify landed master"
 [ "$(git rev-parse origin/master)" = "$release_sha" ] || refuse "origin/master is not the release commit $release_sha"
 landed="$release_sha"
