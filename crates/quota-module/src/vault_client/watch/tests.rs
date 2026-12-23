@@ -10,6 +10,15 @@ enum Opening {
     Unknown,
     End,
     Refused,
+    /// A vault that has just started: it isn't ready until the list has been
+    /// asked for this often.
+    NotReady(u64),
+}
+
+fn not_ready() -> Value {
+    serde_json::json!({"result":{"error":{
+        "class":"transient","code":"grant_revocations_pending"
+    }}})
 }
 
 struct Stub {
@@ -75,17 +84,27 @@ impl Stub {
                                 assert!(frame.header.flags.is_subscription());
                                 assert_eq!(request["params"], serde_json::json!({}));
                                 opened.fetch_add(1, Ordering::Relaxed);
-                                let result = match if denied { Opening::Refused } else if upgraded { Opening::Notice } else { opening } {
+                                let result = match if denied { Opening::Refused } else if upgraded { Opening::Notice } else {
+                                    match opening {
+                                        Opening::NotReady(refused) if listed.load(Ordering::Relaxed) >= refused => Opening::Notice,
+                                        opening => opening,
+                                    }
+                                } {
                                     Opening::Notice => reply(&frame, FrameType::StreamData, notice(1, &view, "epoch", "keys")),
                                     Opening::Unknown => reply(&frame, FrameType::Error, serde_json::json!({"code":"unknown_method"})),
                                     Opening::End => reply(&frame, FrameType::StreamEnd, Value::Null),
                                     Opening::Refused => reply(&frame, FrameType::Response, serde_json::json!({"result":{"error":{"class":"permanent","code":"not_found"}}})),
+                                    Opening::NotReady(_) => reply(&frame, FrameType::Response, not_ready()),
                                 };
                                 held = Some(frame);
                                 result
                             }
                             "credential.list_scoped" => {
-                                listed.fetch_add(1, Ordering::Relaxed);
+                                let read = listed.fetch_add(1, Ordering::Relaxed);
+                                if matches!(opening, Opening::NotReady(refused) if read < refused) {
+                                    write_frame(&mut socket, &reply(&frame, FrameType::Response, not_ready())).await.unwrap();
+                                    continue;
+                                }
                                 if denied {
                                     write_frame(&mut socket, &reply(&frame, FrameType::Response,
                                         serde_json::json!({"result":{"error":{"class":"permanent","code":"not_found"}}}))).await.unwrap();
@@ -519,4 +538,36 @@ async fn watch_asks_again_soon_while_the_module_is_not_recognised() {
     }));
     stub.minute().await;
     assert!(stub.turn().await.unwrap().is_ok());
+}
+
+/// After a reboot the vault and this module start together, and the vault isn't
+/// ready at once. The accounts then came a minute late.
+#[tokio::test]
+async fn watch_asks_a_vault_that_is_still_starting_again_soon() {
+    let stub = Stub::new(Opening::NotReady(2)).await;
+    assert_eq!(stub.turn().await.unwrap(), Err(VaultGetError::Transient));
+    assert!(stub.turn().await.is_none(), "not on every scheduler turn");
+    let answered = async {
+        loop {
+            stub.client.scoped_changed().await;
+            if let Some(Ok(list)) = stub.turn().await {
+                return list;
+            }
+        }
+    };
+    tokio::time::timeout(RECOGNITION_RETRY * 4, answered)
+        .await
+        .unwrap();
+    assert_eq!(stub.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(stub.client.vault_list_watch(), "watching");
+}
+
+/// Only the first list is asked for so often, and only for a minute.
+#[tokio::test]
+async fn watch_keeps_its_backoff_when_the_vault_stays_away() {
+    let stub = Stub::new(Opening::NotReady(u64::MAX)).await;
+    stub.client.watch.lock().await.waiting_since = Some(Instant::now() - FIRST_LIST_PATIENCE);
+    assert_eq!(stub.turn().await.unwrap(), Err(VaultGetError::Transient));
+    let next = stub.client.watch.lock().await.next_attempt.unwrap();
+    assert!(next - Instant::now() > RECOGNITION_RETRY * 2);
 }

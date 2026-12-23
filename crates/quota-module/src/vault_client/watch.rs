@@ -74,7 +74,14 @@ pub(super) struct InventoryWatch {
     unsupported: Option<Unsupported>,
     dirty: bool,
     confirming_refusal: bool,
+    /// When the first list was asked for, until one has been read.
+    waiting_since: Option<Instant>,
+    read_once: bool,
 }
+
+/// How long the first list is asked for at a quick pace. After that the
+/// ordinary backoff applies.
+const FIRST_LIST_PATIENCE: Duration = Duration::from_secs(60);
 
 impl VaultClient {
     pub fn vault_list_watch(&self) -> &'static str {
@@ -94,6 +101,23 @@ impl VaultClient {
 impl InventoryWatch {
     fn health(&self, client: &VaultClient, state: u8) {
         client.state.watch_health.store(state, Ordering::Relaxed);
+    }
+
+    /// Whether no list has been read since the start and the vault may simply
+    /// not be ready. Both start together after a reboot, and it answers with a
+    /// transient refusal until it has loaded everything.
+    fn first_list_pending(
+        &mut self,
+        result: &Result<CompleteScopedListResult, VaultGetError>,
+        now: Instant,
+    ) -> bool {
+        let since = *self.waiting_since.get_or_insert(now);
+        !self.read_once
+            && now.saturating_duration_since(since) < FIRST_LIST_PATIENCE
+            && matches!(
+                result,
+                Err(VaultGetError::Transient | VaultGetError::Unavailable)
+            )
     }
 
     fn retry_later(&mut self) {
@@ -323,7 +347,9 @@ impl InventoryWatch {
         self.dirty = false;
         self.last_read = Some(now);
         let result = client.list_scoped().await;
+        let first_list_pending = self.first_list_pending(&result, now);
         if let Ok(snapshot) = &result {
+            self.read_once = true;
             self.tracker.inventory_read(snapshot.view.clone());
         } else {
             // A failed read must be retried even if the producer sends no new digest.
@@ -338,10 +364,10 @@ impl InventoryWatch {
                     0
                 },
             );
-            if client.recognition_pending(now) {
+            if client.recognition_pending(now) || first_list_pending {
                 // The daemon recognises a module a second or two after its start,
-                // and the ordinary backoff would leave it without its accounts
-                // for a minute.
+                // the vault may start at the same time, and the ordinary backoff
+                // would leave this module without its accounts for a minute.
                 self.failures = 0;
                 self.next_attempt = Some(now + RECOGNITION_RETRY);
                 self.last_read = now.checked_sub(POLL_INTERVAL - RECOGNITION_RETRY);
