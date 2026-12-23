@@ -2063,6 +2063,9 @@ fn manifest(
         // here indefinitely -- no consumer branches on it, so no consumer notices --
         // and why the fix is to make each one true rather than to make both absent.
         .trust_tier(Some(TrustTier::FirstParty))
+        // Insula runs no plugins or other people's programs. This has to be said:
+        // the daemon never marks a module that leaves it out as one of its own.
+        .hosts_third_party_code(false)
         // The name people see in the apps and `ck` listings, from the fleet's
         // agreed list of plain module names; the module id stays `insula`.
         .display_name(Some(DISPLAY_NAME.to_string()))
@@ -2284,6 +2287,27 @@ fn manifest(
                     .to_string(),
             ),
         },
+        SelfSignalDeclaration {
+            name: "claude_saved_reset_consume".to_string(),
+            kind: SelfSignalKind::Other("mutation".to_string()),
+            effect: SelfSignalEffect::Mutate,
+            anchored_to: SignalAnchor::Event {
+                event: "a Claude saved reset that ends soon".to_string(),
+            },
+            cadence: Some(SignalCadence::Derived {
+                source: "claude.auto_use_resets in quota settings, applied live; \
+                         health.check quotaConfig reports the value in force"
+                    .to_string(),
+            }),
+            domain: Some("provider-usage".to_string()),
+            note: Some(
+                "Spends a saved Claude reset, which lowers the account's used percent \
+                 upstream before the window's own reset time. Disabled unless \
+                 claude.auto_use_resets is set. Nothing on the reading marks it: \
+                 usedPercent is Claude's own figure, and savedResets drops by one."
+                    .to_string(),
+            ),
+        },
     ]))
     // Built through `build_provenance` rather than as a struct literal, and that
     // is the difference between declaring these facts and declaring them in a
@@ -2452,6 +2476,12 @@ mod tests {
     /// through callosum is refused as not exposed. The plain reads must stay
     /// unary, or the daemon would treat them as streams.
     #[test]
+    fn manifest_says_that_insula_runs_no_third_party_code() {
+        let wire = serde_json::to_value(manifest(DEFAULT_MODULE_ID, None)).unwrap();
+        assert_eq!(wire["hosts_third_party_code"], false);
+    }
+
+    #[test]
     fn the_manifest_flag_prints_the_registered_manifest() {
         let printed = answer_informational_flag(&["--manifest".into()]).unwrap();
         let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
@@ -2504,8 +2534,9 @@ mod tests {
                 "vault_refresh_on_read",
                 "vault_auth_failure_report",
                 "codex_banked_reset_consume",
+                "claude_saved_reset_consume",
             ],
-            "every signal must survive: the observer and the three mutators"
+            "every signal must survive: the observer and the four mutators"
         );
 
         let mutators: Vec<&str> = signals
@@ -2519,6 +2550,7 @@ mod tests {
                 "vault_refresh_on_read",
                 "vault_auth_failure_report",
                 "codex_banked_reset_consume",
+                "claude_saved_reset_consume",
             ],
             "each mutator must be declared as one; downgrading any to an observer \
                  tells the fleet its effect can be subtracted after the fact"
