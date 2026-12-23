@@ -227,6 +227,21 @@ fn decode_pool(
     }
 }
 
+/// Whether the reply lists this plan's limits and the week isn't among them.
+///
+/// `usages` names only the limits a plan has. Kimi still sends the older `usage`
+/// counter beside it, which stays at zero for a plan without a weekly limit, so
+/// a zero there must not become a weekly window. A counter above zero is real
+/// use and is still published. An unreadable `limit_7d` is not a missing one,
+/// and a reply without any readable pool states nothing.
+fn omits_weekly_limit(usages: Option<&serde_json::Value>, pools: &CodingPools) -> bool {
+    let names_a_limit = pools.session.is_some() || pools.monthly.is_some();
+    names_a_limit
+        && usages
+            .and_then(|usages| usages.get("limit_7d"))
+            .is_none_or(serde_json::Value::is_null)
+}
+
 fn decode_pools(value: Option<&serde_json::Value>) -> (CodingPools, Vec<&'static str>) {
     let mut refusals = Vec::new();
     let Some(value) = value.filter(|value| !value.is_null()) else {
@@ -510,7 +525,13 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         WEEKLY_MINUTES,
         Some(WEEKLY_MINUTES),
     )
-    .or_else(|| weekly.and_then(|detail| window_from_detail(detail, Some(WEEKLY_MINUTES))));
+    .or_else(|| {
+        weekly
+            .and_then(|detail| window_from_detail(detail, Some(WEEKLY_MINUTES)))
+            .filter(|window| {
+                window.used_percent > 0.0 || !omits_weekly_limit(response.usages.as_ref(), &pools)
+            })
+    });
     let rate_limit = response.limits.as_ref().and_then(|limits| limits.first());
     let detail = rate_limit.and_then(|limit| limit.detail.as_ref());
     // Responses without window metadata use the existing five-hour fallback.
@@ -1195,6 +1216,40 @@ mod tests {
         let secondary = usage.secondary.unwrap();
         assert_eq!(secondary.used_percent, 10.0);
         assert_eq!(secondary.window_minutes, Some(300));
+    }
+
+    /// Kimi's page shows no weekly limit for such a plan, while the old counter
+    /// still says 0% with a reset of its own.
+    #[test]
+    fn a_zero_counter_is_no_weekly_window_when_the_plan_lists_none() {
+        let body = |used: u32, usages: &str| {
+            format!(
+                r#"{{"usage": {{"limit": "100", "used": "{used}", "remaining": "{}",
+                    "resetTime": "2026-12-24T18:08:28Z"}}, "usages": {usages}}}"#,
+                100 - used
+            )
+        };
+        let weekly = |used, usages| {
+            normalize_usage(body(used, usages).as_bytes())
+                .unwrap()
+                .primary
+        };
+        const MONTH: &str = r#"{"limit_month_total": {"used_ratio": 0.7337}}"#;
+        const MONTH_AND_NULL_WEEK: &str =
+            r#"{"limit_7d": null, "limit_month_total": {"used_ratio": 0.7337}}"#;
+        const FIVE_HOURS: &str = r#"{"limit_5h": {"used_ratio": 0.31}}"#;
+        for usages in [MONTH, MONTH_AND_NULL_WEEK, FIVE_HOURS] {
+            assert!(weekly(0, usages).is_none(), "{usages}");
+            assert_eq!(weekly(19, usages).unwrap().used_percent, 19.0, "{usages}");
+        }
+        // A plan that has a weekly limit keeps it at 0%, and so does a reply
+        // that doesn't say which limits the plan has.
+        const WEEK: &str = r#"{"limit_7d": {"used_ratio": 0.0}}"#;
+        const UNREADABLE_WEEK: &str =
+            r#"{"limit_7d": "none", "limit_month_total": {"used_ratio": 0.7337}}"#;
+        for usages in [WEEK, UNREADABLE_WEEK, "{}", "null"] {
+            assert_eq!(weekly(0, usages).unwrap().used_percent, 0.0, "{usages}");
+        }
     }
 
     #[test]

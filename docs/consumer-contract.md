@@ -1161,6 +1161,9 @@ unchanged and do not carry `modelScope`.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
+- **`kimi-for-coding`** publishes a weekly window only when the plan has one. Kimi
+  still sends an old weekly counter at 0% for a plan without it, and that isn't
+  published: `primary` is then absent, and the 5-hour window stays in `secondary`.
 - **`kimi-for-coding`** and **`kimi`** publish the membership's monthly total as
   the named extra `kimi-monthly`, with `windowKind: "monthly"` and no
   `windowMinutes`, whether an API key or a web session supplied it. For
