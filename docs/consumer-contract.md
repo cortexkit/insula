@@ -446,7 +446,8 @@ within 45 seconds:
 ```
 
 `kind` is absent for `codex`, and `remaining` when it isn't known. After `used` the
-account's next reading opens it, not this answer.
+account may take work again only once its next reading shows room. This answer alone
+doesn't allow that.
 
 | `reason` | Meaning |
 |---|---|

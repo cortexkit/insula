@@ -284,7 +284,8 @@ Invented ids only, and fixed times. Every file is made by the code that insula r
 about the provider's other accounts.\n\n\
 `answer-used-claude.json` and `answer-used-codex.json` are the answer after a use. `kind`\n\
 is only there for Claude, and `remaining` only when it is known (the ChatGPT sample has\n\
-none). The account's next reading opens it, not this answer.\n\n\
+none). Give the account work only once its next reading shows room, not because of this\n\
+answer.\n\n\
 `answer-none-<reason>.json` is one answer per reason. `retry_after_ms` is optional. Treat\n\
 an unknown `reason` like `failed`, and an unknown `outcome` like `none`.\n\n\
 `usage-get-*.json` are replies of `usage.get` without accounts, for the member\n\

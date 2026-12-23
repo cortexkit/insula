@@ -9,7 +9,8 @@ about the provider's other accounts.
 
 `answer-used-claude.json` and `answer-used-codex.json` are the answer after a use. `kind`
 is only there for Claude, and `remaining` only when it is known (the ChatGPT sample has
-none). The account's next reading opens it, not this answer.
+none). Give the account work only once its next reading shows room, not because of this
+answer.
 
 `answer-none-<reason>.json` is one answer per reason. `retry_after_ms` is optional. Treat
 an unknown `reason` like `failed`, and an unknown `outcome` like `none`.
