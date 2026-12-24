@@ -460,6 +460,8 @@ pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// which is nothing for a poller -- for the removal of a whole failure class.
 /// Reuse WITHIN a tick is preserved, which is the reuse that matters: providers
 /// making several calls per fetch make them seconds apart.
+// The last resort below is a default client, allowed only here (see clippy.toml).
+#[allow(clippy::disallowed_methods)]
 pub fn provider_client() -> reqwest::Client {
     client_builder()
         .build()
@@ -510,8 +512,8 @@ pub(crate) fn provider_client_without_redirects() -> Result<reqwest::Client, Fet
 /// them again with a certificate that only the computer's list has. The built-in list
 /// alone would refuse every provider there. It still decides first; the computer's list
 /// is read only for an issuer it doesn't know (see the `cortexkit-tls` crate).
-// The one place a client is built for providers, so the lint that sends every
-// other site here is allowed only here (see clippy.toml).
+// The one place that builds these settings, so the lint that sends every other site
+// here is allowed here (see clippy.toml).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     static TLS: std::sync::OnceLock<Option<rustls::ClientConfig>> = std::sync::OnceLock::new();
