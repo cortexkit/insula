@@ -72,6 +72,8 @@ const USD: &str = "USD";
 /// Vercel documents the Token Pass window as a fixed 5-hour one. The reply
 /// carries no length of its own.
 const TOKEN_PASS_WINDOW_MINUTES: i64 = 5 * 60;
+/// How many objects deep a field that is read can lie: `token_pass.window.limit`.
+const FIELD_DEPTH: u8 = 3;
 
 /// Reads one environment variable as `env::first_env` does.
 ///
@@ -311,13 +313,18 @@ fn token_pass_window(pass: &Value, unreadable: &mut Vec<&'static str>) -> Option
 /// `serde_json` refuses the whole text for one such number, and a field that can't be
 /// read must not cost the balance beside it. The number is kept as its own text, which no
 /// field here accepts as an amount.
-fn read_json(text: &str) -> Option<Value> {
+///
+/// Every field read here lies at most `depth` objects deep. What is deeper is kept as
+/// text: following a reply that nests without end would exhaust the stack.
+fn read_json(text: &str, depth: u8) -> Option<Value> {
     if let Ok(value) = serde_json::from_str(text) {
         return Some(value);
     }
+    let depth = depth.checked_sub(1)?;
     let fields: HashMap<String, &RawValue> = serde_json::from_str(text).ok()?;
     let fields = fields.into_iter().map(|(name, raw)| {
-        let value = read_json(raw.get()).unwrap_or_else(|| Value::String(raw.get().to_string()));
+        let value =
+            read_json(raw.get(), depth).unwrap_or_else(|| Value::String(raw.get().to_string()));
         (name, value)
     });
     Some(Value::Object(fields.collect()))
@@ -332,7 +339,7 @@ pub(crate) fn normalize_credits(body: &[u8]) -> Result<Credits, FetchError> {
     // unexpected body reaches the published error.
     let value = std::str::from_utf8(body)
         .ok()
-        .and_then(read_json)
+        .and_then(|text| read_json(text, FIELD_DEPTH))
         .ok_or_else(|| FetchError::Decode("vercel credits: the answer is not JSON".to_string()))?;
     let balance = decimal_amount(value.get("balance"), "balance")?;
     let spent = decimal_amount(value.get("total_used"), "total_used")?;
@@ -1009,6 +1016,21 @@ mod tests {
             assert_eq!(pools, without.pools, "{granted}");
             assert_eq!(credits.usage, without.usage, "{granted}");
         }
+    }
+
+    /// Both numbers lie at the deepest place that is read, and the nested reply is one
+    /// that would end the whole module if it were followed to its end.
+    #[test]
+    fn an_unreadable_number_or_endless_nesting_costs_only_itself() {
+        let pass = r#"{"remaining":"5.00","window":{"limit":1e999,"used":"1"}}"#;
+        let credits = normalize_credits(with_pass(pass).as_bytes()).unwrap();
+        assert_eq!(credits.pools[1].remaining, usd(500, 2));
+        assert_eq!(credits.usage.primary, None);
+
+        let nested = format!("{}1{}", r#"{"a":"#.repeat(200_000), "}".repeat(200_000));
+        let pass = format!(r#"{{"remaining":"5.00","other":{nested}}}"#);
+        let credits = normalize_credits(with_pass(&pass).as_bytes()).unwrap();
+        assert_eq!(credits.pools[1].remaining, usd(500, 2));
     }
 
     /// How much is left can be unknown while the size is stated.
