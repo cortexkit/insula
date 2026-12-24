@@ -528,6 +528,9 @@ Reply: `{"result":{"accepted":1,"ignored":[]}}`. Ignored rows carry `reason` and
 
 Claude parses `anthropic-ratelimit-unified-5h-*` and `7d-*`: finite utilization
 fractions become clamped percentages, and epoch-second resets become RFC 3339 Z.
+Its headers state whole percents and its poll states tenths. A whole percent below
+100 that is less than one point from a held tenth keeps the held figure and
+advances only the reading's time.
 Codex parses only default `x-codex-primary-*` / `x-codex-secondary-*` headers
 (`used-percent`, `window-minutes`, `reset-at`), or a `codex.rate_limits` frame's
 `rate_limits.primary/secondary` (`used_percent`, `window_minutes`, `reset_at`).
@@ -1152,6 +1155,9 @@ unchanged and do not carry `modelScope`.
 
 #### Provider-specific window shapes
 
+- **`claude`** `usedPercent` is Claude's exact figure, with one decimal, where Claude
+  sends one. Claude's own page and its whole percent are rounded up, so they can
+  show up to one point more (33 for 32.2, or 100 for 99.1).
 - **`claude`** five-hour `primary` and weekly `secondary` may come from model-call
   readings and then be fresher than Fable (`extraRateWindows`), tertiary, saved
   resets, breakdowns and Extra usage. Those poll-only fields are at most about

@@ -233,15 +233,18 @@ impl Registry {
                     if let Some(update) =
                         matching_window(&windows, held, index, &observation.provider)
                     {
-                        if guard_window(
+                        let new_period = guard_window(
                             held,
                             update,
                             incoming,
                             prev.poll_window_used_percent[index],
-                        )? {
+                        )?;
+                        if new_period {
                             next.poll_window_used_percent[index] = None;
                         }
-                        held.used_percent = update.used_percent;
+                        if new_period || !only_rounded(held.used_percent, update.used_percent) {
+                            held.used_percent = update.used_percent;
+                        }
                         // A reply that states no reset keeps the held reset time.
                         if update.resets_at.is_some() {
                             held.resets_at = update.resets_at.clone();
@@ -299,6 +302,16 @@ fn matching_window<'a>(
     } else {
         [windows.primary.as_ref(), windows.secondary.as_ref()][index]
     }
+}
+
+/// Whether a reply's whole percent only repeats the poll's exact one.
+///
+/// Claude's usage endpoint states tenths and its reply headers whole percents,
+/// so within one point the held figure is the better one, and taking the other
+/// would make the figure jump back and forth. A full 100 is always taken: the
+/// account may be refused from there on.
+fn only_rounded(held: f64, update: f64) -> bool {
+    held.fract() != 0.0 && update.fract() == 0.0 && update < 100.0 && (update - held).abs() < 1.0
 }
 
 /// Check the reading, returning whether it establishes a different reset period.
@@ -515,6 +528,54 @@ mod tests {
         );
         assert_eq!(registry.drop_page(None).await.drops.len(), 1);
         assert_eq!(registry.call_observation_metrics().applied, 1);
+    }
+
+    #[test]
+    fn a_whole_percent_replaces_an_exact_one_only_when_it_says_more() {
+        for (held, update, repeats) in [
+            (21.5, 22.0, true),
+            (21.5, 21.0, true),
+            (21.5, 23.0, false),
+            // Nothing is known more exactly here.
+            (21.0, 22.0, false),
+            (21.5, 21.9, false),
+            // The account may be refused from now on.
+            (99.4, 100.0, false),
+        ] {
+            assert_eq!(only_rounded(held, update), repeats, "{held} then {update}");
+        }
+    }
+
+    /// Between two polls that say 20.4, a reply's 0.21 must not show as 21.
+    #[tokio::test]
+    async fn a_reply_keeps_the_polls_exact_percent_and_confirms_its_time() {
+        let registry = registry().await;
+        let key = SlotKey::new(
+            "claude",
+            CredentialHandle::scoped("oauth:claude:synthetic", "oauth"),
+        );
+        {
+            let mut store = registry.store.lock().unwrap();
+            let prev = store.get(&key).unwrap().clone();
+            let mut exact = prev.clone();
+            let usage = exact.entry.as_mut().unwrap().usage.as_mut().unwrap();
+            let window = usage.primary.as_mut().unwrap();
+            window.used_percent = 20.4;
+            window.resets_at = Some("2026-09-26T03:40:00Z".into());
+            exact.poll_window_used_percent[0] = Some(20.4);
+            store.publish_if_current(&key, prev.incarnation, prev.attempt_sequence, exact);
+        }
+        let result = registry.observe_calls(ObservationWriter::Broca, vec![observation(STAMP)]);
+        assert_eq!(result.accepted, 1);
+        let after = registry.get_usage(None).await;
+        let usage = after[0].usage.as_ref().unwrap();
+        assert_eq!(usage.primary.as_ref().unwrap().used_percent, 20.4);
+        assert_eq!(
+            after[0].fetched_at,
+            Some(crate::rfc3339_canonical(
+                DateTime::from_timestamp_millis(STAMP).unwrap()
+            ))
+        );
     }
 
     /// An account whose poll reports no 5-hour window (Anthropic removed that

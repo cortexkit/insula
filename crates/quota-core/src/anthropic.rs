@@ -82,10 +82,26 @@ const FIVE_HOUR_MINUTES: i64 = 5 * 60;
 const SEVEN_DAY_MINUTES: i64 = 7 * 24 * 60;
 
 /// One named window in the response. `utilization` is already a 0-100 percent.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct OAuthWindow {
     utilization: Option<f64>,
+    /// Raw, so a value of another type costs only the exact figure.
+    utilization_precise: Option<serde_json::Value>,
     resets_at: Option<String>,
+}
+
+/// The exact percent where Claude sends one that belongs to its whole percent.
+///
+/// Claude rounds the whole one UP (32.2 is sent as 33, seen on 2026-12-24), so
+/// 100 can stand for 99.1, and an account that still has room looks used up. An
+/// exact value that isn't in the whole one's point means something else than
+/// assumed here, and then the whole one stays.
+fn exact_percent(whole: Option<f64>, exact: Option<&serde_json::Value>) -> Option<f64> {
+    let exact = exact.and_then(serde_json::Value::as_f64);
+    match (whole, exact) {
+        (Some(whole), Some(exact)) if exact <= whole && exact > whole - 1.0 => Some(exact),
+        _ => whole,
+    }
 }
 
 /// The `/api/oauth/usage` response (the windows we normalize).
@@ -390,6 +406,7 @@ struct ApiLimitEntry {
     kind: Option<serde_json::Value>,
     group: Option<serde_json::Value>,
     percent: Option<serde_json::Value>,
+    percent_precise: Option<serde_json::Value>,
     resets_at: Option<serde_json::Value>,
     scope: Option<ApiLimitScope>,
 }
@@ -514,7 +531,10 @@ fn scoped_weekly_extras(limits: &[ApiLimitEntry]) -> Option<Vec<crate::model::Ex
                 return None;
             }
             let identity = model_id.unwrap_or(display_name).to_string();
-            let percent = limit_percent(entry.percent.as_ref())?;
+            let percent = exact_percent(
+                limit_percent(entry.percent.as_ref()),
+                entry.percent_precise.as_ref(),
+            )?;
             if !percent.is_finite() || !seen.insert(identity.clone()) {
                 return None;
             }
@@ -551,7 +571,7 @@ fn to_window(
     // session window reports `utilization: 0.0, resets_at: null` (nothing pending
     // to reset), and CodexBar shows it. So require only the percent; carry the
     // reset through when present, omit it otherwise. Never fabricate a reset.
-    let used_percent = window.utilization?;
+    let used_percent = exact_percent(window.utilization, window.utilization_precise.as_ref())?;
     Some(RateWindow {
         window_kind: Some(kind.to_string()),
         used_percent,
@@ -608,6 +628,7 @@ pub fn call_windows(headers: &std::collections::BTreeMap<String, String>) -> Usa
             Some(&OAuthWindow {
                 utilization: Some(fraction_to_percent(fraction)),
                 resets_at,
+                ..OAuthWindow::default()
             }),
             minutes,
             kind,
@@ -3897,5 +3918,41 @@ mod tests {
         let report = crate::wire_sanity::check_entries(&entries, crate::wire_sanity::now());
         assert_eq!(report.pool_comparisons, 1);
         assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    /// The figures of four live accounts on 2026-12-24, plus what isn't one.
+    #[test]
+    fn claudes_exact_percent_is_published_where_it_belongs_to_the_whole_one() {
+        for (whole, exact, published) in [
+            ("22", "21.5", 21.5),
+            ("33", "32.2", 32.2),
+            ("100", "100.0", 100.0),
+            ("0", "0.0", 0.0),
+            ("100", "99.1", 99.1),
+            // Not this window's figure, or none at all.
+            ("33", "31.9", 33.0),
+            ("33", "33.4", 33.0),
+            ("33", "0.322", 33.0),
+            ("33", "null", 33.0),
+            ("33", "\"32.2\"", 33.0),
+        ] {
+            let body = format!(
+                r#"{{"seven_day": {{"utilization": {whole}, "utilization_precise": {exact},
+                    "resets_at": "2026-12-28T18:00:00Z"}},
+                    "limits": [{{"kind": "weekly_scoped", "group": "weekly", "percent": {whole},
+                    "percent_precise": {exact}, "scope": {{"model": {{"display_name": "Fable"}}}}}}]}}"#
+            );
+            let usage = normalize_usage(body.as_bytes()).unwrap();
+            let week = usage.secondary.unwrap().used_percent;
+            let model = usage.extra_rate_windows.unwrap()[0].window.clone().unwrap();
+            assert_eq!(
+                (week, model.used_percent),
+                (published, published),
+                "{whole} {exact}"
+            );
+        }
+        // Without the whole one nobody says how the exact one is meant.
+        let only_exact = br#"{"seven_day": {"utilization_precise": 32.2}}"#;
+        assert!(normalize_usage(only_exact).unwrap().secondary.is_none());
     }
 }
