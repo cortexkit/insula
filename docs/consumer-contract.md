@@ -2233,8 +2233,11 @@ publishes exactly the entry above.
   on the next request. A pass without a window, or one with a zero limit, has no
   `primary`.
 - **`token_pass`** is what is left of the month's included credit, with the
-  month's reset. It has no `total`: the answer doesn't state one. When Vercel
-  can't say how much is left, `basis` is `unstated` and `remaining` is absent.
+  month's reset. For some teams Vercel also states the credit granted for the month;
+  that exact amount is `total`. There is no `total` when it is missing, unreadable,
+  zero, or smaller than what is left. No percentage window is published for the
+  month. When Vercel can't say how much is left, `basis` is `unstated` and
+  `remaining` is absent.
 - **The two limits apply together, and neither is folded into the other.** The
   month can have less credit left than the window: `usedPercent` still describes
   only the window. Check `token_pass.remaining` as well before relying on room
@@ -2285,8 +2288,8 @@ Vercel refusing permission, for example a Contributor reading budgets); 429 and
 5xx are `upstream_failed` and keep the last reading served; an unexpected
 answer, ambiguous budgets, non-Boolean flags, repeated cursors and a 21st page
 are `decode_failed`. Both are tested only against fixtures shaped from upstream
-CodexBar (`vercel` v0.88.0, `vercel-budget` v0.79.0), not against a live Vercel
-account.
+CodexBar (`vercel` v0.88.0, the month's size v0.88.3, `vercel-budget` v0.79.0),
+not against a live Vercel account.
 
 **Proven by:** `the_documented_balance_is_one_reported_usd_pool_of_unknown_funding`,
 `zero_and_negative_balances_are_published_as_stated`,
@@ -2296,6 +2299,8 @@ account.
 `the_window_share_is_exact_capped_and_absent_for_a_zero_limit`,
 `unknown_credit_and_an_idle_window_stay_unknown_and_are_not_zero`,
 `an_unreadable_pass_keeps_the_balance_and_shows_a_pool_with_no_amount`,
+`a_stated_month_size_completes_the_pool_and_changes_nothing_else`,
+`a_month_size_without_a_remainder_is_published_alone`,
 `an_unreadable_monthly_field_leaves_the_window_and_the_other_field`,
 `an_unreadable_window_field_leaves_the_monthly_credit`,
 `unreadable_fields_are_logged_by_name_once_until_they_change`,

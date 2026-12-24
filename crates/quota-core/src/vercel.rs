@@ -5,8 +5,9 @@
 //!   API key. The answer carries `balance` (the team's remaining USD credit) and
 //!   `total_used` (lifetime USD spend), both as decimal strings. A team with a
 //!   Token Pass also gets `token_pass`: the month's `remaining` credit and
-//!   `resets_at`, and an optional 5-hour `window` with `limit`, `used` and
-//!   `resets_at`.
+//!   `resets_at`, for some teams the credit `granted` for the month, which Vercel
+//!   doesn't document (CodexBar v0.88.3), and an optional 5-hour `window` with
+//!   `limit`, `used` and `resets_at`.
 //! - Reference: CodexBar v0.88.0 `Sources/CodexBarCore/Resources/Plugins/vercel.js`,
 //!   `Tests/CodexBarTests/VercelTokenPassPluginTests.swift` and `docs/vercel.md`,
 //!   which cite Vercel's REST credit API and Token Pass documentation.
@@ -44,6 +45,7 @@
 //! `AI_GATEWAY_API_KEY`, the variable upstream and models.dev both document.
 
 use async_trait::async_trait;
+use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -140,6 +142,33 @@ fn token_pass_amount(value: Option<&Value>) -> Option<Amount> {
     value.and_then(decimal).filter(|amount| amount.minor >= 0)
 }
 
+/// The credit granted for the month, from the reply's own text.
+///
+/// The outer `None` means it is not stated, the inner one that it can't be read. A JSON
+/// number is taken from the text too: through `f64` a long one would be rounded.
+fn token_pass_granted(body: &[u8]) -> Option<Option<Amount>> {
+    let raw = |json: &str, field: &str| -> Option<String> {
+        let fields: HashMap<String, &RawValue> = serde_json::from_str(json).ok()?;
+        Some(fields.get(field)?.get().to_string()).filter(|text| text != "null")
+    };
+    let pass = raw(std::str::from_utf8(body).ok()?, "token_pass")?;
+    let granted = raw(&pass, "granted")?;
+    let text = if granted.starts_with('"') {
+        serde_json::from_str(&granted).unwrap_or_default()
+    } else {
+        granted
+    };
+    Some(token_pass_amount(Some(&Value::String(text))))
+}
+
+/// Whether `total` can be the size of a pool with `remaining` left in it.
+fn holds(total: &Amount, remaining: Option<&Amount>) -> bool {
+    let scaled = |amount: &Amount, other: &Amount| {
+        i128::from(amount.minor) * 10_i128.pow(u32::from(other.exponent))
+    };
+    total.minor > 0 && remaining.is_none_or(|left| scaled(total, left) >= scaled(left, total))
+}
+
 /// A stated reset time, in UTC. A date that does not exist, such as February
 /// 30, is refused rather than rolled into the next month.
 fn token_pass_reset(value: Option<&Value>) -> Option<String> {
@@ -180,7 +209,14 @@ pub(crate) struct Credits {
 ///
 /// Published even when nothing in it is readable, because a team that has a
 /// pass must not look like one that has none.
-fn token_pass_pool(pass: &Value, unreadable: &mut Vec<&'static str>) -> Pool {
+///
+/// The size of the month's credit completes the pool only when it fits what is left: a
+/// pool can't hold more than its size, so a smaller figure describes something else.
+fn token_pass_pool(
+    pass: &Value,
+    granted: Option<Option<Amount>>,
+    unreadable: &mut Vec<&'static str>,
+) -> Pool {
     let mut remaining = None;
     let mut resets_at = None;
     if pass.is_object() {
@@ -199,6 +235,12 @@ fn token_pass_pool(pass: &Value, unreadable: &mut Vec<&'static str>) -> Pool {
     } else {
         unreadable.push("token_pass");
     }
+    if matches!(granted, Some(None)) {
+        unreadable.push("token_pass.granted");
+    }
+    let total = granted
+        .flatten()
+        .filter(|total| holds(total, remaining.as_ref()));
     Pool {
         id: "token_pass".to_string(),
         label: "Token Pass monthly credit".to_string(),
@@ -211,8 +253,7 @@ fn token_pass_pool(pass: &Value, unreadable: &mut Vec<&'static str>) -> Pool {
             PoolBasis::Unstated
         },
         remaining,
-        // The reply states what is left of the month's credit, not its size.
-        total: None,
+        total,
         spendable: None,
         resets_at,
         expires_at: None,
@@ -265,6 +306,23 @@ fn token_pass_window(pass: &Value, unreadable: &mut Vec<&'static str>) -> Option
     })
 }
 
+/// Parse JSON in which a number may be too large for `f64`, such as `1e999`.
+///
+/// `serde_json` refuses the whole text for one such number, and a field that can't be
+/// read must not cost the balance beside it. The number is kept as its own text, which no
+/// field here accepts as an amount.
+fn read_json(text: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str(text) {
+        return Some(value);
+    }
+    let fields: HashMap<String, &RawValue> = serde_json::from_str(text).ok()?;
+    let fields = fields.into_iter().map(|(name, raw)| {
+        let value = read_json(raw.get()).unwrap_or_else(|| Value::String(raw.get().to_string()));
+        (name, value)
+    });
+    Some(Value::Object(fields.collect()))
+}
+
 /// Turn a `/v1/credits` answer into the pools and window to publish.
 ///
 /// A missing or malformed balance fails the reading rather than becoming zero:
@@ -272,8 +330,10 @@ fn token_pass_window(pass: &Value, unreadable: &mut Vec<&'static str>) -> Option
 pub(crate) fn normalize_credits(body: &[u8]) -> Result<Credits, FetchError> {
     // The parse error is replaced rather than quoted, so nothing from an
     // unexpected body reaches the published error.
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|_| FetchError::Decode("vercel credits: the answer is not JSON".to_string()))?;
+    let value = std::str::from_utf8(body)
+        .ok()
+        .and_then(read_json)
+        .ok_or_else(|| FetchError::Decode("vercel credits: the answer is not JSON".to_string()))?;
     let balance = decimal_amount(value.get("balance"), "balance")?;
     let spent = decimal_amount(value.get("total_used"), "total_used")?;
     if spent.minor < 0 {
@@ -305,7 +365,7 @@ pub(crate) fn normalize_credits(body: &[u8]) -> Result<Credits, FetchError> {
         unreadable: Vec::new(),
     };
     if let Some(pass) = stated(&value, "token_pass") {
-        let pool = token_pass_pool(pass, &mut credits.unreadable);
+        let pool = token_pass_pool(pass, token_pass_granted(body), &mut credits.unreadable);
         credits.pools.push(pool);
         credits.usage.primary = token_pass_window(pass, &mut credits.unreadable);
     }
@@ -910,6 +970,59 @@ mod tests {
             assert_eq!(pool.resets_at, None);
             assert_eq!(credits.unreadable, [named], "{pass}");
         }
+    }
+
+    /// `granted` and its unusable values: CodexBar v0.88.3,
+    /// Tests/CodexBarTests/VercelTokenPassPluginTests.swift. Upstream reads strings only.
+    #[test]
+    fn a_stated_month_size_completes_the_pool_and_changes_nothing_else() {
+        let without = normalize_credits(with_pass(PASS).as_bytes()).unwrap();
+        for (granted, total, named) in [
+            (r#""20.00""#, usd(2000, 2), None),
+            ("20", usd(20, 0), None),
+            ("20.5", usd(205, 1), None),
+            // More digits than a floating-point number holds.
+            (
+                r#""123456789.123456789""#,
+                usd(123_456_789_123_456_789, 9),
+                None,
+            ),
+            ("123456789.123456789", usd(123_456_789_123_456_789, 9), None),
+            // Nothing used yet, at another precision.
+            (r#""12.340""#, usd(12_340, 3), None),
+            // Smaller than what is left, or no size at all.
+            (r#""12.33""#, None, None),
+            (r#""0""#, None, None),
+            ("null", None, None),
+            (r#""-1""#, None, Some("token_pass.granted")),
+            (r#""private-response""#, None, Some("token_pass.granted")),
+            (r#"["20.00"]"#, None, Some("token_pass.granted")),
+            ("1e999", None, Some("token_pass.granted")),
+            (r#""20.0000000001""#, None, Some("token_pass.granted")),
+        ] {
+            let pass = PASS.replacen('{', &format!(r#"{{"granted":{granted},"#), 1);
+            let credits = normalize_credits(with_pass(&pass).as_bytes()).unwrap();
+            assert_eq!(credits.pools[1].total, total, "{granted}");
+            assert_eq!(credits.unreadable, Vec::from_iter(named), "{granted}");
+            let mut pools = credits.pools;
+            pools[1].total = None;
+            assert_eq!(pools, without.pools, "{granted}");
+            assert_eq!(credits.usage, without.usage, "{granted}");
+        }
+    }
+
+    /// How much is left can be unknown while the size is stated.
+    #[test]
+    fn a_month_size_without_a_remainder_is_published_alone() {
+        let credits = normalize_credits(
+            with_pass(r#"{"granted":"20.00","remaining":null,"resets_at":"2026-12-01T00:00:00Z"}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+        let pool = &credits.pools[1];
+        assert_eq!((&pool.remaining, &pool.total), (&None, &usd(2000, 2)));
+        assert_eq!(pool.basis, PoolBasis::Unstated);
+        assert!(credits.unreadable.is_empty());
     }
 
     /// Each unreadable monthly field costs only itself; the window is untouched.
