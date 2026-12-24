@@ -79,10 +79,6 @@ struct Quota {
     remaining_flows: f64,
 }
 
-fn clean_setting(value: Option<String>) -> Option<String> {
-    crate::text::strip_wrapping_quotes(&value?)
-}
-
 fn settings_from_env() -> Result<String, FetchError> {
     settings_from(|key| std::env::var_os(key))
 }
@@ -90,7 +86,7 @@ fn settings_from_env() -> Result<String, FetchError> {
 fn settings_from(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<String, FetchError> {
-    clean_setting(env::first_env_from(API_KEY_ENV, lookup))
+    env::first_env_from(API_KEY_ENV, lookup)
         .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))
 }
 

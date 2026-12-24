@@ -104,14 +104,9 @@ fn is_sign_in_page(response: &HttpResponse) -> bool {
     starts_with(body, "<!doctype html") || starts_with(body, "<html")
 }
 
-fn cleaned_env(raw: &str) -> Option<String> {
-    crate::text::strip_wrapping_quotes(raw)
-}
-
 fn token_from_env_value(raw: &str) -> Option<String> {
-    let raw = cleaned_env(raw)?;
     if !raw.contains('=') && !raw.contains(';') {
-        return Some(raw);
+        return Some(raw.to_string());
     }
     for part in raw.split(';') {
         let part = part.trim();

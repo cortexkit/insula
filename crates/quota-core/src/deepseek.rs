@@ -157,16 +157,6 @@ fn balance_insufficient(body: &[u8]) -> bool {
         .is_some_and(|available| !available)
 }
 
-/// The first environment key, without the quotes a pasted value can still carry.
-///
-/// DeepSeek refuses a key sent with them, which would read as a dead key.
-fn env_key(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
-    ENV_KEYS.iter().find_map(|name| {
-        env::first_env_from(&[name], &lookup)
-            .and_then(|key| crate::text::strip_wrapping_quotes(&key))
-    })
-}
-
 pub struct DeepSeekProvider {
     url: String,
     http: reqwest::Client,
@@ -207,7 +197,7 @@ impl DeepSeekProvider {
     /// documented way to configure this provider, and the auth store is where a
     /// user who signed in through another tool already has the same key.
     fn api_key() -> Result<Option<String>, FetchError> {
-        if let Some(key) = env_key(|name| std::env::var_os(name)) {
+        if let Some(key) = env::first_env(ENV_KEYS) {
             return Ok(Some(key));
         }
         Ok(
@@ -368,33 +358,6 @@ mod tests {
             "topped_up_balance": "100.00" }
         ]
     }"#;
-
-    #[test]
-    fn a_key_pasted_with_quotes_is_sent_without_them() {
-        let key = |set: &[(&str, &str)]| {
-            env_key(|name| {
-                set.iter()
-                    .find(|(known, _)| *known == name)
-                    .map(|(_, value)| (*value).into())
-            })
-        };
-        for raw in ["sk-fixture", " \"sk-fixture\" ", "'sk-fixture'"] {
-            assert_eq!(
-                key(&[("DEEPSEEK_API_KEY", raw)]).as_deref(),
-                Some("sk-fixture")
-            );
-        }
-        // Quotes around nothing are no key, so the next variable is read.
-        assert_eq!(
-            key(&[
-                ("DEEPSEEK_API_KEY", "\"\""),
-                ("DEEPSEEK_TOKEN", "sk-second")
-            ])
-            .as_deref(),
-            Some("sk-second")
-        );
-        assert_eq!(key(&[]), None);
-    }
 
     #[test]
     fn the_documented_payload_yields_a_granted_and_a_purchased_pool() {

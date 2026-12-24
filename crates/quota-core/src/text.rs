@@ -45,9 +45,10 @@ pub fn truncate_for_wire(text: &str, limit: usize) -> String {
 /// Trim `raw`, strip one matching pair of surrounding ASCII quotes, and trim
 /// again. Returns `None` when nothing is left.
 ///
-/// Every provider that reads a credential from an environment variable or a
-/// settings file needs this, because a value pasted into a shell profile or a
-/// JSON blob routinely arrives wrapped in quotes.
+/// `env::first_env` applies this to every environment variable it reads, so a
+/// provider needs it only for a value from elsewhere: a settings file, a deposited
+/// key, or the rest after a prefix such as `Bearer `. A value pasted into a JSON blob
+/// routinely arrives wrapped in quotes.
 ///
 /// The subtlety is why this is shared rather than repeated: a one-character
 /// input of `"` satisfies BOTH `starts_with('"')` and `ends_with('"')` — the

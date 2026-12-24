@@ -104,13 +104,8 @@ struct KimiSubscriptionRateLimit {
     reset_time: Option<String>,
 }
 
-/// Trim env token and strip surrounding quotes (CodexBar `KimiSettingsReader.cleaned`).
-fn clean_auth_token(raw: &str) -> Option<String> {
-    crate::text::strip_wrapping_quotes(raw)
-}
-
 fn resolve_auth_token() -> Option<String> {
-    env::first_env(AUTH_TOKEN_ENV).and_then(|v| clean_auth_token(&v))
+    env::first_env(AUTH_TOKEN_ENV)
 }
 
 struct SessionInfo {
@@ -907,12 +902,6 @@ pub(crate) mod tests {
         let body = br#"{ "usages": [{ "scope": "OTHER", "detail": { "limit": "1" } }] }"#;
         let err = normalize_usage(body).unwrap_err();
         assert!(matches!(err, FetchError::Decode(_)));
-    }
-
-    #[test]
-    fn clean_auth_token_strips_quotes() {
-        assert_eq!(clean_auth_token("\"tok\"").as_deref(), Some("tok"));
-        assert_eq!(clean_auth_token("  'x'  ").as_deref(), Some("x"));
     }
 
     /// Build a `header.payload.signature` token around `claims`, with the

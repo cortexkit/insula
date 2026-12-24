@@ -72,10 +72,6 @@ struct RateLimitResponse {
     reset_at: Option<String>,
 }
 
-fn clean_setting(value: Option<String>) -> Option<String> {
-    crate::text::strip_wrapping_quotes(&value?)
-}
-
 fn is_loopback_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
@@ -121,9 +117,9 @@ fn settings_from_values(
     api_key: Option<String>,
     base_url: Option<String>,
 ) -> Result<(String, Url), FetchError> {
-    let api_key = clean_setting(api_key)
-        .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
-    let raw_base_url = clean_setting(base_url)
+    let api_key =
+        api_key.ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
+    let raw_base_url = base_url
         .ok_or_else(|| FetchError::NoSession(format!("none of {BASE_URL_ENV:?} is set")))?;
     // The variable is set and non-empty; the value is just not a usable base
     // URL. That is a configuration someone can fix, not an absent credential.

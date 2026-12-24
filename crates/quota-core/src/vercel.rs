@@ -71,7 +71,7 @@ const USD: &str = "USD";
 /// carries no length of its own.
 const TOKEN_PASS_WINDOW_MINUTES: i64 = 5 * 60;
 
-/// Reads one environment variable, trimmed, absent when unset or blank.
+/// Reads one environment variable as `env::first_env` does.
 ///
 /// Injected rather than read from the process so tests never see a developer's
 /// real Vercel credentials.
@@ -79,12 +79,7 @@ pub(crate) type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 #[cfg(not(test))]
 pub(crate) fn default_env() -> EnvLookup {
-    Arc::new(|key| {
-        std::env::var(key)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    })
+    Arc::new(|key| crate::env::first_env(&[key]))
 }
 
 /// Registry tests build production providers too; they get an empty

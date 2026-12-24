@@ -449,16 +449,11 @@ fn normalize_usage_at(body: &[u8], now: DateTime<Utc>) -> Result<Usage, FetchErr
     })
 }
 
-fn cleaned_host(raw: &str) -> Option<String> {
-    crate::text::strip_wrapping_quotes(raw)
-}
-
 fn quota_url_from_host(host: &str, region: &RegionConfig) -> Option<String> {
-    let cleaned = cleaned_host(host)?;
-    let base = if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-        cleaned
+    let base = if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_string()
     } else {
-        format!("https://{cleaned}")
+        format!("https://{host}")
     };
     let mut url = url::Url::parse(&base).ok()?;
     url.set_path("/data/api.json");
