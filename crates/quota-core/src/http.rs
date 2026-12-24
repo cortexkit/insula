@@ -505,13 +505,17 @@ pub(crate) fn provider_client_without_redirects() -> Result<reqwest::Client, Fet
 }
 
 /// The settings every client that talks to a provider starts from: the pool bound
-/// explained at [`provider_client`], and a certificate check that also knows the
-/// computer's own list.
+/// explained at [`provider_client`], a certificate check that also knows the
+/// computer's own list, and the proxy that this computer uses.
 ///
 /// Some antivirus programs and company networks open encrypted connections and sign
 /// them again with a certificate that only the computer's list has. The built-in list
 /// alone would refuse every provider there. It still decides first; the computer's list
 /// is read only for an issuer it doesn't know (see the `cortexkit-tls` crate).
+///
+/// Other networks reach the internet only through a proxy. The variables come first,
+/// then macOS's or Windows's settings; this computer and private addresses are always
+/// reached directly. A proxy that fails is never gone around: the request fails.
 // The one place that builds these settings, so the lint that sends every other site
 // here is allowed here (see clippy.toml).
 #[allow(clippy::disallowed_methods)]
@@ -540,7 +544,14 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         // A peer that dies without sending a FIN is exactly what host sleep
         // leaves behind. Keepalive gives the kernel a way to notice, rather than
         // leaving detection entirely to the idle timeout.
-        .tcp_keepalive(POOL_IDLE_TIMEOUT);
+        .tcp_keepalive(POOL_IDLE_TIMEOUT)
+        // Asked for each new connection, so a change needs no restart. Setting it also
+        // keeps reqwest from reading the variables by rules of its own.
+        .proxy(reqwest::Proxy::custom(|url| {
+            let (host, port) = (url.host_str()?, url.port_or_known_default()?);
+            let proxy = cortexkit_tls::proxy::for_target(url.scheme(), host, port)?;
+            Some(proxy.url())
+        }));
     match tls {
         Some(config) => builder.use_preconfigured_tls(config.clone()),
         None => builder,
