@@ -159,8 +159,10 @@ echo "  ${MODE}ing $head_sha (branch $branch)"
 
 BUILT="target/release/$BIN"
 if [ -n "$PACKAGE" ]; then
-  unpacked="$(mktemp -d)"
-  trap 'rm -rf "$unpacked"' EXIT
+  # A fixed folder instead of a temporary one, so no EXIT trap has to remove it.
+  unpacked="target/package"
+  rm -rf "$unpacked"
+  mkdir -p "$unpacked"
   if ! (cd "$(dirname "$PACKAGE")" && shasum -a 256 -c "$(basename "$PACKAGE").sha256") >/dev/null 2>&1; then
     echo "REFUSING: $PACKAGE doesn't match its .sha256 file, or one of the two is missing." >&2
     exit 1
