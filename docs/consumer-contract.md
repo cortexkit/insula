@@ -1188,7 +1188,8 @@ unchanged and do not carry `modelScope`.
   codes), it publishes personal windows: five-hour `primary`, weekly
   `secondary`, and monthly as `primary` when alone or as the named `monthly`
   extra otherwise. Only the personal path reports an expired session as
-  `credential_rejected`. Team coverage is fixture-verified only.
+  `credential_rejected`: a 401 or 403, a redirect to an Alibaba sign-in host, or an
+  HTTP 200 reply that says the session has ended. Team coverage is fixture-verified only.
 - **`ollama`** page lane: `Monthly usage` publishes `windowKind: "monthly"` with
   no `windowMinutes`; a legacy `Session usage` block in the same slot names the
   five-hour allowance (`windowKind: "five_hour"`). Use the kind, not the slot,
