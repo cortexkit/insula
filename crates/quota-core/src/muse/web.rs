@@ -48,9 +48,6 @@ enum Unavailable {
 }
 
 impl TeamQuota {
-    // Redirects are turned off so a copied session never travels to another
-    // host; the pool idle bound is set below the refresh cadence.
-    #[allow(clippy::disallowed_methods)]
     pub(super) fn new(
         config: LiveQuotaConfig,
         source: Option<Arc<dyn CredentialSource>>,
@@ -60,11 +57,7 @@ impl TeamQuota {
             base: super::WEB_URL.into(),
             // Do not follow a login redirect: a copied session must never travel
             // to another host, and a login page is not a malformed quota answer.
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .pool_idle_timeout(Duration::from_secs(15))
-                .build()
-                .expect("Muse web HTTP client"),
+            http: crate::http::provider_client_without_redirects().expect("Muse web HTTP client"),
             vault: CookieVault::new(source, loader, FAMILY),
             config,
             state: Mutex::new(State::default()),

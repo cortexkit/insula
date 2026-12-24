@@ -2570,4 +2570,6 @@ impl Registry {
     }
 }
 #[cfg(test)]
+mod computer_certificate_tests;
+#[cfg(test)]
 mod tests;

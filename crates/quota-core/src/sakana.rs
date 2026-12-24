@@ -547,15 +547,13 @@ pub struct SakanaProvider {
 
 impl SakanaProvider {
     // Builds its own client to turn redirects off, so a session cookie never
-    // follows one. It does not set the shared pool idle bound from
-    // `http::provider_client()`; see clippy.toml for why that bound matters.
-    #[allow(clippy::disallowed_methods)]
+    // follows one.
     pub(crate) fn new_with_handle_loader(
         credential_source: Option<Arc<dyn CredentialSource>>,
         handle_loader: Arc<VaultHandleLoader>,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: crate::http::client_builder()
                 .redirect(redirect_policy())
                 .build()
                 // reqwest appends the request URL to every error message, and

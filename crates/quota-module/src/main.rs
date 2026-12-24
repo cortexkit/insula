@@ -1110,6 +1110,10 @@ fn health_report(
         // stored as numbers, so a stalled reporter cannot publish a frozen
         // "seconds ago" that keeps looking recent.
         "usageRequestsServed": serve.served.load(Ordering::Relaxed),
+        // Something on this computer or its network opens encrypted connections and
+        // signs them again: a provider was reached only through the computer's own
+        // certificate list. Says whether a connection fault can have that cause.
+        "connectionsInspected": quota_core::http::connections_are_inspected(),
         "usageRequestsRefused": serve.refused.load(Ordering::Relaxed),
         "lastServedAgeSecs": ServeCounters::age_secs(&serve.last_served),
         "lastRefusedAgeSecs": ServeCounters::age_secs(&serve.last_refused),
@@ -4161,6 +4165,7 @@ mod tests {
         // enumeration -- a `contains_key` loop over a subset would still pass
         // with a key missing.
         let expected = [
+            "connectionsInspected",
             "callObservationsApplied",
             "callObservationsIgnored",
             "callObservationsByWriter",

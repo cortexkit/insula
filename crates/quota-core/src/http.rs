@@ -460,16 +460,8 @@ pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// which is nothing for a poller -- for the removal of a whole failure class.
 /// Reuse WITHIN a tick is preserved, which is the reuse that matters: providers
 /// making several calls per fetch make them seconds apart.
-// The one place a client is built for providers, so the lint that sends every
-// other site here is allowed only here (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
 pub fn provider_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        // A peer that dies without sending a FIN is exactly what host sleep
-        // leaves behind. Keepalive gives the kernel a way to notice, rather than
-        // leaving detection entirely to the idle timeout above.
-        .tcp_keepalive(POOL_IDLE_TIMEOUT)
+    client_builder()
         .build()
         // A builder failure means the TLS backend could not initialise, which no
         // provider can do anything about. Falling back keeps the process serving
@@ -503,14 +495,60 @@ pub fn provider_client() -> reqwest::Client {
 
 /// Configured proxy origins must never redirect a credential to another origin.
 /// Fail closed if this policy cannot be installed, rather than using a default client.
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn provider_client_without_redirects() -> Result<reqwest::Client, FetchError> {
-    reqwest::Client::builder()
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(POOL_IDLE_TIMEOUT)
+    client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(transport_error)
+}
+
+/// The settings every client that talks to a provider starts from: the pool bound
+/// explained at [`provider_client`], and a certificate check that also knows the
+/// computer's own list.
+///
+/// Some antivirus programs and company networks open encrypted connections and sign
+/// them again with a certificate that only the computer's list has. The built-in list
+/// alone would refuse every provider there. It still decides first; the computer's list
+/// is read only for an issuer it doesn't know (see the `cortexkit-tls` crate).
+// The one place a client is built for providers, so the lint that sends every
+// other site here is allowed only here (see clippy.toml).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    static TLS: std::sync::OnceLock<Option<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    let tls = TLS.get_or_init(|| {
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        match cortexkit_tls::client_config(provider) {
+            Ok(mut config) => {
+                // What reqwest announces by itself in a build without HTTP/2.
+                config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                Some(config)
+            }
+            Err(error) => {
+                eprintln!(
+                    "{} the computer's certificate list can't be used, so only the built-in \
+                     one counts: {error}",
+                    crate::LOG_TAG
+                );
+                None
+            }
+        }
+    });
+    let builder = reqwest::Client::builder()
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        // A peer that dies without sending a FIN is exactly what host sleep
+        // leaves behind. Keepalive gives the kernel a way to notice, rather than
+        // leaving detection entirely to the idle timeout.
+        .tcp_keepalive(POOL_IDLE_TIMEOUT);
+    match tls {
+        Some(config) => builder.use_preconfigured_tls(config.clone()),
+        None => builder,
+    }
+}
+
+/// Whether a provider's certificate was accepted only because of the computer's own
+/// list: something on this computer or its network inspects encrypted connections.
+pub fn connections_are_inspected() -> bool {
+    cortexkit_tls::used_computer_list()
 }
 
 /// A small request spec the helper executes and maps to [`FetchError`].

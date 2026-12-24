@@ -237,14 +237,12 @@ pub struct AmpProvider {
 
 impl AmpProvider {
     // Builds its own client to turn redirects off, so a session cookie never
-    // follows one. It does not set the shared pool idle bound from
-    // `http::provider_client()`; see clippy.toml for why that bound matters.
-    #[allow(clippy::disallowed_methods)]
+    // follows one.
     pub(crate) fn new_with_handle_loader(
         credential_source: Option<std::sync::Arc<dyn crate::credential_source::CredentialSource>>,
         handle_loader: std::sync::Arc<crate::vault_handles::VaultHandleLoader>,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| crate::http::provider_client());

@@ -3529,6 +3529,7 @@ not happened, never zero.
 | `cookieCohortTotal` | number | providers whose credential is a web session cookie |
 | `cookieLoginsStale` | array | cookie providers whose deposited login stopped working |
 | `usageRequestsServed` | number | requests on this route answered |
+| `connectionsInspected` | bool | a provider was reached only through the computer's own certificate list: a program on this computer or its network inspects encrypted connections |
 | `usageRequestsRefused` | number | requests refused (undecodable body, unknown method) |
 | `lastServedAgeSecs` | number or null | seconds since the last answered request |
 | `lastRefusedAgeSecs` | number or null | seconds since the last refused request |

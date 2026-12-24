@@ -973,10 +973,8 @@ fn is_sign_in_host(url: &url::Url) -> bool {
 
 /// The client for the personal plan. It stops at a redirect to a sign-in host, so the
 /// redirect stays visible as the end of the session, and it follows any other one.
-// A redirect policy can only be set on the builder; the pool bound is the shared one.
-#[allow(clippy::disallowed_methods)]
 fn personal_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http::client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if is_sign_in_host(attempt.url()) {
                 attempt.stop()
@@ -984,8 +982,6 @@ fn personal_client() -> reqwest::Client {
                 reqwest::redirect::Policy::default().redirect(attempt)
             }
         }))
-        .pool_idle_timeout(crate::http::POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(crate::http::POOL_IDLE_TIMEOUT)
         .build()
         .unwrap_or_else(|_| crate::http::provider_client())
 }
@@ -1004,9 +1000,6 @@ struct FetchUrls<'a> {
 }
 
 impl QwenCloudProvider {
-    // The team client turns redirects off so a sign-in redirect can be
-    // inspected; it keeps the shared pool idle bound.
-    #[allow(clippy::disallowed_methods)]
     pub(crate) fn new_with_handle_loader(
         credential_source: Option<std::sync::Arc<dyn crate::credential_source::CredentialSource>>,
         handle_loader: std::sync::Arc<crate::vault_handles::VaultHandleLoader>,
@@ -1014,12 +1007,7 @@ impl QwenCloudProvider {
         Self {
             http: personal_client(),
             // Team discovery inspects every redirect itself and follows none.
-            team_http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .pool_idle_timeout(crate::http::POOL_IDLE_TIMEOUT)
-                .tcp_keepalive(crate::http::POOL_IDLE_TIMEOUT)
-                .build()
-                .ok(),
+            team_http: crate::http::provider_client_without_redirects().ok(),
             team_skips: Mutex::new(HashMap::new()),
             vault: crate::cookie_vault::CookieVault::new(
                 credential_source,

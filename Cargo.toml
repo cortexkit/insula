@@ -34,6 +34,9 @@ tokio-util = { version = "0.7", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Accepts the computer's own certificate list beside the built-in one.
+cortexkit-tls = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }

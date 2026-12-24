@@ -2475,8 +2475,8 @@ impl AntigravityProvider {
     }
 
     // The loopback client must accept the local editor's self-signed
-    // certificate, which the shared client never does. It does not set the
-    // shared pool idle bound; see clippy.toml for why that bound matters.
+    // certificate, which the shared client never does, so it takes neither the
+    // shared certificate check nor the shared pool idle bound; see clippy.toml.
     #[allow(clippy::disallowed_methods)]
     pub fn new_with_handle_loader(
         credential_source: Option<Arc<dyn CredentialSource>>,
