@@ -461,61 +461,6 @@ fn degraded_response_error(result: Option<&serde_json::Value>, reason: &str) -> 
     FetchError::Decode(format!("qwen-cloud {reason}{suffix}"))
 }
 
-/// Whether a failed gateway reply says that the web session has ended.
-///
-/// The gateway answers HTTP 200 either way: the refusal is a code or message at some
-/// level of the JSON, which can itself be a string of JSON, or it is the sign-in page.
-/// Keys, markers and page words are the ones CodexBar v0.88.3 checks in
-/// `Sources/CodexBarCore/Providers/Shared/AliyunOneConsole/OneConsoleSession.swift`.
-fn names_an_ended_session(body: &[u8]) -> bool {
-    const KEYS: [&str; 11] = [
-        "errorCode",
-        "Code",
-        "code",
-        "status",
-        "statusCode",
-        "errorMsg",
-        "Message",
-        "message",
-        "msg",
-        "statusMessage",
-        "status_msg",
-    ];
-    const MARKERS: [&str; 7] = [
-        "login",
-        "log in",
-        "tokenerror",
-        "sessionexpired",
-        "request has expired",
-        "refresh page",
-        "请求已经过期",
-    ];
-    fn in_json(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
-                let named = KEYS.contains(&key.as_str())
-                    && value.as_str().is_some_and(|text| {
-                        let text = text.to_lowercase();
-                        MARKERS.iter().any(|marker| text.contains(marker))
-                    });
-                named || in_json(value)
-            }),
-            serde_json::Value::Array(items) => items.iter().any(in_json),
-            _ => false,
-        }
-    }
-    match serde_json::from_slice(body) {
-        Ok(reply) => in_json(&crate::alibaba::expanded_json(reply)),
-        Err(_) => {
-            let page = String::from_utf8_lossy(body).to_lowercase();
-            (page.contains("<html") || page.contains("<!doctype html"))
-                && ["sign in", "signin", "login", "log in"]
-                    .iter()
-                    .any(|word| page.contains(word))
-        }
-    }
-}
-
 /// Normalize the Qwen Cloud console-gateway response to [`Usage`].
 ///
 /// This is pure so it can be fixture-tested without a browser session.
@@ -523,7 +468,9 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     // Only a reply that gave no reading is searched, so a word such as "login" beside
     // real figures never costs a working account its windows.
     usage_from_reply(body).map_err(|error| match error {
-        FetchError::Decode(_) | FetchError::Upstream(_) if names_an_ended_session(body) => {
+        FetchError::Decode(_) | FetchError::Upstream(_)
+            if crate::alibaba::asks_for_sign_in(body) =>
+        {
             FetchError::Unauthorized(
                 "qwen-cloud gateway says the web session has ended".to_string(),
             )

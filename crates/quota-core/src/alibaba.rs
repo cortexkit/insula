@@ -68,7 +68,7 @@ const CN_REGION: RegionConfig = RegionConfig {
 };
 
 /// Recursively expand string values that contain embedded JSON objects/arrays.
-pub(crate) fn expanded_json(value: Value) -> Value {
+fn expanded_json(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let expanded: serde_json::Map<String, Value> = map
@@ -87,6 +87,63 @@ pub(crate) fn expanded_json(value: Value) -> Value {
             Value::String(s)
         }
         other => other,
+    }
+}
+
+/// Whether a failed console gateway reply asks for a signed-in web session.
+///
+/// Alibaba and Qwen Cloud share this gateway. To a web session the reply means that the
+/// session has ended, to an API key that keys are not accepted for this question. The
+/// gateway answers HTTP 200 either way: the refusal is a code or message at some level
+/// of the JSON, which can itself be a string of JSON, or it is the sign-in page.
+/// Keys, markers and page words are the ones CodexBar v0.88.3 checks in
+/// `Sources/CodexBarCore/Providers/Shared/AliyunOneConsole/OneConsoleSession.swift`.
+pub(crate) fn asks_for_sign_in(body: &[u8]) -> bool {
+    const KEYS: [&str; 11] = [
+        "errorCode",
+        "Code",
+        "code",
+        "status",
+        "statusCode",
+        "errorMsg",
+        "Message",
+        "message",
+        "msg",
+        "statusMessage",
+        "status_msg",
+    ];
+    const MARKERS: [&str; 7] = [
+        "login",
+        "log in",
+        "tokenerror",
+        "sessionexpired",
+        "request has expired",
+        "refresh page",
+        "请求已经过期",
+    ];
+    fn in_json(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+                let named = KEYS.contains(&key.as_str())
+                    && value.as_str().is_some_and(|text| {
+                        let text = text.to_lowercase();
+                        MARKERS.iter().any(|marker| text.contains(marker))
+                    });
+                named || in_json(value)
+            }),
+            serde_json::Value::Array(items) => items.iter().any(in_json),
+            _ => false,
+        }
+    }
+    match serde_json::from_slice(body) {
+        Ok(reply) => in_json(&expanded_json(reply)),
+        Err(_) => {
+            let page = String::from_utf8_lossy(body).to_lowercase();
+            (page.contains("<html") || page.contains("<!doctype html"))
+                && ["sign in", "signin", "login", "log in"]
+                    .iter()
+                    .any(|word| page.contains(word))
+        }
     }
 }
 
@@ -382,8 +439,13 @@ fn normalize_usage_at(body: &[u8], now: DateTime<Utc>) -> Result<Usage, FetchErr
             "alibaba empty response body (transient)".to_string(),
         ));
     }
-    let root: Value = serde_json::from_slice(body)
-        .map_err(|e| FetchError::Decode(format!("alibaba response not decodable: {e}")))?;
+    let root: Value = serde_json::from_slice(body).map_err(|e| {
+        if asks_for_sign_in(body) {
+            FetchError::NoQuotaReported(CONSOLE_ONLY.to_string())
+        } else {
+            FetchError::Decode(format!("alibaba response not decodable: {e}"))
+        }
+    })?;
     let expanded = expanded_json(root);
     if expanded.as_object().is_none() {
         return Err(FetchError::Decode(
@@ -393,6 +455,10 @@ fn normalize_usage_at(body: &[u8], now: DateTime<Utc>) -> Result<Usage, FetchErr
 
     let selected = select_quota(&expanded, now);
     let Some(quota) = selected.quota else {
+        // Before the stated status: this answer can come with a 500.
+        if asks_for_sign_in(body) {
+            return Err(FetchError::NoQuotaReported(CONSOLE_ONLY.to_string()));
+        }
         if let Some(refusal) = stated_refusal(&expanded) {
             return Err(refusal);
         }
@@ -521,17 +587,24 @@ fn request_body(region: &RegionConfig) -> Result<Vec<u8>, FetchError> {
 const MISSING_QUOTA: &str = "alibaba missing coding plan quota data";
 const NO_WINDOWS: &str = "alibaba no quota windows found in payload";
 
+/// The gateway wants a signed-in web session where insula sent an API key. The key can
+/// still be good for model calls, and signing in again would not change this answer.
+const CONSOLE_ONLY: &str = "Alibaba shows this account's Coding Plan quota only in its console, \
+     not to an API key";
+
 fn should_retry_alternate_region(err: &FetchError) -> bool {
     match err {
         FetchError::Unauthorized(_) | FetchError::ProviderStatus(403 | 404, _) => true,
         FetchError::ProviderStatus(..) => false,
         FetchError::Upstream(msg) => msg.contains("HTTP 404") || msg.contains("HTTP 403"),
         FetchError::Decode(msg) => msg == MISSING_QUOTA || msg == NO_WINDOWS,
+        // CodexBar asks no second region here, because its user chooses the region and
+        // is told to try the other one. insula has no such choice, so it asks itself.
+        FetchError::NoQuotaReported(msg) => msg == CONSOLE_ONLY,
         // A local credential problem is not something another region can fix,
         // and neither is a local program that is not running.
         FetchError::NoSession(_)
         | FetchError::CredentialUnusable(_)
-        | FetchError::NoQuotaReported(_)
         | FetchError::LocalSourceUnavailable(_)
         // Not worth another region: a defect in this module reproduces there,
         // because every region runs the same code against the same input.
@@ -576,12 +649,21 @@ async fn fetch_usage(
         Err(error) if should_retry_alternate_region(&error) => error,
         other => return other,
     };
-    match fetch_region(http, api_key, regions[1]).await {
-        // The first region accepted the key and only had no plan to show. The other
-        // region refusing a key that isn't its own doesn't make it a dead key.
-        Err(FetchError::Unauthorized(_)) if matches!(first, FetchError::Decode(_)) => Err(first),
-        other => other,
-    }
+    let second = match fetch_region(http, api_key, regions[1]).await {
+        Err(error) => error,
+        reading => return reading,
+    };
+    Err(match (&first, &second) {
+        // The first region accepted the key and only had no plan to show, or shows it
+        // only in the console. The other region refusing a key that isn't its own
+        // doesn't make it a dead key.
+        (FetchError::Decode(_) | FetchError::NoQuotaReported(_), FetchError::Unauthorized(_)) => {
+            first
+        }
+        // Knowing no plan there doesn't take back what the first region said about it.
+        (FetchError::NoQuotaReported(_), FetchError::Decode(_)) => first,
+        _ => second,
+    })
 }
 
 /// The Alibaba Coding Plan usage provider (API key path).
@@ -791,6 +873,30 @@ mod tests {
         ));
     }
 
+    /// Bodies: CodexBar v0.88.3, Tests/CodexBarTests/AlibabaCodingPlanProviderTests.swift,
+    /// "expired console sessions distinguish browser and API key recovery" and "unreadable
+    /// gateway responses are not login failures".
+    #[test]
+    fn a_reply_that_wants_a_console_sign_in_reports_no_quota_to_a_key() {
+        for body in [
+            "<!DOCTYPE html><html><title>Alibaba Cloud Sign In</title></html>",
+            r#"{"code":"ConsoleNeedLogin","successResponse":false}"#,
+            r#"{"code":"PostonlyOrTokenError","successResponse":false}"#,
+            r#"{"errorMsg":"Your request has expired. Please refresh page."}"#,
+            r#"{"statusCode":500,"data":{"success":false,"errorCode":"BailianGateway.Login.NotLogined"}}"#,
+        ] {
+            let error = normalize_usage(body.as_bytes()).unwrap_err();
+            assert_eq!(error.error_class(), "no_quota_reported", "{body}");
+            assert!(error.to_string().contains("only in its console"), "{error}");
+        }
+        let page = normalize_usage(b"<html>Bad gateway</html>").unwrap_err();
+        assert_eq!(page.error_class(), "decode_failed");
+        // Counters that can be read are published whatever words stand beside them.
+        let body =
+            json!({"message": "last login: today", "codingPlanQuotaInfo": five_hour(25, 100)});
+        assert!(normalize_usage(body.to_string().as_bytes()).is_ok());
+    }
+
     #[test]
     fn a_refusal_inside_http_200_has_the_class_of_its_status() {
         for (body, class) in [
@@ -838,8 +944,9 @@ mod tests {
         let http = crate::http::provider_client();
         let no_plan = json!({"statusCode": 200, "data": {}});
         let plan = json!({"codingPlanQuotaInfo": five_hour(15, 100)});
+        let console_only = json!({"code": "ConsoleNeedLogin", "successResponse": false});
         for (first, second, expected) in [
-            // CodexBar v0.88.3 asks the China gateway after either answer.
+            // CodexBar v0.88.3 asks the China gateway after either of the first two answers.
             ((200, no_plan.clone()), (200, plan.clone()), Ok(15.0)),
             ((401, json!({})), (200, plan.clone()), Ok(15.0)),
             (
@@ -861,6 +968,28 @@ mod tests {
                 (401, json!({})),
                 (401, json!({})),
                 Err("credential_rejected"),
+            ),
+            ((200, console_only.clone()), (200, plan.clone()), Ok(15.0)),
+            (
+                (200, console_only.clone()),
+                (401, json!({})),
+                Err("no_quota_reported"),
+            ),
+            (
+                (200, console_only.clone()),
+                (200, no_plan.clone()),
+                Err("no_quota_reported"),
+            ),
+            // An outage is no answer, so the last good reading stays.
+            (
+                (200, console_only.clone()),
+                (503, json!({})),
+                Err("upstream_failed"),
+            ),
+            (
+                (200, no_plan.clone()),
+                (200, console_only.clone()),
+                Err("no_quota_reported"),
             ),
         ] {
             let case = format!("{first:?} then {second:?}");
