@@ -325,6 +325,12 @@ starting another spend. If it resumes an automatic Codex request, it sends the
 same credit selector that was on the original request. Both ids then replay the
 same stored outcome and time.
 A retry does not become a new intent when the bound expires.
+
+**Stop offering the repeat after 24 hours.** The journal keeps a person's
+`request_id` for good, also over updates, but it's a file on that computer and no
+part of a CortexKit backup. A computer that was set back to an earlier day or set up
+anew doesn't know the id, and the same bytes would then be a new spend. After a day,
+drop the id, show fresh figures, and let the person decide on a new press.
 The journal and the bound are kept per provider and account, so a Claude spend
 never blocks a Codex account or the automatic Codex policy. For a Codex
 workspace split per person, "account" here means one seat: request-id replay,
