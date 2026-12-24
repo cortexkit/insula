@@ -58,20 +58,24 @@ fn non_empty(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-/// Return the value of the first non-empty env var in `names`, trimmed.
+/// The first env var in `names` that holds a value, as [`first_env_from`] reads it.
 pub fn first_env(names: &[&str]) -> Option<String> {
     first_env_from(names, |key| std::env::var_os(key))
 }
 
-/// Resolve the first non-empty value over an arbitrary environment.
+/// Resolve the first value over an arbitrary environment.
+///
+/// Spaces around a value and one pair of quotes around it are not part of it. A shell
+/// removes such quotes, but an env file or a service definition can pass them on, and a
+/// provider would refuse the key sent with them. A variable with nothing else in it
+/// counts as not set, so the next name is read.
 pub(crate) fn first_env_from(
     names: &[&str],
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<String> {
     for name in names {
         if let Some(value) = lookup(name) {
-            let value = value.to_string_lossy().trim().to_string();
-            if !value.is_empty() {
+            if let Some(value) = crate::text::strip_wrapping_quotes(&value.to_string_lossy()) {
                 return Some(value);
             }
         }
@@ -156,6 +160,38 @@ mod tests {
             first_env_from(&["QUOTA_TEST_A", "QUOTA_TEST_B", "QUOTA_TEST_C"], values).as_deref(),
             Some("bee")
         );
+    }
+
+    #[test]
+    fn a_value_loses_one_pair_of_wrapping_quotes() {
+        for (raw, expected) in [
+            ("sk-fixture", "sk-fixture"),
+            (r#""sk-fixture""#, "sk-fixture"),
+            ("'sk-fixture'", "sk-fixture"),
+            (r#"  "sk-fixture"  "#, "sk-fixture"),
+            (r#"" sk-fixture ""#, "sk-fixture"),
+            (r#"""sk-fixture"""#, r#""sk-fixture""#),
+            // A quote without its partner belongs to the value.
+            (r#""sk-fixture"#, r#""sk-fixture"#),
+            (r#"sk-fixture""#, r#"sk-fixture""#),
+            (r#""sk-fixture'"#, r#""sk-fixture'"#),
+            // Nothing is left, so the next name is read.
+            (r#""""#, "second"),
+            ("''", "second"),
+            (r#"" ""#, "second"),
+            ("   ", "second"),
+        ] {
+            let lookup = |name: &str| match name {
+                "QUOTA_TEST_A" => Some(std::ffi::OsString::from(raw)),
+                "QUOTA_TEST_B" => Some(std::ffi::OsString::from("second")),
+                _ => None,
+            };
+            assert_eq!(
+                first_env_from(&["QUOTA_TEST_A", "QUOTA_TEST_B"], lookup).as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

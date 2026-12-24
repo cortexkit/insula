@@ -281,12 +281,8 @@ impl ClinePassProvider {
             return self.fetch_vault(handle).await;
         }
         let result: Result<ProviderUsage, FetchError> = async {
-            let raw_key = env::first_env_from(API_KEY_ENV, lookup)
+            let api_key = env::first_env_from(API_KEY_ENV, lookup)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
-            // Set but empty: configured wrong rather than not configured.
-            let api_key = clean_key(raw_key).ok_or_else(|| {
-                FetchError::CredentialUnusable("ClinePass API key is empty".to_string())
-            })?;
 
             let usage = self.read(&api_key, false).await?;
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))

@@ -86,7 +86,7 @@ fn clean(raw: &str) -> Option<String> {
 /// something on this host needs fixing. Collapsing both into "absent" files a
 /// fixable problem under "nothing to fix", where nobody looks.
 fn resolve_token() -> Result<Option<String>, FetchError> {
-    if let Some(key) = env::first_env(API_KEY_ENV).and_then(|v| clean(&v)) {
+    if let Some(key) = env::first_env(API_KEY_ENV) {
         return Ok(Some(key));
     }
     let Some(path) = credentials_path() else {

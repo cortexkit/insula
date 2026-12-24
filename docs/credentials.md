@@ -265,6 +265,9 @@ replacing the local one, or both serving the same account) is
 provider-specific; [`provider-matrix.md`](provider-matrix.md) and the
 provider's source state it.
 
+Spaces around the value of a key or token variable below, and one pair of quotes
+around it, are not part of it. A variable with nothing else in it counts as not set.
+
 | Provider | Local file | Environment |
 |---|---|---|
 | `abliteration` | | `ABLITERATION_API_KEY` |

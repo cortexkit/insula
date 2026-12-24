@@ -1018,10 +1018,7 @@ impl UsageProvider for KimiForCodingProvider {
 
         // Implicit-local lane: `KIMI_CODE_API_KEY` (CodexBar
         // `KimiSettingsReader.swift:4`).
-        let api_key = match std::env::var(ENV_API_KEY)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-        {
+        let api_key = match crate::env::first_env(&[ENV_API_KEY]) {
             Some(key) => key,
             None => {
                 return FetchAttempt::failure(

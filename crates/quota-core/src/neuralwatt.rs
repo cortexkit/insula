@@ -145,10 +145,6 @@ fn parse_iso8601(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .ok()
 }
 
-fn clean_env_value(raw: &str) -> Option<String> {
-    crate::text::strip_wrapping_quotes(raw)
-}
-
 fn validate_and_normalize_url(raw: &str) -> Option<url::Url> {
     let has_scheme = raw.contains("://");
     let url_str = if has_scheme {
@@ -432,20 +428,11 @@ impl NeuralWattProvider {
         lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> FetchAttempt {
         let result: Result<ProviderUsage, FetchError> = async {
-            let api_key_raw = env::first_env_from(API_KEY_ENV, &lookup)
+            let api_key = env::first_env_from(API_KEY_ENV, &lookup)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
-            // The variable is set but holds nothing usable, which is a
-            // configuration mistake rather than an absent credential.
-            let api_key = clean_env_value(&api_key_raw).ok_or_else(|| {
-                FetchError::CredentialUnusable("NEURALWATT_API_KEY is empty".to_string())
-            })?;
 
-            let base_url_raw = env::first_env_from(BASE_URL_ENV, lookup);
-            let base_url = if let Some(raw) = base_url_raw {
-                let cleaned = clean_env_value(&raw).ok_or_else(|| {
-                    FetchError::CredentialUnusable("NEURALWATT_API_URL is empty".to_string())
-                })?;
-                validate_and_normalize_url(&cleaned).ok_or_else(|| {
+            let base_url = if let Some(raw) = env::first_env_from(BASE_URL_ENV, lookup) {
+                validate_and_normalize_url(&raw).ok_or_else(|| {
                     FetchError::CredentialUnusable(
                         "Neuralwatt endpoint override NEURALWATT_API_URL must use HTTPS or a bare host."
                             .to_string(),

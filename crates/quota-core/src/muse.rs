@@ -355,8 +355,8 @@ impl MuseProvider {
 
     /// The device token from the environment or the Muse CLI's metadata file.
     fn local_token(&self) -> Result<String, FetchError> {
-        if let Some(token) = (self.env)(TOKEN_ENV) {
-            return Ok(token.to_string_lossy().trim().to_string());
+        if let Some(token) = crate::env::first_env_from(&[TOKEN_ENV], |key| (self.env)(key)) {
+            return Ok(token);
         }
         let path = self.auth_path()?;
         let text = match std::fs::read_to_string(&path) {

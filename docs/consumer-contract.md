@@ -1163,6 +1163,13 @@ unchanged and do not carry `modelScope`.
   resets, breakdowns and Extra usage. Those poll-only fields are at most about
   fifteen minutes old during healthy operation; failed polls can leave them
   older. `fetchedAt` dates the newest applied reading, not every retained field.
+- **`alibaba`** publishes the windows of the plan that is running, not those of an
+  ended plan listed beside it. A running plan listed without quota is
+  `no_quota_reported`, and so is an account whose quota Alibaba shows only in its
+  console: the gateway then asks an API key to sign in. The China gateway is asked when
+  the international one refuses the key, knows no plan for it or gives that answer, and
+  a reading from there counts. A refusal stated inside an HTTP 200 reply has the
+  class of the status it states. Fixture-verified only.
 - **`synthetic`** publishes the weekly credit pool as `secondary` and hourly
   search as `tertiary`, without moving either into an empty `primary`. A
   readable `planWeeklyLimit` at the root or under `data` suppresses the retired
@@ -1183,7 +1190,8 @@ unchanged and do not carry `modelScope`.
   codes), it publishes personal windows: five-hour `primary`, weekly
   `secondary`, and monthly as `primary` when alone or as the named `monthly`
   extra otherwise. Only the personal path reports an expired session as
-  `credential_rejected`. Team coverage is fixture-verified only.
+  `credential_rejected`: a 401 or 403, a redirect to an Alibaba sign-in host, or an
+  HTTP 200 reply that says the session has ended. Team coverage is fixture-verified only.
 - **`ollama`** page lane: `Monthly usage` publishes `windowKind: "monthly"` with
   no `windowMinutes`; a legacy `Session usage` block in the same slot names the
   five-hour allowance (`windowKind: "five_hour"`). Use the kind, not the slot,
@@ -1658,8 +1666,9 @@ missing) and is not reported; other non-200 statuses are also `upstream_failed`.
 and carries a percentage without counts. `resetsAt` comes from a second request,
 `/api/v1/tokenPlan/detail`, which runs beside the first for at most 3 seconds. If
 it fails, is refused or is too slow, the usage is published without `resetsAt`.
-Only the usage request decides the row's error: HTTP 401, 403 or a redirect to
-the sign-in page is `credential_rejected`, never reported to the vault. A deposit
+Only the usage request decides the row's error: HTTP 401, 403, a redirect to the
+sign-in page or a web page answered with HTTP 200 is `credential_rejected`, never
+reported to the vault. A deposit
 without `mimo-mi-st_serviceToken` or `userId` is `credential_absent`; one with
 two different values for a cookie insula sends is `credential_unusable`. Neither
 is sent.
@@ -1683,6 +1692,7 @@ insula neither reads nor sends them, and ignores them completely once a
 `the_console_gets_only_its_own_cookies_with_its_origin_and_referer`,
 `an_incomplete_or_mixed_session_is_refused_without_a_request`,
 `a_refused_usage_request_fails_the_row_and_never_reaches_the_vault`,
+`a_sign_in_page_with_http_200_means_the_session_has_ended`,
 `a_failing_detail_request_still_publishes_the_usage`,
 `a_slow_detail_request_still_publishes_the_usage`,
 `the_two_console_requests_run_side_by_side`,
@@ -2223,8 +2233,11 @@ publishes exactly the entry above.
   on the next request. A pass without a window, or one with a zero limit, has no
   `primary`.
 - **`token_pass`** is what is left of the month's included credit, with the
-  month's reset. It has no `total`: the answer doesn't state one. When Vercel
-  can't say how much is left, `basis` is `unstated` and `remaining` is absent.
+  month's reset. For some teams Vercel also states the credit granted for the month;
+  that exact amount is `total`. There is no `total` when it is missing, unreadable,
+  zero, or smaller than what is left. No percentage window is published for the
+  month. When Vercel can't say how much is left, `basis` is `unstated` and
+  `remaining` is absent.
 - **The two limits apply together, and neither is folded into the other.** The
   month can have less credit left than the window: `usedPercent` still describes
   only the window. Check `token_pass.remaining` as well before relying on room
@@ -2275,8 +2288,8 @@ Vercel refusing permission, for example a Contributor reading budgets); 429 and
 5xx are `upstream_failed` and keep the last reading served; an unexpected
 answer, ambiguous budgets, non-Boolean flags, repeated cursors and a 21st page
 are `decode_failed`. Both are tested only against fixtures shaped from upstream
-CodexBar (`vercel` v0.88.0, `vercel-budget` v0.79.0), not against a live Vercel
-account.
+CodexBar (`vercel` v0.88.0, the month's size v0.88.3, `vercel-budget` v0.79.0),
+not against a live Vercel account.
 
 **Proven by:** `the_documented_balance_is_one_reported_usd_pool_of_unknown_funding`,
 `zero_and_negative_balances_are_published_as_stated`,
@@ -2286,6 +2299,8 @@ account.
 `the_window_share_is_exact_capped_and_absent_for_a_zero_limit`,
 `unknown_credit_and_an_idle_window_stay_unknown_and_are_not_zero`,
 `an_unreadable_pass_keeps_the_balance_and_shows_a_pool_with_no_amount`,
+`a_stated_month_size_completes_the_pool_and_changes_nothing_else`,
+`a_month_size_without_a_remainder_is_published_alone`,
 `an_unreadable_monthly_field_leaves_the_window_and_the_other_field`,
 `an_unreadable_window_field_leaves_the_monthly_credit`,
 `unreadable_fields_are_logged_by_name_once_until_they_change`,

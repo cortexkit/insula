@@ -465,6 +465,21 @@ fn degraded_response_error(result: Option<&serde_json::Value>, reason: &str) -> 
 ///
 /// This is pure so it can be fixture-tested without a browser session.
 pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
+    // Only a reply that gave no reading is searched, so a word such as "login" beside
+    // real figures never costs a working account its windows.
+    usage_from_reply(body).map_err(|error| match error {
+        FetchError::Decode(_) | FetchError::Upstream(_)
+            if crate::alibaba::asks_for_sign_in(body) =>
+        {
+            FetchError::Unauthorized(
+                "qwen-cloud gateway says the web session has ended".to_string(),
+            )
+        }
+        other => other,
+    })
+}
+
+fn usage_from_reply(body: &[u8]) -> Result<Usage, FetchError> {
     let response: GatewayResponse =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body).map_err(|error| {
             FetchError::Decode(format!("qwen-cloud response not decodable: {error}"))
@@ -942,6 +957,39 @@ async fn fetch_team(
     normalize_team_summary(team_rpc_data(&summary)?, now_ms)
 }
 
+/// The Aliyun sign-in hosts that an ended session is redirected to.
+fn is_sign_in_host(url: &url::Url) -> bool {
+    const HOSTS: [&str; 5] = [
+        "login.qwencloud.com",
+        "account.alibabacloud.com",
+        "signin.aliyun.com",
+        "account.aliyun.com",
+        "passport.alibabacloud.com",
+    ];
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| HOSTS.contains(&host))
+}
+
+/// The client for the personal plan. It stops at a redirect to a sign-in host, so the
+/// redirect stays visible as the end of the session, and it follows any other one.
+// A redirect policy can only be set on the builder; the pool bound is the shared one.
+#[allow(clippy::disallowed_methods)]
+fn personal_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if is_sign_in_host(attempt.url()) {
+                attempt.stop()
+            } else {
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }
+        }))
+        .pool_idle_timeout(crate::http::POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(crate::http::POOL_IDLE_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| crate::http::provider_client())
+}
+
 /// The Qwen Cloud token-plan usage provider.
 pub struct QwenCloudProvider {
     vault: crate::cookie_vault::CookieVault,
@@ -964,9 +1012,8 @@ impl QwenCloudProvider {
         handle_loader: std::sync::Arc<crate::vault_handles::VaultHandleLoader>,
     ) -> Self {
         Self {
-            http: crate::http::provider_client(),
-            // Inspect sign-in redirects before following them, without changing
-            // the personal path's existing HTTP client or redirect behavior.
+            http: personal_client(),
+            // Team discovery inspects every redirect itself and follows none.
             team_http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_idle_timeout(crate::http::POOL_IDLE_TIMEOUT)
@@ -980,6 +1027,27 @@ impl QwenCloudProvider {
                 COOKIE_FAMILY,
             ),
         }
+    }
+
+    /// Send one personal-plan request and return the body of a 2xx answer.
+    async fn send_personal(&self, request: JsonRequest) -> Result<Vec<u8>, FetchError> {
+        let response = request.send_raw(&self.http).await?;
+        let sign_in = (300..400).contains(&response.status)
+            && response
+                .header("location")
+                .zip(url::Url::parse(&response.final_url).ok())
+                .and_then(|(location, asked)| asked.join(location).ok())
+                .is_some_and(|target| is_sign_in_host(&target));
+        if sign_in {
+            return Err(FetchError::Unauthorized(
+                "qwen-cloud redirected to its sign-in page; the web session has ended".to_string(),
+            ));
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(crate::http::status_error(response.status, &response.body));
+        }
+        response.body_for_parsing()?;
+        Ok(response.body)
     }
 
     /// Run both plan paths with the already-resolved session. Keeping this seam
@@ -1011,36 +1079,40 @@ impl QwenCloudProvider {
             return Ok(entry);
         }
         let [plan_url, usage_url, config_url, subscription_url] = urls.personal;
-        let token_page = JsonRequest::get(plan_url)
-            .timeout(REQUEST_TIMEOUT)
-            .header(Header::new("Cookie", &cookie_header))
-            .header(Header::new("User-Agent", BROWSER_USER_AGENT))
-            .header(Header::new(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            ))
-            .send(&self.http)
+        let token_page = self
+            .send_personal(
+                JsonRequest::get(plan_url)
+                    .timeout(REQUEST_TIMEOUT)
+                    .header(Header::new("Cookie", &cookie_header))
+                    .header(Header::new("User-Agent", BROWSER_USER_AGENT))
+                    .header(Header::new(
+                        "Accept",
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    )),
+            )
             .await?;
         let html = String::from_utf8_lossy(&token_page);
         let sec_token = extract_sec_token(&html).ok_or_else(|| missing_token_error(&html))?;
 
-        let body = JsonRequest::post_form(
-            usage_url,
-            &[
-                ("product", "sfm_bailian"),
-                ("action", "IntlBroadScopeAspnGateway"),
-                ("sec_token", sec_token),
-                ("region", "ap-southeast-1"),
-                ("params", GATEWAY_PARAMS),
-            ],
-        )
-        .timeout(REQUEST_TIMEOUT)
-        .header(Header::new("Cookie", &cookie_header))
-        .header(Header::new("User-Agent", BROWSER_USER_AGENT))
-        .header(Header::new("Origin", "https://home.qwencloud.com"))
-        .header(Header::new("Referer", plan_url))
-        .send(&self.http)
-        .await?;
+        let body = self
+            .send_personal(
+                JsonRequest::post_form(
+                    usage_url,
+                    &[
+                        ("product", "sfm_bailian"),
+                        ("action", "IntlBroadScopeAspnGateway"),
+                        ("sec_token", sec_token),
+                        ("region", "ap-southeast-1"),
+                        ("params", GATEWAY_PARAMS),
+                    ],
+                )
+                .timeout(REQUEST_TIMEOUT)
+                .header(Header::new("Cookie", &cookie_header))
+                .header(Header::new("User-Agent", BROWSER_USER_AGENT))
+                .header(Header::new("Origin", "https://home.qwencloud.com"))
+                .header(Header::new("Referer", plan_url)),
+            )
+            .await?;
 
         let usage = normalize_usage(&body)?;
         let mut enriched = usage;
@@ -1048,40 +1120,44 @@ impl QwenCloudProvider {
         // Best-effort enrichment: fetch quota-config + subscription to derive
         // absolute counts. If either call fails the windows stay without counts
         // (the percentage is still honest).
-        let config_body = JsonRequest::post_form(
-            config_url,
-            &[
-                ("product", "sfm_bailian"),
-                ("action", "IntlBroadScopeAspnGateway"),
-                ("sec_token", sec_token),
-                ("region", "ap-southeast-1"),
-                ("params", QUOTA_CONFIG_PARAMS),
-            ],
-        )
-        .timeout(REQUEST_TIMEOUT)
-        .header(Header::new("Cookie", &cookie_header))
-        .header(Header::new("User-Agent", BROWSER_USER_AGENT))
-        .header(Header::new("Origin", "https://home.qwencloud.com"))
-        .header(Header::new("Referer", plan_url))
-        .send(&self.http)
-        .await;
-        let sub_body = JsonRequest::post_form(
-            subscription_url,
-            &[
-                ("product", "sfm_bailian"),
-                ("action", "IntlBroadScopeAspnGateway"),
-                ("sec_token", sec_token),
-                ("region", "ap-southeast-1"),
-                ("params", SUBSCRIPTION_PARAMS),
-            ],
-        )
-        .timeout(REQUEST_TIMEOUT)
-        .header(Header::new("Cookie", &cookie_header))
-        .header(Header::new("User-Agent", BROWSER_USER_AGENT))
-        .header(Header::new("Origin", "https://home.qwencloud.com"))
-        .header(Header::new("Referer", plan_url))
-        .send(&self.http)
-        .await;
+        let config_body = self
+            .send_personal(
+                JsonRequest::post_form(
+                    config_url,
+                    &[
+                        ("product", "sfm_bailian"),
+                        ("action", "IntlBroadScopeAspnGateway"),
+                        ("sec_token", sec_token),
+                        ("region", "ap-southeast-1"),
+                        ("params", QUOTA_CONFIG_PARAMS),
+                    ],
+                )
+                .timeout(REQUEST_TIMEOUT)
+                .header(Header::new("Cookie", &cookie_header))
+                .header(Header::new("User-Agent", BROWSER_USER_AGENT))
+                .header(Header::new("Origin", "https://home.qwencloud.com"))
+                .header(Header::new("Referer", plan_url)),
+            )
+            .await;
+        let sub_body = self
+            .send_personal(
+                JsonRequest::post_form(
+                    subscription_url,
+                    &[
+                        ("product", "sfm_bailian"),
+                        ("action", "IntlBroadScopeAspnGateway"),
+                        ("sec_token", sec_token),
+                        ("region", "ap-southeast-1"),
+                        ("params", SUBSCRIPTION_PARAMS),
+                    ],
+                )
+                .timeout(REQUEST_TIMEOUT)
+                .header(Header::new("Cookie", &cookie_header))
+                .header(Header::new("User-Agent", BROWSER_USER_AGENT))
+                .header(Header::new("Origin", "https://home.qwencloud.com"))
+                .header(Header::new("Referer", plan_url)),
+            )
+            .await;
         if let (Ok(config_bytes), Ok(sub_bytes)) = (config_body, sub_body) {
             enrich_with_counts(&mut enriched, &config_bytes, &sub_bytes);
         }
@@ -2131,12 +2207,144 @@ mod tests {
         );
     }
 
+    /// Bodies: CodexBar v0.88.3, Tests/CodexBarTests/AlibabaCodingPlanProviderTests.swift
+    /// ("expired console sessions" and "unreadable gateway responses"), which its Qwen
+    /// Cloud reader shares. The last one hides the code in a string of JSON.
     #[test]
-    fn login_html_is_decode_error() {
-        assert!(matches!(
-            normalize_usage(b"<html><body>Qwen Cloud login</body></html>"),
-            Err(FetchError::Decode(_))
-        ));
+    fn a_reply_that_names_an_ended_session_is_unauthorized_and_other_failures_are_not() {
+        for body in [
+            "<html><body>Qwen Cloud login</body></html>",
+            "<!DOCTYPE html><html><title>Alibaba Cloud Sign In</title></html>",
+            r#"{"code":"ConsoleNeedLogin","successResponse":false}"#,
+            r#"{"code":"PostonlyOrTokenError","successResponse":false}"#,
+            r#"{"errorMsg":"Your request has expired. Please refresh page."}"#,
+            r#"{"statusCode":500,"data":{"success":false,"errorCode":"BailianGateway.Login.NotLogined"}}"#,
+            r#"{"successResponse":true,"data":{"errorCode":"BailianGateway.Login.NotLogined"}}"#,
+            r#"{"successResponse":false,"data":{"DataV2":{"data":"{\"code\":\"NO_LOGIN\"}"}}}"#,
+        ] {
+            assert!(
+                matches!(
+                    normalize_usage(body.as_bytes()),
+                    Err(FetchError::Unauthorized(_))
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            "<html>Bad gateway</html>",
+            "{not-json",
+            r#"{"code":"Throttling","message":"Too many requests","successResponse":false}"#,
+        ] {
+            assert!(
+                matches!(normalize_usage(body.as_bytes()), Err(FetchError::Decode(_))),
+                "{body}"
+            );
+        }
+        // A reading is never searched for these words.
+        let mut healthy: serde_json::Value = serde_json::from_str(HAR_RESPONSE).unwrap();
+        healthy["message"] = serde_json::json!("last login: today");
+        assert!(normalize_usage(healthy.to_string().as_bytes()).is_ok());
+    }
+
+    /// Hosts and statuses: CodexBar v0.88.3,
+    /// Tests/CodexBarTests/QwenCloudProviderTests.swift, "only halted redirects to login
+    /// hosts reject a session". The sign-in hosts are never asked: the client stops there.
+    #[tokio::test]
+    async fn only_a_redirect_to_a_sign_in_host_means_the_session_has_ended() {
+        for (page, usage, class) in [
+            (
+                (
+                    302,
+                    String::new(),
+                    Some("https://login.qwencloud.com/login"),
+                ),
+                None,
+                "credential_rejected",
+            ),
+            (
+                (
+                    200,
+                    r#"ONE_CONSOLE_TOOL SEC_TOKEN: "sec-token""#.into(),
+                    None,
+                ),
+                Some((307, String::new(), Some("https://signin.aliyun.com/login"))),
+                "credential_rejected",
+            ),
+            (
+                (
+                    200,
+                    r#"ONE_CONSOLE_TOOL SEC_TOKEN: "sec-token""#.into(),
+                    None,
+                ),
+                Some((503, "busy".into(), None)),
+                "upstream_failed",
+            ),
+        ] {
+            let mut replies = vec![(401, "expired".into(), None), page];
+            replies.extend(usage);
+            let expected = replies.len();
+            let (base, server) = fixture_server(replies).await;
+            let provider = QwenCloudProvider::new_with_handle_loader(
+                None,
+                std::sync::Arc::new(crate::vault_handles::VaultHandleLoader::default()),
+            );
+            let url = |path: &str| format!("{base}/{path}");
+            let urls = ["info", "human", "summary"].map(url);
+            let personal = ["page", "usage", "quota-config", "subscription"].map(url);
+            let error = provider
+                .fetch_plans(
+                    "login_qwencloud_ticket=fixture-ticket".into(),
+                    "vault",
+                    "fixture-account",
+                    FetchUrls {
+                        team: [&urls[0], &urls[1], &urls[2]],
+                        personal: [&personal[0], &personal[1], &personal[2], &personal[3]],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.error_class(), class, "{error}");
+            let requests = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(requests.len(), expected);
+        }
+    }
+
+    /// A redirect to any other address is followed, as before.
+    #[tokio::test]
+    async fn a_redirect_elsewhere_is_still_followed() {
+        let (target, answered) = crate::loopback::serve_once(200, b"moved".to_vec()).await;
+        let location: &'static str = Box::leak(format!("{target}/new").into_boxed_str());
+        let (base, _server) = fixture_server(vec![(302, String::new(), Some(location))]).await;
+        let provider = QwenCloudProvider::new_with_handle_loader(
+            None,
+            std::sync::Arc::new(crate::vault_handles::VaultHandleLoader::default()),
+        );
+        let body = provider
+            .send_personal(JsonRequest::get(format!("{base}/old")))
+            .await
+            .unwrap();
+        assert_eq!(body, b"moved");
+        assert!(answered.await.unwrap().starts_with("GET /new "));
+    }
+
+    #[test]
+    fn a_sign_in_host_is_matched_whole_and_only_over_https() {
+        for (address, expected) in [
+            ("https://signin.aliyun.com/login", true),
+            ("https://login.qwencloud.com/", true),
+            ("https://account.alibabacloud.com/login", true),
+            ("https://other.example/login", false),
+            ("https://signin.aliyun.com.other.example/login", false),
+            ("http://signin.aliyun.com/login", false),
+            ("https://signin.aliyun.com:8443/login", false),
+            ("https://home.qwencloud.com/login", false),
+        ] {
+            let url = url::Url::parse(address).unwrap();
+            assert_eq!(is_sign_in_host(&url), expected, "{address}");
+        }
     }
 
     #[test]

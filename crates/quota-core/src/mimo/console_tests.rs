@@ -130,6 +130,50 @@ async fn a_refused_usage_request_fails_the_row_and_never_reaches_the_vault() {
     }
 }
 
+/// CodexBar v0.88.3, Tests/CodexBarTests/MiMoProviderTests.swift: the sign-in answers and
+/// the malformed JSON that must stay a parse failure.
+#[tokio::test]
+async fn a_sign_in_page_with_http_200_means_the_session_has_ended() {
+    for (content_type, body, class) in [
+        (
+            "text/html; charset=utf-8",
+            "Sign in",
+            Some("credential_rejected"),
+        ),
+        (
+            "application/json",
+            "\u{feff}  <form>Login</form>",
+            Some("credential_rejected"),
+        ),
+        ("application/json", "{bad-json", Some("decode_failed")),
+        ("application/json", USAGE, None),
+    ] {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let usage = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let (detail, _detail_request) = serve_once(200, DETAIL.into()).await;
+        let (provider, reports) = console(HEADER, usage, detail);
+        let entry = published(provider).await;
+        assert_eq!(
+            entry.error_class.as_deref(),
+            class,
+            "{content_type}: {body}"
+        );
+        assert_eq!(entry.usage.is_some(), class.is_none());
+        assert!(reports.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_failing_detail_request_still_publishes_the_usage() {
     for (status, body) in [

@@ -33,7 +33,7 @@ use serde_json::Value;
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     env,
-    http::{Header, JsonRequest},
+    http::{Header, HttpResponse, JsonRequest},
     model::{ProviderUsage, RateWindow, Usage},
     provider::{FetchError, UsageProvider},
 };
@@ -74,26 +74,39 @@ struct ManusCreditsEnvelope {
     available_credits: Option<Value>,
 }
 
-/// Resolve Bearer token from env list (first set wins). `MANUS_COOKIE` values extract
-/// `session_id` when the value looks like a cookie header (CodexBar `ManusCookieHeader`).
-fn resolve_session_token() -> Option<String> {
-    for name in SESSION_TOKEN_ENV {
-        let raw = env::first_env(&[name])?;
-        if let Some(token) = token_from_env_value(&raw) {
-            return Some(token);
-        }
-    }
-    None
+/// Resolve the bearer token from the env list. The first variable that holds one wins;
+/// an unset or unusable variable leaves the choice to the next. `MANUS_COOKIE` values
+/// extract `session_id` when the value looks like a cookie header (CodexBar
+/// `ManusCookieHeader`).
+fn resolve_session_token(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    SESSION_TOKEN_ENV.iter().find_map(|name| {
+        env::first_env_from(&[name], &lookup).and_then(|raw| token_from_env_value(&raw))
+    })
 }
 
-fn cleaned_env(raw: &str) -> Option<String> {
-    crate::text::strip_wrapping_quotes(raw)
+/// Whether an HTTP 200 answer is a web page instead of the JSON that was asked for.
+///
+/// Manus answers an ended session with its sign-in page and HTTP 200 (CodexBar v0.88.3
+/// `Sources/CodexBarCore/Resources/Plugins/manus.js`).
+fn is_sign_in_page(response: &HttpResponse) -> bool {
+    let starts_with = |text: &str, prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    if response
+        .header("content-type")
+        .is_some_and(|kind| starts_with(kind.trim_start(), "text/html"))
+    {
+        return true;
+    }
+    let body = String::from_utf8_lossy(&response.body);
+    let body = body.trim_start();
+    starts_with(body, "<!doctype html") || starts_with(body, "<html")
 }
 
 fn token_from_env_value(raw: &str) -> Option<String> {
-    let raw = cleaned_env(raw)?;
     if !raw.contains('=') && !raw.contains(';') {
-        return Some(raw);
+        return Some(raw.to_string());
     }
     for part in raw.split(';') {
         let part = part.trim();
@@ -300,14 +313,34 @@ fn window_minutes_from_refresh_interval(interval: Option<&str>) -> Option<i64> {
 
 /// The Manus usage provider.
 pub struct ManusProvider {
+    url: String,
     http: reqwest::Client,
 }
 
 impl ManusProvider {
     pub fn new() -> Self {
         Self {
+            url: CREDITS_URL.to_string(),
             http: crate::http::provider_client(),
         }
+    }
+
+    async fn read(&self, token: &str) -> Result<Usage, FetchError> {
+        let response = JsonRequest::post_json(&self.url, b"{}".to_vec())
+            .bearer(token)
+            .header(Header::new("Origin", "https://manus.im"))
+            .header(Header::new("Referer", "https://manus.im/"))
+            .header(Header::new("Connect-Protocol-Version", "1"))
+            .header(Header::new("User-Agent", USER_AGENT))
+            .timeout(REQUEST_TIMEOUT)
+            .send_full(&self.http)
+            .await?;
+        if is_sign_in_page(&response) {
+            return Err(FetchError::Unauthorized(
+                "manus answered with its sign-in page; the session has ended".to_string(),
+            ));
+        }
+        normalize_usage(&response.body)
     }
 }
 
@@ -325,21 +358,10 @@ impl UsageProvider for ManusProvider {
 
     async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
         let result: Result<ProviderUsage, FetchError> = async {
-            let token = resolve_session_token().ok_or_else(|| {
+            let token = resolve_session_token(|name| std::env::var_os(name)).ok_or_else(|| {
                 FetchError::NoSession(format!("none of {SESSION_TOKEN_ENV:?} is set"))
             })?;
-
-            let body = JsonRequest::post_json(CREDITS_URL, b"{}".to_vec())
-                .bearer(&token)
-                .header(Header::new("Origin", "https://manus.im"))
-                .header(Header::new("Referer", "https://manus.im/"))
-                .header(Header::new("Connect-Protocol-Version", "1"))
-                .header(Header::new("User-Agent", USER_AGENT))
-                .timeout(REQUEST_TIMEOUT)
-                .send(&self.http)
-                .await?;
-
-            let usage = normalize_usage(&body)?;
+            let usage = self.read(&token).await?;
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
         }
         .await;
@@ -436,6 +458,100 @@ mod tests {
             token_from_env_value("foo=bar; session_id=env-cookie-token; baz=qux").as_deref(),
             Some("env-cookie-token")
         );
+    }
+
+    #[test]
+    fn each_variable_supplies_the_session_when_the_ones_before_it_are_unset() {
+        let resolve = |set: &[(&str, &str)]| {
+            resolve_session_token(|name| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).into())
+            })
+        };
+        assert_eq!(resolve(&[]), None);
+        assert_eq!(
+            resolve(&[("MANUS_SESSION_ID", "id-token")]).as_deref(),
+            Some("id-token")
+        );
+        assert_eq!(
+            resolve(&[("MANUS_COOKIE", "a=b; session_id=cookie-token")]).as_deref(),
+            Some("cookie-token")
+        );
+        // The list order decides between two sessions, and a cookie without a session
+        // names none.
+        assert_eq!(
+            resolve(&[
+                ("MANUS_COOKIE", "session_id=cookie-token"),
+                ("MANUS_SESSION_TOKEN", "first-token"),
+            ])
+            .as_deref(),
+            Some("first-token")
+        );
+        assert_eq!(
+            resolve(&[
+                ("MANUS_SESSION_TOKEN", "theme=dark"),
+                ("MANUS_COOKIE", "session_id=cookie-token"),
+            ])
+            .as_deref(),
+            Some("cookie-token")
+        );
+    }
+
+    /// Page bodies and content types: CodexBar v0.88.3,
+    /// Tests/CodexBarTests/ManusPluginTests.swift.
+    #[tokio::test]
+    async fn only_a_web_page_answer_means_the_session_has_ended() {
+        const CREDITS: &str = r#"{"refreshCredits":5,"maxRefreshCredits":10,"nextRefreshTime":"2026-04-13T00:00:00Z"}"#;
+        for (status, content_type, body, class) in [
+            (
+                200,
+                "application/json",
+                "  <!DOCTYPE html><html>Sign in</html>",
+                Some("credential_rejected"),
+            ),
+            (
+                200,
+                "text/html; charset=utf-8",
+                "Sign in",
+                Some("credential_rejected"),
+            ),
+            (200, "application/json", "not-json", Some("decode_failed")),
+            (
+                503,
+                "text/html",
+                "<html>Busy</html>",
+                Some("upstream_failed"),
+            ),
+            (429, "application/json", "{}", Some("upstream_failed")),
+            (200, "application/json", CREDITS, None),
+        ] {
+            use tokio::io::AsyncWriteExt;
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let mut provider = ManusProvider::new();
+            provider.url = format!("http://{}/credits", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = crate::loopback::read_request(&mut stream).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                request
+            });
+            let result = provider.read("session-fixture").await;
+            assert_eq!(
+                result.as_ref().err().map(FetchError::error_class),
+                class,
+                "HTTP {status} {content_type}: {result:?}"
+            );
+            let request = server.await.unwrap();
+            assert!(request.starts_with("POST /credits "));
+            assert!(request.contains("authorization: Bearer session-fixture"));
+        }
     }
 
     #[test]

@@ -86,21 +86,19 @@ struct Paragraph {
     text: String,
 }
 
-/// Normalize the environment setting and the optional literal `Cookie:` prefix.
+/// The request header in the cookie setting, without a literal `Cookie:` prefix.
+///
+/// The environment reader already removed quotes around the whole setting. A value
+/// pasted from a devtools copy can also arrive as `cookie: "a=b"`.
 fn normalize_cookie_header(raw: &str) -> Option<String> {
-    // Quotes are stripped on both sides of the `Cookie:` prefix removal, because a
-    // value pasted from a devtools copy can arrive as `"cookie: a=b"` or as
-    // `cookie: "a=b"`.
-    let unquoted = crate::text::strip_wrapping_quotes(raw)?;
-    let has_prefix = unquoted
+    let has_prefix = raw
         .get(.."cookie:".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cookie:"));
-    let without_prefix = if has_prefix {
-        unquoted["cookie:".len()..].trim()
+    if has_prefix {
+        crate::text::strip_wrapping_quotes(&raw["cookie:".len()..])
     } else {
-        &unquoted
-    };
-    crate::text::strip_wrapping_quotes(without_prefix)
+        Some(raw.to_string())
+    }
 }
 
 fn load_cookie_header_from(
@@ -1359,9 +1357,16 @@ mod tests {
 
     #[test]
     fn cookie_setting_accepts_quotes_and_header_prefix() {
-        assert_eq!(
-            normalize_cookie_header("  \"Cookie: session=abc; theme=dark\"  ").as_deref(),
-            Some("session=abc; theme=dark")
-        );
+        for raw in [
+            "  \"Cookie: session=abc; theme=dark\"  ",
+            "cookie: \"session=abc; theme=dark\"",
+            "'session=abc; theme=dark'",
+        ] {
+            assert_eq!(
+                load_cookie_header_from(|_| Some(raw.into())).unwrap(),
+                "session=abc; theme=dark",
+                "{raw}"
+            );
+        }
     }
 }
