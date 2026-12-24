@@ -50,9 +50,11 @@ const REFERER_URL: &str = "https://www.trae.cn/";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TOKEN_BODY: &str = "{}";
 const ENTITLEMENT_BODY: &str = r#"{"require_usage":true,"full_data":true}"#;
-/// The entitlement response's in-band "not signed in" code, which upstream
-/// treats as a rejected session even on HTTP 200.
+/// The in-band "not signed in" code, which upstream treats as a rejected
+/// session even on HTTP 200.
 const SIGNED_OUT_CODE: f64 = 1001.0;
+/// The API gateway's error code for the same state, also seen on HTTP 200.
+const SIGNED_OUT_GATEWAY_CODE: &str = "Unauthorized";
 /// The response states credits without a currency. A plain credit unit, as
 /// other credit pools publish, keeps a consumer from reading it as money.
 const CREDIT_UNIT: &str = "credit";
@@ -187,10 +189,33 @@ fn decode_error(what: &str) -> FetchError {
     FetchError::Decode(format!("traecn: {what}"))
 }
 
+/// Refuse a reply that says in its body that the session is signed out.
+///
+/// Either call can answer this way with HTTP 200 (CodexBar v0.88.2,
+/// `eb8fd8415`). Only these two exact forms count: any other error reply says
+/// nothing about the session.
+fn check_signed_in(payload: &Value) -> Result<(), FetchError> {
+    let detail = if payload.get("code").and_then(Value::as_f64) == Some(SIGNED_OUT_CODE) {
+        "code 1001"
+    } else if payload
+        .pointer("/ResponseMetadata/Error/Code")
+        .and_then(Value::as_str)
+        == Some(SIGNED_OUT_GATEWAY_CODE)
+    {
+        SIGNED_OUT_GATEWAY_CODE
+    } else {
+        return Ok(());
+    };
+    Err(FetchError::Unauthorized(format!(
+        "traecn session signed out ({detail})"
+    )))
+}
+
 /// The exchanged token, from `Result.Token`.
 fn read_token(body: &[u8]) -> Result<String, FetchError> {
     let payload: Value =
         serde_json::from_slice(body).map_err(|_| decode_error("token response is not JSON"))?;
+    check_signed_in(&payload)?;
     payload
         .get("Result")
         .and_then(|result| result.get("Token"))
@@ -270,11 +295,7 @@ struct Reading {
 fn normalize(body: &[u8]) -> Result<Reading, FetchError> {
     let payload: Value = serde_json::from_slice(body)
         .map_err(|_| decode_error("entitlement response is not JSON"))?;
-    if payload.get("code").and_then(Value::as_f64) == Some(SIGNED_OUT_CODE) {
-        return Err(FetchError::Unauthorized(
-            "traecn session signed out (code 1001)".to_string(),
-        ));
-    }
+    check_signed_in(&payload)?;
     // Dollar billing reports a different product in the same fields; reading
     // it as credits would publish money as a credit count.
     if payload.get("is_credits_billing") != Some(&Value::Bool(true)) {
@@ -416,6 +437,7 @@ mod tests {
     /// the entitlement call answer with the configured statuses. Every call is
     /// recorded so a test can read where each header went.
     struct FakeTransport {
+        token_body: String,
         token_status: u16,
         usage_status: u16,
         usage_body: String,
@@ -429,6 +451,7 @@ mod tests {
 
         fn with_statuses(usage_body: &str, token_status: u16, usage_status: u16) -> Self {
             Self {
+                token_body: TOKEN_REPLY.to_string(),
                 token_status,
                 usage_status,
                 usage_body: usage_body.to_string(),
@@ -461,7 +484,7 @@ mod tests {
                 self.usage_status
             };
             let body = match (status, is_token) {
-                (200, true) => TOKEN_REPLY.to_string(),
+                (200, true) => self.token_body.clone(),
                 (200, false) => self.usage_body.clone(),
                 _ => PRIVATE_BODY.to_string(),
             };
@@ -583,11 +606,38 @@ mod tests {
                 crate::refresh::FetchClass::NonTransient
             ));
         }
-        // The in-band signed-out code on an HTTP 200.
-        let error = fetch(&FakeTransport::new(r#"{"code":1001}"#))
-            .await
-            .unwrap_err();
-        assert_eq!(error.error_class(), "credential_rejected");
+    }
+
+    /// The replies are those of CodexBar v0.88.2 `TraeCNPluginTests`,
+    /// `unexpected token replies preserve the session unless explicitly signed out`.
+    #[tokio::test]
+    async fn an_http_200_sign_out_is_credential_rejected_on_either_call() {
+        for (body, class) in [
+            (r#"{"code":1001}"#, "credential_rejected"),
+            (
+                r#"{"ResponseMetadata":{"Error":{"Code":"Unauthorized"}}}"#,
+                "credential_rejected",
+            ),
+            (
+                r#"{"ResponseMetadata":{"Error":{"Code":"Unavailable"}}}"#,
+                "decode_failed",
+            ),
+            (r#"{"code":1002}"#, "decode_failed"),
+            (r#"{"Result":{"Token":""}}"#, "decode_failed"),
+            (r#"{"Result":{}}"#, "decode_failed"),
+            ("null", "decode_failed"),
+        ] {
+            let mut transport = FakeTransport::new(FIXTURE);
+            transport.token_body = body.to_string();
+            let error = fetch(&transport).await.unwrap_err();
+            assert_eq!(error.error_class(), class, "token call: {body}");
+            assert_eq!(transport.calls().len(), 1, "no second call: {body}");
+
+            let transport = FakeTransport::new(body);
+            let error = fetch(&transport).await.unwrap_err();
+            assert_eq!(error.error_class(), class, "entitlement call: {body}");
+            assert_eq!(transport.calls().len(), 2, "{body}");
+        }
     }
 
     #[tokio::test]

@@ -1,8 +1,11 @@
-//! Doubao usage fetcher — signed Coding Plan credentials with an Ark API-key fallback.
+//! Doubao usage fetcher — signed Coding Plan and Agent Plan requests with an Ark
+//! API-key fallback.
 //!
-//! Coding Plan sends an empty `POST` to Volcengine's `GetCodingPlanUsage` action and
-//! signs `content-type;host;x-content-sha256;x-date` with Volcengine's HMAC-SHA256
-//! scheme. If those credentials are absent or the request fails, the existing Ark
+//! An account can hold a Coding Plan, an Agent Plan, or both. Each has its own
+//! action on Volcengine's API, `GetCodingPlanUsage` and `GetAFPUsage`. Both take an
+//! empty `POST` that signs `content-type;host;x-content-sha256;x-date` with
+//! Volcengine's HMAC-SHA256 scheme, and both are asked at the same time. If the
+//! signing credentials are absent, or no plan can be read, the existing Ark
 //! chat-completions header probe remains available.
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no Doubao
@@ -12,6 +15,14 @@
 //! default region come from `DoubaoSettingsReader.swift:9-28,52-64`; window mapping
 //! comes from `DoubaoUsageFetcher.swift:99-127`; signed-first fallback comes from
 //! `DoubaoProviderDescriptor.swift:73-100`.
+//!
+//! The Agent Plan request, its fields, millisecond resets, and 403 or 404 meaning
+//! that the account has no such plan come from CodexBar v0.88.2
+//! (`DoubaoUsageFetcher.swift`, `fetchCodingPlanUsage` and `decodeAgentPlanUsage`),
+//! as does a `Reclaimed` Coding Plan without quotas being an ended one. Its test
+//! `agent plan usage maps AFP windows onto agent rate windows` states that its body
+//! is a real account's reply. Unlike upstream, a failed plan request is not hidden
+//! behind the other plan's figures.
 //!
 //! The Ark fallback endpoint, body, Bearer auth, header parsing, and reset formats
 //! are sourced from CodexBar v0.88.0 (`DoubaoUsageFetcher.swift`, `probe` and
@@ -31,7 +42,7 @@ use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     env,
     http::{Header, HttpResponse, JsonRequest},
-    model::{ProviderUsage, RateWindow, Usage},
+    model::{ExtraWindow, ProviderUsage, RateWindow, Usage},
     provider::{FetchError, UsageProvider},
 };
 
@@ -60,7 +71,9 @@ const DEFAULT_REGION: &str = "cn-beijing";
 const API_URL: &str = "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions";
 const CODING_PLAN_API_URL: &str =
     "https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Version=2024-01-01";
-const CODING_PLAN_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=utf-8";
+const AGENT_PLAN_API_URL: &str =
+    "https://open.volcengineapi.com/?Action=GetAFPUsage&Version=2024-01-01";
+const SIGNED_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=utf-8";
 const SIGNING_ALGORITHM: &str = "HMAC-SHA256";
 const SIGNING_SERVICE: &str = "ark";
 const SIGNING_TERMINATOR: &str = "request";
@@ -75,7 +88,7 @@ type HmacSha256 = Hmac<Sha256>;
 const PROBE_MODELS: &[&str] = &["ark-code-latest", "doubao-1.5-pro-32k", "doubao-lite-32k"];
 
 #[derive(Debug)]
-struct CodingPlanCredentials {
+struct SigningCredentials {
     access_key_id: String,
     secret_access_key: String,
     region: String,
@@ -91,19 +104,19 @@ struct SignedRequestHeaders {
 }
 
 #[derive(Debug, Deserialize)]
-struct CodingPlanUsageResponse {
+struct PlanResponse<T> {
     #[serde(rename = "Result")]
-    result: CodingPlanResult,
+    result: T,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodingPlanResult {
+    /// Read only to tell an ended plan from a reply without its quotas, so any
+    /// type is accepted.
     #[serde(rename = "Status")]
-    _status: Option<String>,
-    #[serde(rename = "UpdateTimestamp")]
-    _update_timestamp: Option<f64>,
+    status: Option<serde_json::Value>,
     #[serde(rename = "QuotaUsage")]
-    quota_usage: Vec<CodingPlanQuota>,
+    quota_usage: Option<Vec<CodingPlanQuota>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +129,36 @@ struct CodingPlanQuota {
     reset_timestamp: Option<f64>,
 }
 
+/// The Agent Plan's three windows. The reply also has `AFPDaily`, which CodexBar
+/// skips as well: a day has no place among the published windows.
+#[derive(Debug, Deserialize)]
+struct AgentPlanResult {
+    #[serde(rename = "AFPFiveHour")]
+    five_hour: Option<AgentPlanQuota>,
+    #[serde(rename = "AFPWeekly")]
+    weekly: Option<AgentPlanQuota>,
+    #[serde(rename = "AFPMonthly")]
+    monthly: Option<AgentPlanQuota>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentPlanQuota {
+    #[serde(rename = "Quota")]
+    quota: Option<f64>,
+    #[serde(rename = "Used")]
+    used: Option<f64>,
+    /// Epoch milliseconds, or -1 when no reset is pending.
+    #[serde(rename = "ResetTime")]
+    reset_time: Option<f64>,
+}
+
+/// What this host's environment configures for Doubao.
+enum Credentials {
+    /// A complete signing pair, with the Ark key to use when its request fails.
+    SigningPair(SigningCredentials, Option<String>),
+    ArkKey(String),
+}
+
 /// Header snapshot from a successful Ark probe (200 or 429), for normalization tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DoubaoHeaderSnapshot {
@@ -124,12 +167,25 @@ pub struct DoubaoHeaderSnapshot {
     pub reset_requests: Option<String>,
 }
 
+impl DoubaoHeaderSnapshot {
+    /// A stated request limit with none of it left.
+    fn states_none_left(&self) -> bool {
+        self.limit_requests.is_some_and(|limit| limit > 0)
+            && self
+                .remaining_requests
+                .is_some_and(|remaining| remaining <= 0)
+    }
+}
+
 /// Normalize Ark rate-limit headers to [`Usage`]. Pure — unit-testable.
 ///
 /// A window needs a readable positive limit and either a readable remaining count
 /// or HTTP 429, which itself states that the limit is used up. Without those the
 /// percentage would be invented, so the reading is a decode error. The reset is
 /// optional: a missing or unreadable one leaves only `resets_at` absent.
+///
+/// This reads one answer at face value. Whether an HTTP 200 with nothing left can
+/// be believed takes a second probe, which [`DoubaoProvider::fetch_ark_usage`] makes.
 pub fn normalize_usage(headers: &DoubaoHeaderSnapshot, status: u16) -> Result<Usage, FetchError> {
     let (limit, remaining) = match (headers.limit_requests, headers.remaining_requests) {
         (Some(limit), Some(remaining)) if limit > 0 => (limit, remaining),
@@ -174,19 +230,132 @@ pub fn normalize_usage(headers: &DoubaoHeaderSnapshot, status: u16) -> Result<Us
     })
 }
 
+/// One plan's session, weekly and monthly windows.
+#[derive(Debug, Default)]
+struct PlanWindows {
+    session: Option<RateWindow>,
+    weekly: Option<RateWindow>,
+    monthly: Option<RateWindow>,
+}
+
 /// Normalize a CodexBar-shaped Coding Plan response into session, weekly, and monthly
 /// windows (`DoubaoUsageFetcher.swift:99-127,250-267,517-546`).
-fn normalize_coding_plan_usage(body: &[u8]) -> Result<Usage, FetchError> {
-    let response: CodingPlanUsageResponse =
+///
+/// `None` means the account has no active Coding Plan: it was reclaimed, or the
+/// list of quotas is empty. A reply without quotas and without that status is a
+/// decode error.
+fn normalize_coding_plan(body: &[u8]) -> Result<Option<PlanWindows>, FetchError> {
+    let response: PlanResponse<CodingPlanResult> =
         serde_json::from_slice(body).map_err(|error| FetchError::Decode(error.to_string()))?;
-    let quotas = &response.result.quota_usage;
+    let CodingPlanResult {
+        status,
+        quota_usage,
+    } = response.result;
+    let quotas = match quota_usage {
+        Some(quotas) => quotas,
+        None if status.as_ref().and_then(serde_json::Value::as_str) == Some("Reclaimed") => {
+            return Ok(None)
+        }
+        None => {
+            return Err(FetchError::Decode(
+                "Coding Plan reply has no QuotaUsage".to_string(),
+            ))
+        }
+    };
+    if quotas.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PlanWindows {
+        session: coding_plan_window(&quotas, &["session", "5-hour", "five_hour"], 300),
+        weekly: coding_plan_window(&quotas, &["weekly", "week"], 10_080),
+        monthly: coding_plan_window(&quotas, &["monthly", "month"], 43_200),
+    }))
+}
 
-    Ok(Usage {
+/// Normalize a `GetAFPUsage` response. `None` means it states no allowance.
+fn normalize_agent_plan(body: &[u8]) -> Result<Option<PlanWindows>, FetchError> {
+    use cortexkit_provider_usage::window_kind;
+
+    let result = serde_json::from_slice::<PlanResponse<AgentPlanResult>>(body)
+        .map_err(|error| FetchError::Decode(error.to_string()))?
+        .result;
+    let windows = PlanWindows {
+        session: agent_plan_window(result.five_hour, window_kind::FIVE_HOUR, 300)?,
+        weekly: agent_plan_window(result.weekly, window_kind::WEEKLY, 10_080)?,
+        monthly: agent_plan_window(result.monthly, window_kind::MONTHLY, 43_200)?,
+    };
+    let stated = windows.session.is_some() || windows.weekly.is_some() || windows.monthly.is_some();
+    Ok(stated.then_some(windows))
+}
+
+/// One Agent Plan window, or `None` without a quota above zero: there is then no
+/// limit to measure against. A quota without a readable use is a decode error,
+/// because leaving out that window would hide a limit the account has.
+fn agent_plan_window(
+    quota: Option<AgentPlanQuota>,
+    window_kind: &str,
+    window_minutes: i64,
+) -> Result<Option<RateWindow>, FetchError> {
+    let Some(quota) = quota else {
+        return Ok(None);
+    };
+    let Some(total) = quota.quota.filter(|total| *total > 0.0) else {
+        return Ok(None);
+    };
+    let used = quota.used.filter(|used| *used >= 0.0).ok_or_else(|| {
+        FetchError::Decode(format!("Agent Plan {window_kind} quota has no usable Used"))
+    })?;
+    // The wire's counts are whole numbers; a fractional one is left out.
+    let count = |value: f64| (value.fract() == 0.0).then_some(value);
+    Ok(Some(RateWindow {
+        window_kind: Some(window_kind.to_string()),
+        used_percent: (used / total * 100.0).clamp(0.0, 100.0),
+        raw_used_percent: None,
+        resets_at: quota
+            .reset_time
+            .filter(|millis| *millis > 0.0)
+            .and_then(|millis| env::epoch_to_iso8601((millis / 1000.0) as i64)),
+        window_minutes: Some(window_minutes),
+        used_count: count(used),
+        total_count: count(total),
+        regeneration: None,
+        breakdown: None,
+        // Neither the reply nor CodexBar says which models the plan covers.
+        model_scope: None,
+    }))
+}
+
+/// Publish the active plans. `None` when there is none.
+///
+/// The plans are separate allowances, so their figures are never added up. A
+/// single plan takes the three usual slots. Beside a Coding Plan, which keeps
+/// them, the Agent Plan's windows are named extras.
+fn combine_plans(coding: Option<PlanWindows>, agent: Option<PlanWindows>) -> Option<Usage> {
+    let (slots, extras) = match (coding, agent) {
+        (Some(coding), Some(agent)) => (coding, agent),
+        (Some(only), None) | (None, Some(only)) => (only, PlanWindows::default()),
+        (None, None) => return None,
+    };
+    let extras: Vec<_> = [
+        ("agent-5h", "Agent Plan, 5 hours", extras.session),
+        ("agent-weekly", "Agent Plan, week", extras.weekly),
+        ("agent-monthly", "Agent Plan, month", extras.monthly),
+    ]
+    .into_iter()
+    .filter_map(|(id, title, window)| {
+        Some(ExtraWindow {
+            id: Some(id.to_string()),
+            title: Some(title.to_string()),
+            window: Some(window?),
+        })
+    })
+    .collect();
+    Some(Usage {
         unmetered_pools: None,
-        primary: coding_plan_window(quotas, &["session", "5-hour", "five_hour"], 300),
-        secondary: coding_plan_window(quotas, &["weekly", "week"], 10_080),
-        tertiary: coding_plan_window(quotas, &["monthly", "month"], 43_200),
-        extra_rate_windows: None,
+        primary: slots.session,
+        secondary: slots.weekly,
+        tertiary: slots.monthly,
+        extra_rate_windows: (!extras.is_empty()).then_some(extras),
     })
 }
 
@@ -224,26 +393,64 @@ fn coding_plan_window(
     })
 }
 
-fn coding_plan_credentials() -> Option<CodingPlanCredentials> {
-    Some(CodingPlanCredentials {
-        access_key_id: env::first_env(ACCESS_KEY_ID_ENV)?,
-        secret_access_key: env::first_env(SECRET_ACCESS_KEY_ENV)?,
-        region: env::first_env(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_string()),
+/// Read the credentials from an arbitrary environment.
+///
+/// Half a signing pair without an Ark key is unusable rather than absent: somebody
+/// configured this provider, and an absent credential lets a consumer forget the
+/// account. With an Ark key the half pair is ignored and that key is used.
+fn configured_credentials(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Credentials, FetchError> {
+    let first = |names| env::first_env_from(names, &lookup);
+    let api_key = first(API_KEY_ENV);
+    let missing_half = match (first(ACCESS_KEY_ID_ENV), first(SECRET_ACCESS_KEY_ENV)) {
+        (Some(access_key_id), Some(secret_access_key)) => {
+            let pair = SigningCredentials {
+                access_key_id,
+                secret_access_key,
+                region: first(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_string()),
+            };
+            return Ok(Credentials::SigningPair(pair, api_key));
+        }
+        (Some(_), None) => Some(("secret access key", SECRET_ACCESS_KEY_ENV)),
+        (None, Some(_)) => Some(("access key id", ACCESS_KEY_ID_ENV)),
+        (None, None) => None,
+    };
+    if let Some(api_key) = api_key {
+        return Ok(Credentials::ArkKey(api_key));
+    }
+    // Both messages name the variables rather than describing them. This
+    // provider accepts two different credential schemes under many names, so
+    // "no complete credentials found" leaves a reader with nothing to act on
+    // and no way to learn which spelling this build reads.
+    //
+    // Interpolated from the constants, so a name added or removed cannot leave
+    // the message describing a set that no longer exists.
+    Err(match missing_half {
+        Some((half, names)) => FetchError::CredentialUnusable(format!(
+            "the Volcengine signing pair has no {half}: set one of {names:?}"
+        )),
+        None => FetchError::NoSession(format!(
+            "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
+             Volcengine signing pair from {ACCESS_KEY_ID_ENV:?} and \
+             {SECRET_ACCESS_KEY_ENV:?}"
+        )),
     })
 }
 
 /// Build Volcengine V4 headers using the canonical request, credential scope, and
 /// four-step signing-key derivation from `DoubaoVolcengineSigner.swift:30,41-102`.
-fn sign_coding_plan_request(
-    credentials: &CodingPlanCredentials,
+fn sign_request(
+    url: &str,
+    credentials: &SigningCredentials,
     date: DateTime<Utc>,
     body: &[u8],
 ) -> Result<SignedRequestHeaders, FetchError> {
-    let url = Url::parse(CODING_PLAN_API_URL)
-        .map_err(|error| FetchError::Decode(format!("invalid Coding Plan URL: {error}")))?;
+    let url = Url::parse(url)
+        .map_err(|error| FetchError::Decode(format!("invalid Volcengine URL: {error}")))?;
     let host = url
         .host_str()
-        .ok_or_else(|| FetchError::Decode("Coding Plan URL has no host".to_string()))?;
+        .ok_or_else(|| FetchError::Decode("Volcengine URL has no host".to_string()))?;
     let timestamp = date.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = date.format("%Y%m%d").to_string();
     let payload_hash = sha256_hex(body);
@@ -251,7 +458,7 @@ fn sign_coding_plan_request(
         "POST".to_string(),
         percent_encode(url.path(), false),
         canonical_query_string(&url),
-        format!("content-type:{CODING_PLAN_CONTENT_TYPE}"),
+        format!("content-type:{SIGNED_CONTENT_TYPE}"),
         format!("host:{host}"),
         format!("x-content-sha256:{payload_hash}"),
         format!("x-date:{timestamp}"),
@@ -286,7 +493,7 @@ fn sign_coding_plan_request(
     );
 
     Ok(SignedRequestHeaders {
-        content_type: CODING_PLAN_CONTENT_TYPE.to_string(),
+        content_type: SIGNED_CONTENT_TYPE.to_string(),
         host: host.to_string(),
         x_date: timestamp,
         x_content_sha256: payload_hash,
@@ -345,23 +552,41 @@ fn hex_lower(bytes: &[u8]) -> String {
     encoded
 }
 
-async fn fetch_coding_plan_usage(
-    client: &reqwest::Client,
-    credentials: &CodingPlanCredentials,
-) -> Result<Usage, FetchError> {
+/// The empty signed `POST` both plan actions take.
+fn plan_request(url: &str, credentials: &SigningCredentials) -> Result<JsonRequest, FetchError> {
     let body = Vec::new();
-    let signed = sign_coding_plan_request(credentials, Utc::now(), &body)?;
-    let response_body = JsonRequest::post(CODING_PLAN_API_URL, body)
+    let signed = sign_request(url, credentials, Utc::now(), &body)?;
+    Ok(JsonRequest::post(url, body)
         .header(Header::new("Accept", "application/json"))
         .header(Header::new("Content-Type", signed.content_type))
         .header(Header::new("Host", signed.host))
         .header(Header::new("X-Date", signed.x_date))
         .header(Header::new("X-Content-Sha256", signed.x_content_sha256))
         .header(Header::new("Authorization", signed.authorization))
-        .timeout(PROBE_TIMEOUT)
-        .send(client)
-        .await?;
-    normalize_coding_plan_usage(&response_body)
+        .timeout(PROBE_TIMEOUT))
+}
+
+async fn fetch_coding_plan(
+    client: &reqwest::Client,
+    url: &str,
+    credentials: &SigningCredentials,
+) -> Result<Option<PlanWindows>, FetchError> {
+    let body = plan_request(url, credentials)?.send(client).await?;
+    normalize_coding_plan(&body)
+}
+
+/// Unlike for the Coding Plan, 403 and 404 mean that the account has no such plan.
+async fn fetch_agent_plan(
+    client: &reqwest::Client,
+    url: &str,
+    credentials: &SigningCredentials,
+) -> Result<Option<PlanWindows>, FetchError> {
+    let response = plan_request(url, credentials)?.send_raw(client).await?;
+    match response.status {
+        403 | 404 => Ok(None),
+        200..=299 => normalize_agent_plan(response.body_for_parsing()?),
+        status => Err(crate::http::status_error(status, &response.body)),
+    }
 }
 
 /// Milliseconds per duration unit. `ms` comes before `m` because the first match
@@ -482,12 +707,64 @@ fn headers_to_snapshot(response: &HttpResponse) -> DoubaoHeaderSnapshot {
 
 pub struct DoubaoProvider {
     http: reqwest::Client,
+    ark_url: String,
+    coding_plan_url: String,
+    agent_plan_url: String,
 }
 
 impl DoubaoProvider {
     pub fn new() -> Self {
         Self {
             http: crate::http::provider_client(),
+            ark_url: API_URL.to_string(),
+            coding_plan_url: CODING_PLAN_API_URL.to_string(),
+            agent_plan_url: AGENT_PLAN_API_URL.to_string(),
+        }
+    }
+
+    async fn fetch_usage(&self, credentials: Credentials) -> Result<Usage, FetchError> {
+        match credentials {
+            Credentials::SigningPair(pair, api_key) => {
+                self.fetch_plans(&pair, api_key.as_deref()).await
+            }
+            Credentials::ArkKey(api_key) => self.fetch_ark_usage(&self.ark_url, &api_key).await,
+        }
+    }
+
+    /// Read both plans, and use the Ark key only when they leave nothing to read.
+    ///
+    /// The plans are preferred because they report usage directly. They are asked
+    /// at the same time, so two requests take no longer than one may.
+    async fn fetch_plans(
+        &self,
+        pair: &SigningCredentials,
+        api_key: Option<&str>,
+    ) -> Result<Usage, FetchError> {
+        let (coding, agent) = tokio::join!(
+            fetch_coding_plan(&self.http, &self.coding_plan_url, pair),
+            fetch_agent_plan(&self.http, &self.agent_plan_url, pair),
+        );
+        let without_plans = match (coding, agent) {
+            (Ok(coding), Ok(agent)) => match combine_plans(coding, agent) {
+                Some(usage) => return Ok(usage),
+                None => FetchError::NoQuotaReported(
+                    "this Volcengine account has no active Coding Plan or Agent Plan".to_string(),
+                ),
+            },
+            // One plan was read and the other was not. Neither the plan that was
+            // read nor the Ark key's request count shows all of the account's
+            // limits, so the failure is returned: a passing one then leaves the last
+            // full reading in place. A refused credential is no such case.
+            (Ok(_), Err(error)) | (Err(error), Ok(Some(_)))
+                if !matches!(error, FetchError::Unauthorized(_)) =>
+            {
+                return Err(error)
+            }
+            (Err(error), _) | (_, Err(error)) => error,
+        };
+        match api_key {
+            Some(api_key) => self.fetch_ark_usage(&self.ark_url, api_key).await,
+            None => Err(without_plans),
         }
     }
 
@@ -496,7 +773,13 @@ impl DoubaoProvider {
         for model in PROBE_MODELS {
             match probe_model(&self.http, api_url, api_key, model).await {
                 Ok(response) => {
-                    return normalize_usage(&headers_to_snapshot(&response), response.status)
+                    let headers = headers_to_snapshot(&response);
+                    if response.status == 200 && headers.states_none_left() {
+                        return self
+                            .recheck_none_left(api_url, api_key, model, &headers)
+                            .await;
+                    }
+                    return normalize_usage(&headers, response.status);
                 }
                 Err(err) => {
                     if let FetchError::Upstream(ref msg) = err {
@@ -512,6 +795,36 @@ impl DoubaoProvider {
 
         Err(last_error
             .unwrap_or_else(|| FetchError::Upstream("all probe models failed".to_string())))
+    }
+
+    /// Ask the same model once more after an HTTP 200 that stated nothing left.
+    ///
+    /// For some accounts Ark sends a remaining count of 0 with every answer and
+    /// never limits them (CodexBar v0.33.0, `a31709838`). Only a refusal shows that
+    /// the limit is really used up. Publishing 100% without one would make a router
+    /// avoid a working account.
+    async fn recheck_none_left(
+        &self,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+        first: &DoubaoHeaderSnapshot,
+    ) -> Result<Usage, FetchError> {
+        let response = probe_model(&self.http, api_url, api_key, model).await?;
+        let second = headers_to_snapshot(&response);
+        if response.status == 429 {
+            // The refusal confirms the first answer, so that one stands when the
+            // refusal states no limit of its own.
+            return normalize_usage(&second, 429).or_else(|_| normalize_usage(first, 200));
+        }
+        if second.states_none_left() {
+            return Err(FetchError::NoQuotaReported(
+                "Ark reports 0 requests left while it still answers, so its \
+                 request count does not show how much is used"
+                    .to_string(),
+            ));
+        }
+        normalize_usage(&second, response.status)
     }
 }
 
@@ -529,43 +842,8 @@ impl UsageProvider for DoubaoProvider {
 
     async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
         let result: Result<ProviderUsage, FetchError> = async {
-            let api_key = env::first_env(API_KEY_ENV);
-
-            // Prefer Coding Plan because it reports usage directly. If its signed
-            // request fails, an available Ark API key can still recover usage.
-            if let Some(credentials) = coding_plan_credentials() {
-                match fetch_coding_plan_usage(&self.http, &credentials).await {
-                    Ok(usage) => {
-                        return Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage));
-                    }
-                    Err(coding_plan_error) => {
-                        if let Some(api_key) = api_key.as_deref() {
-                            let usage = self.fetch_ark_usage(API_URL, api_key).await?;
-                            return Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage));
-                        }
-                        return Err(coding_plan_error);
-                    }
-                }
-            }
-
-            let api_key = api_key.ok_or_else(|| {
-                // Names the variables rather than describing them. This
-                // provider accepts two different credential schemes across
-                // sixteen accepted names, so "no complete credentials found"
-                // leaves a reader with nothing to act on and no way to learn
-                // which spelling this build reads -- and the aliases exist
-                // precisely because the upstream's own tools disagree.
-                //
-                // Interpolated from the constants, so a name added or removed
-                // cannot leave the message describing a set that no longer
-                // exists.
-                FetchError::NoSession(format!(
-                    "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
-                     Volcengine signing pair from {ACCESS_KEY_ID_ENV:?} and \
-                     {SECRET_ACCESS_KEY_ENV:?}"
-                ))
-            })?;
-            let usage = self.fetch_ark_usage(API_URL, &api_key).await?;
+            let credentials = configured_credentials(|key| std::env::var_os(key))?;
+            let usage = self.fetch_usage(credentials).await?;
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
         }
         .await;
@@ -615,6 +893,11 @@ mod tests {
             classify_probe_status(404, b""),
             Err(FetchError::Upstream(_))
         ));
+    }
+
+    /// The Coding Plan alone, as published when there is no Agent Plan.
+    fn normalize_coding_plan_usage(body: &[u8]) -> Result<Usage, FetchError> {
+        normalize_coding_plan(body).map(|plan| combine_plans(plan, None).unwrap())
     }
 
     #[test]
@@ -692,13 +975,13 @@ mod tests {
 
     #[test]
     fn signer_matches_fixed_volcengine_authorization() {
-        let credentials = CodingPlanCredentials {
+        let credentials = SigningCredentials {
             access_key_id: "AKIDEXAMPLE".to_string(),
             secret_access_key: "test-secret-key".to_string(),
             region: "cn-beijing".to_string(),
         };
         let date = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-        let signed = sign_coding_plan_request(&credentials, date, b"").unwrap();
+        let signed = sign_request(CODING_PLAN_API_URL, &credentials, date, b"").unwrap();
 
         assert_eq!(
             signed,
@@ -946,5 +1229,470 @@ mod tests {
         let primary = result.unwrap().primary.unwrap();
         assert_eq!(primary.used_percent, 100.0);
         assert_eq!(primary.resets_at, None);
+    }
+
+    const NONE_LEFT: &str = "x-ratelimit-limit-requests: 1000\r\n\
+                             x-ratelimit-remaining-requests: 0\r\n";
+
+    /// Answer one probe after another with these statuses and headers. Returns the
+    /// reading and the model of every probe sent; a probe past the last answer fails.
+    async fn ark_answers(answers: &[(u16, &str)]) -> (Result<Usage, FetchError>, Vec<String>) {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let provider = DoubaoProvider::new();
+        let mut models = Vec::new();
+        let result = tokio::select! {
+            result = provider.fetch_ark_usage(&url, "fixture-key") => result,
+            _ = async {
+                for (status, headers) in answers {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let request = crate::loopback::read_request(&mut stream).await;
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+                    models.push(payload["model"].as_str().unwrap().to_owned());
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\n{headers}\
+                         content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                listener.accept().await.unwrap();
+            } => panic!("Ark got a probe after {} answers", answers.len()),
+        };
+        (result, models)
+    }
+
+    /// The states are those of CodexBar v0.88.2
+    /// `Tests/CodexBarTests/DoubaoUsageFetcherTests.swift`, plus a second answer
+    /// with requests left.
+    #[tokio::test]
+    async fn nothing_left_on_http_200_is_believed_only_after_a_refusal() {
+        // Two answers with nothing left contradict themselves: Ark still answers.
+        let (result, models) = ark_answers(&[(200, NONE_LEFT), (200, NONE_LEFT)]).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.error_class(), "no_quota_reported");
+        assert!(error.to_string().contains("0 requests left"), "{error}");
+        assert_eq!(models, ["ark-code-latest", "ark-code-latest"]);
+
+        // A refusal confirms it, with or without headers of its own.
+        for refusal in [
+            NONE_LEFT,
+            "x-ratelimit-limit-requests: 1000\r\n",
+            "",
+            "x-ratelimit-limit-requests: 0\r\n",
+        ] {
+            let (result, models) = ark_answers(&[(200, NONE_LEFT), (429, refusal)]).await;
+            let used = result.unwrap().primary.unwrap().used_percent;
+            assert_eq!(used, 100.0, "{refusal:?}");
+            assert_eq!(models.len(), 2, "{refusal:?}");
+        }
+
+        let some_left = NONE_LEFT.replace("requests: 0", "requests: 750");
+        let (result, _) = ark_answers(&[(200, NONE_LEFT), (200, &some_left)]).await;
+        assert_eq!(result.unwrap().primary.unwrap().used_percent, 25.0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_recheck_publishes_its_own_error_and_tries_no_other_model() {
+        for (status, class) in [
+            (401, "credential_rejected"),
+            (403, "upstream_failed"),
+            (404, "upstream_failed"),
+            (500, "upstream_failed"),
+            // An answer without any request count.
+            (200, "decode_failed"),
+        ] {
+            let (result, models) = ark_answers(&[(200, NONE_LEFT), (status, "")]).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.error_class(), class, "HTTP {status}: {error}");
+            assert_eq!(models.len(), 2, "HTTP {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recheck_asks_the_model_that_answered() {
+        let (_, models) = ark_answers(&[(404, ""), (200, NONE_LEFT), (429, "")]).await;
+        assert_eq!(
+            models,
+            [
+                "ark-code-latest",
+                "doubao-1.5-pro-32k",
+                "doubao-1.5-pro-32k"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_count_above_zero_takes_one_probe() {
+        let one_left = NONE_LEFT.replace("requests: 0", "requests: 1");
+        for (status, headers, used) in [(429, NONE_LEFT, 100.0), (200, &one_left, 99.9)] {
+            let (result, models) = ark_answers(&[(status, headers)]).await;
+            assert_eq!(result.unwrap().primary.unwrap().used_percent, used);
+            assert_eq!(models.len(), 1);
+        }
+    }
+
+    #[test]
+    fn half_a_signing_pair_is_unusable_and_names_the_missing_half() {
+        const VALUE: &str = "fixture-value";
+        let read = |set: &[&str]| {
+            configured_credentials(|name| {
+                set.contains(&name)
+                    .then(|| VALUE.into())
+                    // An empty variable counts as one that is not set.
+                    .or_else(|| (!set.is_empty()).then(|| " ".into()))
+            })
+        };
+        for (present, missing) in [
+            (ACCESS_KEY_ID_ENV, SECRET_ACCESS_KEY_ENV),
+            (SECRET_ACCESS_KEY_ENV, ACCESS_KEY_ID_ENV),
+        ] {
+            for name in present {
+                let error = read(&[name]).err().unwrap();
+                assert_eq!(error.error_class(), "credential_unusable", "{name}");
+                let message = error.to_string();
+                assert!(message.contains(&format!("{missing:?}")), "{message}");
+                assert!(!message.contains(VALUE), "{message}");
+
+                // An Ark key works alone, whatever stands beside it.
+                assert!(matches!(
+                    read(&[name, "ARK_API_KEY"]),
+                    Ok(Credentials::ArkKey(key)) if key == VALUE
+                ));
+            }
+        }
+        assert!(matches!(
+            read(&["VOLCENGINE_ACCESS_KEY", "VOLC_SECRETKEY", "ARK_API_KEY"]),
+            Ok(Credentials::SigningPair(_, Some(_)))
+        ));
+        // A region is a setting, not half of a credential.
+        for set in [&[][..], &["VOLCENGINE_REGION"][..]] {
+            assert_eq!(read(set).err().unwrap().error_class(), "credential_absent");
+        }
+    }
+
+    #[test]
+    fn a_changed_type_in_an_unread_coding_plan_field_costs_nothing() {
+        let payload = br#"{"Result":{"Status":1,"UpdateTimestamp":"2026-06-22T12:00:00Z",
+            "QuotaUsage":[{"Level":"weekly","Percent":10.0}]}}"#;
+        let usage = normalize_coding_plan_usage(payload).unwrap();
+        assert_eq!(usage.secondary.unwrap().used_percent, 10.0);
+    }
+
+    // CodexBar v0.88.2 `Tests/CodexBarTests/DoubaoUsageFetcherTests.swift`,
+    // `DoubaoAgentPlanUsageTests`: `codingPlanBody`, the reclaimed reply, and the
+    // body its first test calls a real reply for a "medium" account.
+    const CODING: &str = r#"{"Result":{"Status":"Running","UpdateTimestamp":1782226444,
+        "QuotaUsage":[
+          {"Level":"session","Percent":12.5,"ResetTimestamp":1782226478},
+          {"Level":"weekly","Percent":25,"ResetTimestamp":1782662400},
+          {"Level":"monthly","Percent":50,"ResetTimestamp":1782403199}]}}"#;
+    const RECLAIMED: &str = r#"{"Result":{"Status":"Reclaimed","UpdateTimestamp":1785322689}}"#;
+    const AGENT: &str = r#"{"Result":{"PlanType":"medium",
+        "AFPFiveHour":{"Quota":10000,"Used":0,"ResetTime":-1},
+        "AFPWeekly":{"Quota":35000,"Used":8750,"ResetTime":1785686400000},
+        "AFPMonthly":{"Quota":100000,"Used":25000,"ResetTime":1787846399000},
+        "AFPDaily":{"Quota":50000,"Used":0,"ResetTime":1785340800000}}}"#;
+    const ACCESS_DENIED: &str =
+        r#"{"ResponseMetadata":{"Error":{"Code":"AccessDenied","Message":"not authorized"}}}"#;
+
+    fn agent_window(
+        kind: &str,
+        minutes: i64,
+        used: f64,
+        total: f64,
+        percent: f64,
+        reset: Option<&str>,
+    ) -> RateWindow {
+        RateWindow {
+            window_kind: Some(kind.to_string()),
+            used_percent: percent,
+            raw_used_percent: None,
+            resets_at: reset.map(str::to_string),
+            window_minutes: Some(minutes),
+            used_count: Some(used),
+            total_count: Some(total),
+            regeneration: None,
+            breakdown: None,
+            model_scope: None,
+        }
+    }
+
+    /// The windows of [`AGENT`]: a -1 is no reset, and the others are milliseconds.
+    fn agent_windows() -> [RateWindow; 3] {
+        [
+            agent_window("five_hour", 300, 0.0, 10_000.0, 0.0, None),
+            agent_window(
+                "weekly",
+                10_080,
+                8_750.0,
+                35_000.0,
+                25.0,
+                Some("2026-08-02T16:00:00Z"),
+            ),
+            agent_window(
+                "monthly",
+                43_200,
+                25_000.0,
+                100_000.0,
+                25.0,
+                Some("2026-08-27T15:59:59Z"),
+            ),
+        ]
+    }
+
+    /// One poll with a signing pair. Neither plan is answered before both were
+    /// asked, so a poll that asks one after the other times out here. Returns the
+    /// result and whether the Ark key was used.
+    async fn plan_poll(
+        coding: (u16, &str),
+        agent: (u16, &str),
+        api_key: Option<&str>,
+    ) -> (Result<Usage, FetchError>, bool) {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut provider = DoubaoProvider::new();
+        provider.ark_url = format!("{base}/ark");
+        provider.coding_plan_url = format!("{base}/?Action=GetCodingPlanUsage&Version=2024-01-01");
+        provider.agent_plan_url = format!("{base}/?Action=GetAFPUsage&Version=2024-01-01");
+        let pair = SigningCredentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "test-secret-key".to_string(),
+            region: "cn-beijing".to_string(),
+        };
+        let credentials = Credentials::SigningPair(pair, api_key.map(str::to_string));
+
+        let mut ark_asked = false;
+        let server = async {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = crate::loopback::read_request(&mut stream).await;
+                assert!(request.starts_with("POST /?Action="), "{request}");
+                assert!(
+                    request.contains("SignedHeaders=content-type;host;x-content-sha256;x-date"),
+                    "{request}"
+                );
+                let answer = if request.contains("Action=GetAFPUsage&Version=2024-01-01") {
+                    agent
+                } else {
+                    coding
+                };
+                asked.push((stream, answer));
+            }
+            for (mut stream, (status, body)) in asked {
+                let response = format!(
+                    "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = crate::loopback::read_request(&mut stream).await;
+            assert!(request.starts_with("POST /ark "), "{request}");
+            ark_asked = true;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nx-ratelimit-limit-requests: 100\r\n\
+                      x-ratelimit-remaining-requests: 60\r\n\
+                      content-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(5),
+                provider.fetch_usage(credentials),
+            ) => result.expect("both plans must be asked at the same time"),
+            () = server => unreachable!("the server never finishes"),
+        };
+        (result, ark_asked)
+    }
+
+    #[tokio::test]
+    async fn an_agent_plan_alone_takes_the_usual_slots() {
+        for coding in [RECLAIMED, r#"{"Result":{"Status":"x","QuotaUsage":[]}}"#] {
+            let (result, _) = plan_poll((200, coding), (200, AGENT), None).await;
+            let [session, weekly, monthly] = agent_windows();
+            assert_eq!(
+                result.unwrap(),
+                Usage {
+                    unmetered_pools: None,
+                    primary: Some(session),
+                    secondary: Some(weekly),
+                    tertiary: Some(monthly),
+                    extra_rate_windows: None,
+                },
+                "{coding}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_plan_beside_a_coding_plan_becomes_named_extras() {
+        let (result, _) = plan_poll((200, CODING), (200, AGENT), None).await;
+        let mut usage = result.unwrap();
+        let extras = usage.extra_rate_windows.take().unwrap();
+        assert_eq!(
+            usage,
+            normalize_coding_plan_usage(CODING.as_bytes()).unwrap(),
+            "the Coding Plan's figures stay its own"
+        );
+        let named: Vec<_> = extras
+            .into_iter()
+            .map(|extra| {
+                (
+                    extra.id.unwrap(),
+                    extra.title.unwrap(),
+                    extra.window.unwrap(),
+                )
+            })
+            .collect();
+        let [session, weekly, monthly] = agent_windows();
+        assert_eq!(
+            named,
+            [
+                ("agent-5h", "Agent Plan, 5 hours", session),
+                ("agent-weekly", "Agent Plan, week", weekly),
+                ("agent-monthly", "Agent Plan, month", monthly),
+            ]
+            .map(|(id, title, window)| (id.to_string(), title.to_string(), window))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_without_an_agent_plan_keeps_its_coding_plan() {
+        for agent in [(403, ACCESS_DENIED), (404, "{}"), (200, r#"{"Result":{}}"#)] {
+            let (result, ark) = plan_poll((200, CODING), agent, Some("fixture-key")).await;
+            assert_eq!(
+                result.unwrap(),
+                normalize_coding_plan_usage(CODING.as_bytes()).unwrap(),
+                "{agent:?}"
+            );
+            assert!(!ark, "{agent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_an_active_plan_the_ark_key_is_used_or_no_quota_reported() {
+        let (result, ark) = plan_poll((200, RECLAIMED), (403, ACCESS_DENIED), None).await;
+        assert_eq!(result.unwrap_err().error_class(), "no_quota_reported");
+        assert!(!ark);
+
+        let (result, ark) = plan_poll((200, RECLAIMED), (404, "{}"), Some("fixture-key")).await;
+        assert_eq!(result.unwrap().primary.unwrap().used_percent, 40.0);
+        assert!(ark);
+    }
+
+    /// Half of the account's limits must not look like all of them, with an Ark key
+    /// or without.
+    #[tokio::test]
+    async fn one_failing_plan_beside_a_readable_one_is_a_failure() {
+        for (coding, agent, class) in [
+            ((200, CODING), (500, "{}"), "upstream_failed"),
+            ((200, CODING), (429, "{}"), "upstream_failed"),
+            ((200, RECLAIMED), (503, "{}"), "upstream_failed"),
+            ((500, "{}"), (200, AGENT), "upstream_failed"),
+            ((200, CODING), (200, r#"{"Result":null}"#), "decode_failed"),
+            ((200, r#"{"Result":{}}"#), (200, AGENT), "decode_failed"),
+        ] {
+            for api_key in [None, Some("fixture-key")] {
+                let (result, ark) = plan_poll(coding, agent, api_key).await;
+                let error = result.unwrap_err();
+                assert_eq!(error.error_class(), class, "{coding:?} {agent:?}");
+                assert!(!ark, "{coding:?} {agent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_pair_or_an_unread_lone_plan_still_uses_the_ark_key() {
+        for (coding, agent, class) in [
+            ((401, "{}"), (401, "{}"), "credential_rejected"),
+            ((200, CODING), (401, "{}"), "credential_rejected"),
+            ((500, "{}"), (403, ACCESS_DENIED), "upstream_failed"),
+            ((500, "{}"), (500, "{}"), "upstream_failed"),
+        ] {
+            let (result, ark) = plan_poll(coding, agent, None).await;
+            assert_eq!(result.unwrap_err().error_class(), class);
+            assert!(!ark);
+            let (result, ark) = plan_poll(coding, agent, Some("fixture-key")).await;
+            assert_eq!(result.unwrap().primary.unwrap().used_percent, 40.0);
+            assert!(ark);
+        }
+    }
+
+    #[test]
+    fn an_agent_quota_that_is_absent_or_not_positive_is_no_window() {
+        for quota in [r#""Quota":0,"#, r#""Quota":-1,"#, r#""Quota":null,"#, ""] {
+            let body = AGENT.replace(r#""Quota":10000,"#, quota);
+            let plan = normalize_agent_plan(body.as_bytes()).unwrap().unwrap();
+            assert_eq!(plan.session, None, "{quota}");
+            assert!(plan.weekly.is_some() && plan.monthly.is_some());
+
+            let body = format!(r#"{{"Result":{{"AFPWeekly":{{{quota}"Used":0}}}}}}"#);
+            assert!(
+                normalize_agent_plan(body.as_bytes()).unwrap().is_none(),
+                "no allowance at all is no plan: {quota}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_agent_use_is_never_a_figure() {
+        for used in [r#""Used":-1,"#, r#""Used":null,"#, ""] {
+            let body = AGENT.replace(r#""Used":8750,"#, used);
+            let error = normalize_agent_plan(body.as_bytes()).err().unwrap();
+            assert_eq!(error.error_class(), "decode_failed", "{used}");
+        }
+    }
+
+    #[test]
+    fn agent_counts_are_whole_and_overuse_stays_at_a_hundred_percent() {
+        let weekly = |used: &str| {
+            let body = AGENT.replace("8750", used);
+            normalize_agent_plan(body.as_bytes())
+                .unwrap()
+                .unwrap()
+                .weekly
+                .unwrap()
+        };
+        let window = weekly("17.5");
+        assert_eq!(window.used_percent, 0.05);
+        assert_eq!(
+            (window.used_count, window.total_count),
+            (None, Some(35_000.0))
+        );
+        let window = weekly("70000");
+        assert_eq!(window.used_percent, 100.0);
+        assert_eq!(window.used_count, Some(70_000.0));
+    }
+
+    /// The expected value was computed apart from this code, with Python's `hmac`.
+    #[test]
+    fn the_signature_covers_the_agent_plan_action() {
+        let credentials = SigningCredentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "test-secret-key".to_string(),
+            region: "cn-beijing".to_string(),
+        };
+        let date = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let signed = sign_request(AGENT_PLAN_API_URL, &credentials, date, b"").unwrap();
+        assert_eq!(signed.host, "open.volcengineapi.com");
+        assert_eq!(
+            signed.authorization.rsplit_once("Signature=").unwrap().1,
+            "b4336b6cb0349893f565b25d40c2a16569ae98e5741c72d6b7fce3371048b9c9"
+        );
     }
 }

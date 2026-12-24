@@ -90,6 +90,7 @@ EXPECTED: dict[str, dict[str, str]] = {
     "doubao": {
         "API_URL": "ark.cn-beijing.volces.com",
         "CODING_PLAN_API_URL": "open.volcengineapi.com",
+        "AGENT_PLAN_API_URL": "open.volcengineapi.com",
     },
     "elevenlabs": {"DEFAULT_BASE": "api.elevenlabs.io"},
     "factory": {"BILLING_LIMITS_URL": "api.factory.ai"},

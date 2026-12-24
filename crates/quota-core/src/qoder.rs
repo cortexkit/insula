@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
+use url::Url;
 
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
@@ -441,11 +442,52 @@ fn usage_request(url: &str, cookie: &str, timeout: Duration) -> JsonRequest {
         .header(Header::new("Bx-V", "2.5.35"))
 }
 
+/// Whether `target` is the sign-in page of the site `request` was sent to.
+///
+/// The `www` host counts as the same site. Another scheme, port or host does not:
+/// it says nothing about this session.
+fn is_sign_in_page(target: &Url, request: &Url) -> bool {
+    fn site(url: &Url) -> Option<&str> {
+        url.host_str()
+            .map(|host| host.strip_prefix("www.").unwrap_or(host))
+    }
+    target.scheme() == request.scheme()
+        && target.port_or_known_default() == request.port_or_known_default()
+        && site(target) == site(request)
+        && target
+            .path_segments()
+            .and_then(|mut segments| segments.next())
+            .is_some_and(|first| {
+                ["login", "signin"]
+                    .iter()
+                    .any(|page| first.eq_ignore_ascii_case(page))
+            })
+}
+
+/// Whether Qoder answered with its sign-in page instead of the quota, which is
+/// how it can report an ended session (CodexBar v0.88.2, `8f043e785`).
+///
+/// The page is recognised as the target of a redirect and as the address that
+/// answered with HTTP 200.
+fn sent_to_sign_in(request: &str, status: u16, final_url: &str, location: Option<&str>) -> bool {
+    let (Ok(request), Ok(answered)) = (Url::parse(request), Url::parse(final_url)) else {
+        return false;
+    };
+    let target = match status {
+        200 => Some(answered),
+        301 | 302 | 303 | 307 | 308 => location.and_then(|target| answered.join(target).ok()),
+        _ => None,
+    };
+    target.is_some_and(|target| is_sign_in_page(&target, &request))
+}
+
 /// The Qoder session-cookie usage provider.
 pub struct QoderProvider {
     vault: crate::cookie_vault::CookieVault,
-    http: reqwest::Client,
-    organization_http: Option<reqwest::Client>,
+    /// Never follows a redirect, so the deposited cookie is sent only to the
+    /// configured endpoints, at most once each per poll. `None` when no such
+    /// client could be built; a client that follows redirects must not replace it.
+    http: Option<reqwest::Client>,
     usage_url: String,
     organization_usage_url: String,
     shared_usage_url: String,
@@ -461,10 +503,7 @@ impl QoderProvider {
         handle_loader: std::sync::Arc<crate::vault_handles::VaultHandleLoader>,
     ) -> Self {
         Self {
-            http: crate::http::provider_client(),
-            // The optional requests never follow a redirect: the deposited cookie
-            // is sent to each configured endpoint at most once per poll.
-            organization_http: crate::http::provider_client_without_redirects().ok(),
+            http: crate::http::provider_client_without_redirects().ok(),
             usage_url: USAGE_URL.to_string(),
             organization_usage_url: ORGANIZATION_USAGE_URL.to_string(),
             shared_usage_url: SHARED_USAGE_URL.to_string(),
@@ -488,9 +527,34 @@ impl QoderProvider {
             return None;
         }
         usage_request(url, cookie, ORGANIZATION_TIMEOUT)
-            .send(self.organization_http.as_ref()?)
+            .send(self.http.as_ref()?)
             .await
             .ok()
+    }
+
+    /// The body of the member quota request.
+    async fn member_body(&self, cookie: &str) -> Result<Vec<u8>, FetchError> {
+        let http = self.http.as_ref().ok_or_else(|| {
+            FetchError::Upstream("qoder: the HTTP client could not be built".to_string())
+        })?;
+        let response = usage_request(&self.usage_url, cookie, REQUEST_TIMEOUT)
+            .send_raw(http)
+            .await?;
+        if sent_to_sign_in(
+            &self.usage_url,
+            response.status,
+            &response.final_url,
+            response.header("location"),
+        ) {
+            return Err(FetchError::Unauthorized(
+                "qoder session expired: redirected to the sign-in page".to_string(),
+            ));
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(crate::http::status_error(response.status, &response.body));
+        }
+        response.body_for_parsing()?;
+        Ok(response.body)
     }
 
     async fn organization_credits(&self, cookie: &str, started: Instant) -> Option<Pool> {
@@ -612,9 +676,7 @@ impl UsageProvider for QoderProvider {
                 ));
             }
 
-            let body = usage_request(&self.usage_url, &cookie, REQUEST_TIMEOUT)
-                .send(&self.http)
-                .await?;
+            let body = self.member_body(&cookie).await?;
             let (mut usage, zero_cap) = normalize_member(&body)?;
             // Only a member with no personal credits is asked about: a readable
             // allowance is the member's own quota, and no organization figure
@@ -741,6 +803,16 @@ mod tests {
         routes: &[(&str, u16, &str)],
         elapsed: Option<&[u64]>,
     ) -> (FetchAttempt, Vec<String>) {
+        mock_routes_with_location(routes, elapsed, "/unexpected").await
+    }
+
+    /// `location` is the redirect target every response carries.
+    async fn mock_routes_with_location(
+        routes: &[(&str, u16, &str)],
+        elapsed: Option<&[u64]>,
+        location: &str,
+    ) -> (FetchAttempt, Vec<String>) {
+        let location = location.to_string();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -764,7 +836,7 @@ mod tests {
                 }
                 let response = format!(
                     "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\nlocation: /unexpected\r\n\r\n{body}",
+                     content-length: {}\r\nconnection: close\r\nlocation: {location}\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -1468,5 +1540,91 @@ mod tests {
                 extra_rate_windows: None,
             }
         );
+    }
+
+    /// The cases of CodexBar v0.88.2 `Tests/CodexBarTests/CookieProviderCutoverTests.swift`,
+    /// `Qoder manual sign-in redirects stay regional and unrelated redirects keep the session`,
+    /// with the other redirect statuses and near misses of the path.
+    #[test]
+    fn only_the_sign_in_page_of_the_same_site_is_an_ended_session() {
+        for (status, target, ended) in [
+            (302, "https://www.qoder.com/login", true),
+            (302, "//www.qoder.com/login", true),
+            (302, "//qoder.com.cn/login", false),
+            (302, "/login?next=usage", true),
+            (200, "https://qoder.com/signin", true),
+            (302, "https://qoder.com/maintenance", false),
+            (302, "https://qoder.com.invalid/login", false),
+            (302, "https://qoder.com.cn/login", false),
+            (302, "http://qoder.com/login", false),
+            (304, "/login", false),
+            (301, "/SignIn", true),
+            (303, "/login/", true),
+            (307, "/login#form", true),
+            (308, "https://qoder.com:443/login", true),
+            (302, "https://qoder.com:8443/login", false),
+            (302, "/loginhelp", false),
+            (302, "/docs/login", false),
+            (200, "https://qoder.com.cn/login", false),
+            (200, USAGE_URL, false),
+            (500, "/login", false),
+        ] {
+            let (final_url, location) = match status {
+                200 => (target, None),
+                _ => (USAGE_URL, Some(target)),
+            };
+            assert_eq!(
+                sent_to_sign_in(USAGE_URL, status, final_url, location),
+                ended,
+                "HTTP {status} {target}"
+            );
+        }
+        assert!(!sent_to_sign_in(USAGE_URL, 302, USAGE_URL, None));
+    }
+
+    /// The server offers a readable quota at every redirect target, so following
+    /// one would show as a second request and a healthy entry.
+    #[tokio::test]
+    async fn a_redirected_member_request_is_answered_without_following_it() {
+        for (location, class) in [
+            ("/login?next=usage", "credential_rejected"),
+            ("/signin", "credential_rejected"),
+            ("/maintenance", "upstream_failed"),
+        ] {
+            for status in [301, 302, 303, 307, 308] {
+                let target = format!("GET {location} HTTP/1.1");
+                let (attempt, requests) = mock_routes_with_location(
+                    &[
+                        (MEMBER_REQUEST, status, ""),
+                        (&target, 200, NONEMPTY_MEMBER),
+                    ],
+                    None,
+                    location,
+                )
+                .await;
+                let case = format!("HTTP {status} to {location}");
+                assert_request_order(&requests, &[MEMBER_REQUEST]);
+                let error = attempt.usage.unwrap_err();
+                assert_eq!(error.error_class(), class, "{case}");
+                if class == "upstream_failed" {
+                    assert!(error.to_string().contains(&format!("HTTP {status}")));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_page_on_another_host_is_never_contacted() {
+        let other = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let location = format!("http://{}/login", other.local_addr().unwrap());
+        let poll = mock_routes_with_location(&[(MEMBER_REQUEST, 302, "")], None, &location);
+        let (attempt, requests) = tokio::select! {
+            result = poll => result,
+            _ = other.accept() => panic!("the redirect target was contacted"),
+        };
+        assert_request_order(&requests, &[MEMBER_REQUEST]);
+        assert_eq!(attempt.usage.unwrap_err().error_class(), "upstream_failed");
     }
 }
