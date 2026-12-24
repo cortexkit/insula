@@ -1105,7 +1105,7 @@ its scope alone does not tell you which models draw on it.
 | `codex` | `rate_limit` primary and secondary | — | Other upstream limits, such as code review, are not published |
 | `copilot` | — | — | Premium interactions/completions and chat are feature quotas, not named model groups |
 | `cursor` | Individual plan cycle and unified-account shared weekly quota | — | — |
-| `doubao` | Coding Plan windows | — | Ark request headers don't identify the scope of the cap |
+| `doubao` | Coding Plan windows | — | Agent Plan windows (the reply names no models); Ark request headers don't identify the scope of the cap |
 | `elevenlabs` | Subscription character allowance | — | — |
 | `factory` | — | Standard and Core 5h/weekly/monthly pools, including named Core extras | — |
 | `grok` | Grok Build billing-period utilization | — | — |
@@ -1259,6 +1259,19 @@ unchanged and do not carry `modelScope`.
   no window. Accounts from mainland China and International both have
   `provider: "stepfun"`, and the entry doesn't say which service answered.
   Checked against CodexBar v0.88.0 fixtures only.
+- **`doubao`** with a Volcengine signing pair reads the Coding Plan and the Agent
+  Plan, two separate allowances that are never added up. A single active plan
+  uses `primary` (5 hours), `secondary` (week) and `tertiary` (month). With both,
+  the Coding Plan keeps those slots and the Agent Plan's windows are the named
+  extras `agent-5h`, `agent-weekly` and `agent-monthly`. **An Agent Plan's window
+  can thus move between a slot and an extra** when a Coding Plan starts or ends.
+  Agent Plan windows carry `windowKind`, `usedCount` and `totalCount` (a
+  fractional count is left out), and no `modelScope`. A quota that is missing or
+  not above zero is no window, never 0%. If one plan can be read and the other
+  request fails, the entry is that failure rather than half of the account's
+  limits. Without an active plan the Ark key is read when there is one,
+  otherwise the entry is `no_quota_reported`. The daily Agent Plan quota Ark also
+  states is not published. Fixture-verified only.
 - **`doubao`** Ark key lane: `primary` comes from the `x-ratelimit-*-requests`
   response headers, on HTTP 200 and 429. It needs a readable limit above
   zero and a readable remaining count; a 429 with a limit and no readable
@@ -1297,6 +1310,10 @@ unchanged and do not carry `modelScope`.
 `unreadable_counts_are_a_decode_error_whatever_the_reset_says`,
 `nothing_left_on_http_200_is_believed_only_after_a_refusal`,
 `a_failed_recheck_publishes_its_own_error_and_tries_no_other_model`,
+`an_agent_plan_alone_takes_the_usual_slots`,
+`an_agent_plan_beside_a_coding_plan_becomes_named_extras`,
+`one_failing_plan_beside_a_readable_one_is_a_failure`,
+`without_an_active_plan_the_ark_key_is_used_or_no_quota_reported`,
 `an_ended_membership_month_is_not_published`,
 `an_ended_month_from_the_api_key_is_not_published`,
 `an_ended_month_from_the_web_session_is_not_published`,
