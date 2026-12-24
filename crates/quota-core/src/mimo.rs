@@ -301,6 +301,19 @@ fn console_request(url: &str, cookies: &str) -> JsonRequest {
         .header(Header::new("User-Agent", BROWSER_USER_AGENT))
 }
 
+/// Whether a successful answer is a web page instead of the JSON that was asked for.
+///
+/// MiMo can answer an ended session with its sign-in page and HTTP 200 (CodexBar v0.88.3
+/// `Sources/CodexBarCore/Providers/MiMo/MiMoUsageFetcher.swift`). No JSON starts with `<`.
+fn is_sign_in_page(content_type: Option<&str>, body: &str) -> bool {
+    content_type
+        .and_then(|kind| kind.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        || body
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with('<')
+}
+
 /// Run both console requests at once. A failed usage request ends the reading
 /// immediately; a detail request that fails or outlasts its bound is dropped.
 async fn usage_beside_detail(
@@ -471,7 +484,13 @@ impl MimoProvider {
                 .collect();
             return Err(FetchError::Upstream(format!("HTTP {status}: {excerpt}")));
         }
-        Ok(String::from_utf8_lossy(response.body_for_parsing()?).into_owned())
+        let body = String::from_utf8_lossy(response.body_for_parsing()?).into_owned();
+        if is_sign_in_page(response.header("content-type"), &body) {
+            return Err(FetchError::Unauthorized(
+                "mimo answered with its sign-in page; the session has ended".to_string(),
+            ));
+        }
+        Ok(body)
     }
 
     async fn read_detail(&self, cookies: &str) -> Option<String> {

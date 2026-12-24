@@ -1658,8 +1658,9 @@ missing) and is not reported; other non-200 statuses are also `upstream_failed`.
 and carries a percentage without counts. `resetsAt` comes from a second request,
 `/api/v1/tokenPlan/detail`, which runs beside the first for at most 3 seconds. If
 it fails, is refused or is too slow, the usage is published without `resetsAt`.
-Only the usage request decides the row's error: HTTP 401, 403 or a redirect to
-the sign-in page is `credential_rejected`, never reported to the vault. A deposit
+Only the usage request decides the row's error: HTTP 401, 403, a redirect to the
+sign-in page or a web page answered with HTTP 200 is `credential_rejected`, never
+reported to the vault. A deposit
 without `mimo-mi-st_serviceToken` or `userId` is `credential_absent`; one with
 two different values for a cookie insula sends is `credential_unusable`. Neither
 is sent.
@@ -1683,6 +1684,7 @@ insula neither reads nor sends them, and ignores them completely once a
 `the_console_gets_only_its_own_cookies_with_its_origin_and_referer`,
 `an_incomplete_or_mixed_session_is_refused_without_a_request`,
 `a_refused_usage_request_fails_the_row_and_never_reaches_the_vault`,
+`a_sign_in_page_with_http_200_means_the_session_has_ended`,
 `a_failing_detail_request_still_publishes_the_usage`,
 `a_slow_detail_request_still_publishes_the_usage`,
 `the_two_console_requests_run_side_by_side`,
