@@ -110,6 +110,8 @@ pub(crate) struct Desk {
     paused_until: Mutex<HashMap<String, Instant>>,
     /// Lines that are logged once per process.
     told: Mutex<HashSet<String>>,
+    /// Why routing's last question about each provider ended without a use.
+    last_no: Mutex<HashMap<String, Reason>>,
     #[cfg(test)]
     use_lines: Mutex<Vec<String>>,
 }
@@ -133,6 +135,7 @@ impl Desk {
             uses: Mutex::default(),
             paused_until: Mutex::default(),
             told: Mutex::default(),
+            last_no: Mutex::default(),
             #[cfg(test)]
             use_lines: Mutex::default(),
         }
@@ -218,6 +221,24 @@ impl Desk {
                 Join::Start(turn, sender)
             }
         }
+    }
+
+    /// The log line for an answer to routing without a use. Routing may repeat its
+    /// question every few seconds while work waits, so there is a line only when
+    /// the reason differs from the last one.
+    fn no_use_line(&self, provider: &str, answer: &Answer) -> Option<String> {
+        let mut last = lock(&self.last_no);
+        let Answer::None(refusal) = answer else {
+            last.remove(provider);
+            return None;
+        };
+        let known = last.insert(provider.to_owned(), refusal.reason);
+        (known != Some(refusal.reason)).then(|| {
+            format!(
+                "{provider}: routing asked for a saved reset, none was used: {}",
+                refusal.reason.as_str()
+            )
+        })
     }
 
     fn tell_once(&self, line: String) {
@@ -325,6 +346,12 @@ impl Registry {
                         provider: &question.provider,
                     };
                     let (answer, reread) = registry.decide_and_send(&wanted).await;
+                    if let Some(line) = registry
+                        .saved_resets
+                        .no_use_line(&question.provider, &answer)
+                    {
+                        eprintln!("{LOG_TAG} {line}");
+                    }
                     let _ = sender.send(Some(answer));
                     drop(turn);
                     registry.read_again(&question.provider, reread).await;

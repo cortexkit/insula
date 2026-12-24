@@ -741,6 +741,38 @@ async fn the_journal_decides_between_a_question_and_a_manual_use() {
     assert!(fixture.sent().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_no_to_routing_is_logged_when_its_reason_changes() {
+    let accounts = [(A, at_limit("codex", "ra")), (B, at_limit("codex", "rb"))];
+    let fixture = Fixture::new("codex", "by_hand", &accounts).await;
+    let desk = &fixture.registry.saved_resets;
+    let no = |reason| Answer::None(Refusal::new(reason));
+
+    // The question itself was logged, so the same reason has no line any more.
+    assert_eq!(fixture.word().await, "switched_off");
+    assert_eq!(desk.no_use_line("codex", &no(Reason::SwitchedOff)), None);
+
+    let room = no(Reason::AccountHasRoom);
+    assert_eq!(
+        desk.no_use_line("codex", &room).unwrap(),
+        "codex: routing asked for a saved reset, none was used: account_has_room"
+    );
+    assert_eq!(desk.no_use_line("codex", &room), None);
+    assert!(desk.no_use_line("claude", &room).is_some());
+
+    // After a use the next no is news again.
+    let used = Answer::Used {
+        provider: "codex".into(),
+        credential_ref: A.into(),
+        kind: None,
+        request_id: "r".into(),
+        redeemed_at: Utc::now(),
+        remaining: None,
+    };
+    assert_eq!(desk.no_use_line("codex", &used), None);
+    assert!(desk.no_use_line("codex", &room).is_some());
+}
+
 // ---- two questions ----
 
 #[tokio::test(start_paused = true)]
