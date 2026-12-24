@@ -136,7 +136,9 @@ branches, behind/diverged history, or an unavailable remote. The existing
 the ancestry/fetch check and is not the normal shipping path.
 `scripts/deploy.sh --dry-run` exercises the same provenance checks and prints
 the plan without building, signing, installing or restarting anything;
-`--stage` still builds and signs a real staging card. Required CI checks remain
+`--stage` still builds and signs a real staging card. `--package ZIP`, with either,
+takes the program from a package of the release workflow (its `.sha256` file
+beside it) instead of compiling, and refuses one built from another commit. Required CI checks remain
 `Test (ubuntu)` and `Test (windows)`; only their wait moves off the local deploy
 path.
 

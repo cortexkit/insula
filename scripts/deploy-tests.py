@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Exercise deploy provenance against real local Git histories, never the fleet."""
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 
 SOURCE = Path(__file__).resolve().with_name("deploy.sh")
@@ -165,7 +167,44 @@ class DeployPolicyTests(unittest.TestCase):
         result = self.deploy("--unknown")
         self.assertEqual(result.returncode, 2, result.stdout)
         # The whole usage line, so a usage that stopped naming the flags fails.
-        self.assertIn("usage: scripts/deploy.sh [--stage] [--dry-run]", result.stdout)
+        self.assertIn("usage: scripts/deploy.sh [--stage] [--dry-run] [--package ZIP]", result.stdout)
+
+    def package(self, commit, name="ck-insula"):
+        """A release package whose program says it was built from `commit`."""
+        path = self.root / "ck-insula-test.zip"
+        program = '#!/bin/bash\necho \'{"provenance":{"build_git_sha":"%s"}}\'\n' % commit
+        entry = zipfile.ZipInfo(name)
+        entry.external_attr = 0o755 << 16
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(entry, program)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        Path(f"{path}.sha256").write_text(f"{digest}  {path.name}\n")
+        return path
+
+    def test_package_of_head_is_accepted_without_a_build(self):
+        result = self.deploy("--dry-run", "--package", str(self.package(self.base)))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("nothing is compiled here", result.stdout)
+
+    def test_package_of_another_commit_refuses(self):
+        path = str(self.package("0" * 40))
+        self.refuses("not from HEAD", "--package", path)
+        self.refuses("not from HEAD", "--package", path, override=True)
+
+    def test_package_that_does_not_match_its_checksum_refuses(self):
+        path = self.package(self.base)
+        with path.open("ab") as archive:
+            archive.write(b"changed")
+        self.refuses("doesn't match its .sha256", "--package", str(path))
+        Path(f"{path}.sha256").unlink()
+        self.refuses("doesn't match its .sha256", "--package", str(path))
+
+    def test_package_without_the_program_refuses(self):
+        path = str(self.package(self.base, name="other"))
+        self.refuses("has no ck-insula", "--package", path)
+
+    def test_package_needs_a_file(self):
+        self.assertEqual(self.deploy("--package").returncode, 2)
 
 
 if __name__ == "__main__":

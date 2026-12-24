@@ -83,6 +83,7 @@ On macOS, `scripts/deploy.sh` replaces the build at
 ```sh
 scripts/deploy.sh            # build, sign, place, restart, verify
 scripts/deploy.sh --stage    # build and sign into ~/.local/share/cortexkit/staging only
+scripts/deploy.sh --package ck-insula-darwin-arm64.zip   # place a program that CI built, compile nothing
 ```
 
 It refuses a dirty tree, a branch other than `master`, and a `HEAD` that is not

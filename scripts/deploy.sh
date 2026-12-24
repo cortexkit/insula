@@ -35,6 +35,9 @@
 # with everyone else instead of on its own.
 # `--dry-run` checks provenance and prints the plan, without building, signing,
 # placing a binary or restarting the module. It still fetches origin/master.
+# `--package ZIP` takes the program from a package that the release workflow
+# built, instead of compiling here: a release build keeps this computer busy for
+# minutes. The program has to state HEAD as its commit.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -45,12 +48,19 @@ STAGING="$HOME/.local/share/cortexkit/staging"
 ALLOW_DIRTY="${CK_DEPLOY_ALLOW_DIRTY:-0}"
 MODE=deploy
 DRY_RUN=0
-for arg in "$@"; do
-  case "$arg" in
+PACKAGE=""
+usage() { echo "usage: $0 [--stage] [--dry-run] [--package ZIP]" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+  case "$1" in
     --stage) MODE=stage ;;
     --dry-run) DRY_RUN=1 ;;
-    *) echo "usage: $0 [--stage] [--dry-run]" >&2; exit 2 ;;
+    --package)
+      [ $# -ge 2 ] || usage
+      PACKAGE="$2"
+      shift ;;
+    *) usage ;;
   esac
+  shift
 done
 
 # Sign with the hardened runtime, under a fixed identifier, and refuse if either
@@ -146,6 +156,27 @@ if [ "$(git rev-parse HEAD)" != "$origin_sha" ]; then
   git --no-pager log --oneline --reverse "$origin_sha..HEAD"
 fi
 echo "  ${MODE}ing $head_sha (branch $branch)"
+
+BUILT="target/release/$BIN"
+if [ -n "$PACKAGE" ]; then
+  unpacked="$(mktemp -d)"
+  trap 'rm -rf "$unpacked"' EXIT
+  if ! (cd "$(dirname "$PACKAGE")" && shasum -a 256 -c "$(basename "$PACKAGE").sha256") >/dev/null 2>&1; then
+    echo "REFUSING: $PACKAGE doesn't match its .sha256 file, or one of the two is missing." >&2
+    exit 1
+  fi
+  if ! unzip -q -j "$PACKAGE" "$BIN" -d "$unpacked"; then
+    echo "REFUSING: $PACKAGE has no $BIN at its root." >&2
+    exit 1
+  fi
+  BUILT="$unpacked/$BIN"
+  packaged_sha="$("$BUILT" --manifest | python3 -c 'import json,sys; print(json.load(sys.stdin)["provenance"]["build_git_sha"])' || true)"
+  if [ "$packaged_sha" != "$(git rev-parse HEAD)" ]; then
+    echo "REFUSING: the package was built from '${packaged_sha:-unknown}', not from HEAD." >&2
+    exit 1
+  fi
+  echo "  using the program from $PACKAGE; nothing is compiled here"
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "  dry-run: would build release, sign with hardened runtime as $BIN and verify execution"
   if [ "$MODE" = stage ]; then
@@ -156,13 +187,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  dry-run: nothing built, signed, installed or restarted"
   exit 0
 fi
-cargo build --release -q
+if [ -z "$PACKAGE" ]; then cargo build --release -q; fi
 
 if [ "$MODE" = "stage" ]; then
   full_sha="$(git rev-parse HEAD)"
   card="$STAGING/$BIN.${full_sha:0:8}"
   mkdir -p "$STAGING"
-  cp "target/release/$BIN" "$card.new"
+  cp "$BUILT" "$card.new"
   harden "$card.new"
   if ! "$card.new" --version >/dev/null 2>&1; then
     echo "REFUSING: the signed binary will not execute." >&2
@@ -190,7 +221,7 @@ fi
 # Copy to scratch and mv, never cp over the destination: macOS caches the code
 # signature per VNODE, so writing new bytes into the existing inode gets the
 # process SIGKILLed on exec while the supervisor keeps the old image running.
-cp "target/release/$BIN" "$DEST.new"
+cp "$BUILT" "$DEST.new"
 harden "$DEST.new"
 if ! "$DEST.new" --version >/dev/null 2>&1; then
   echo "REFUSING: the freshly built binary will not execute." >&2
