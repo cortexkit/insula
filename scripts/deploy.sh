@@ -172,7 +172,7 @@ if [ -n "$PACKAGE" ]; then
     exit 1
   fi
   BUILT="$unpacked/$BIN"
-  packaged_sha="$("$BUILT" --manifest | python3 -c 'import json,sys; print(json.load(sys.stdin)["provenance"]["build_git_sha"])' || true)"
+  packaged_sha="$("$BUILT" --manifest | sed -nE 's/.*"build_git_sha": *"([0-9a-f]{40})".*/\1/p' || true)"
   if [ "$packaged_sha" != "$(git rev-parse HEAD)" ]; then
     echo "REFUSING: the package was built from '${packaged_sha:-unknown}', not from HEAD." >&2
     exit 1

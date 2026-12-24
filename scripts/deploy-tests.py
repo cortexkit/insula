@@ -43,6 +43,8 @@ class DeployPolicyTests(unittest.TestCase):
         self.git("init", "-b", "master")
         (self.repo / "scripts").mkdir()
         shutil.copyfile(SOURCE, self.repo / "scripts/deploy.sh")
+        # As in the real repository, where a package is unpacked below target/.
+        (self.repo / ".gitignore").write_text("/target\n")
         self.git("add", ".")
         self.git("commit", "-m", "initial deploy script")
         self.git("remote", "add", "origin", str(self.remote))
