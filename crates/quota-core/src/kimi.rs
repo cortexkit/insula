@@ -25,6 +25,7 @@
 //! publishes with no account, as it did before this was read.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -319,11 +320,17 @@ fn normalize_coding_usage(body: &[u8]) -> Result<Option<Usage>, FetchError> {
 /// Code usage and no membership window there is nothing to publish, and the
 /// reply stays the scope error it has always been. This is CodexBar's rule
 /// (`KimiUsageFetcher.fetchUsage`, v0.80.0).
-fn publishable_usage(
-    coding: Option<Usage>,
-    membership: Option<Vec<ExtraWindow>>,
-) -> Result<Usage, FetchError> {
-    let membership = membership.filter(|windows| !windows.is_empty());
+///
+/// When the only limit stated is a month that has ended, the reply was read
+/// correctly and holds no quota, which is not a decode error.
+fn publishable_usage(coding: Option<Usage>, membership: Membership) -> Result<Usage, FetchError> {
+    let has_code_window = coding
+        .as_ref()
+        .is_some_and(|usage| usage.primary.is_some() || usage.secondary.is_some());
+    if membership.month_ended && membership.windows.is_empty() && !has_code_window {
+        return Err(crate::kimi_for_coding::only_an_ended_month());
+    }
+    let membership = Some(membership.windows).filter(|windows| !windows.is_empty());
     match coding {
         Some(mut usage) => {
             usage.extra_rate_windows = membership;
@@ -410,23 +417,38 @@ fn subscription_rate_limit_to_window(limit: KimiSubscriptionRateLimit) -> Option
     })
 }
 
+/// The named quota windows a GetSubscriptionStats reply yields.
+#[derive(Debug, Default)]
+struct Membership {
+    windows: Vec<ExtraWindow>,
+    /// The reply had a monthly window whose stated end has passed. It is left
+    /// out of `windows`.
+    month_ended: bool,
+}
+
 /// Normalize GetSubscriptionStats JSON into optional named quota windows.
-fn normalize_subscription_stats(body: &[u8]) -> Result<Option<Vec<ExtraWindow>>, FetchError> {
+///
+/// A month that ended at or before `now` is not published: its figure describes
+/// a period that is over, and what applies since then is unknown.
+fn normalize_subscription_stats(body: &[u8], now: DateTime<Utc>) -> Result<Membership, FetchError> {
     let response: KimiSubscriptionStatsResponse = serde_json::from_slice(body)
         .map_err(|e| FetchError::Decode(format!("kimi subscription stats not decodable: {e}")))?;
-    let windows: Vec<_> = [
-        response
-            .subscription_balance
-            .and_then(subscription_balance_to_window),
+    let mut membership = Membership::default();
+    if let Some(balance) = response.subscription_balance {
+        let ended = crate::kimi_for_coding::has_ended(balance.expire_time.as_deref(), now);
+        if let Some(monthly) = subscription_balance_to_window(balance) {
+            membership.month_ended = ended;
+            if !ended {
+                membership.windows.push(monthly);
+            }
+        }
+    }
+    membership.windows.extend(
         response
             .ratelimit_code7d
             .and_then(subscription_rate_limit_to_window),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    Ok((!windows.is_empty()).then_some(windows))
+    );
+    Ok(membership)
 }
 
 /// The timezone this module claims when asking Kimi for usage.
@@ -542,8 +564,10 @@ impl UsageProvider for KimiProvider {
             .send(&self.http)
             .await
             {
-                Ok(response) => normalize_subscription_stats(&response).unwrap_or(None),
-                Err(_) => None,
+                Ok(response) => {
+                    normalize_subscription_stats(&response, Utc::now()).unwrap_or_default()
+                }
+                Err(_) => Membership::default(),
             };
 
             let usage = publishable_usage(coding, membership)?;
@@ -560,7 +584,16 @@ pub(crate) mod tests {
 
     /// GetUsages alone, as published when GetSubscriptionStats yields nothing.
     fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
-        publishable_usage(normalize_coding_usage(body)?, None)
+        publishable_usage(normalize_coding_usage(body)?, Membership::default())
+    }
+
+    fn at(time: &str) -> DateTime<Utc> {
+        time.parse().unwrap()
+    }
+
+    /// Read at a moment when no month in these fixtures has ended.
+    fn normalize_subscription_stats(body: &[u8]) -> Result<Membership, FetchError> {
+        super::normalize_subscription_stats(body, at("2026-06-22T12:00:00Z"))
     }
 
     /// CodexBar's lapsed-plan GetUsages reply (`KimiLapsedSubscriptionTests`,
@@ -723,7 +756,7 @@ pub(crate) mod tests {
     fn normalizes_subscription_stats_into_two_extra_windows() {
         let windows = normalize_subscription_stats(&subscription_fixture(true))
             .unwrap()
-            .unwrap();
+            .windows;
         assert_eq!(windows.len(), 2);
 
         let monthly = &windows[0];
@@ -754,7 +787,7 @@ pub(crate) mod tests {
     /// The one `kimi-monthly` window of a membership reply holding `balance`.
     fn only_monthly_window(balance: serde_json::Value) -> RateWindow {
         let body = serde_json::to_vec(&json!({ "subscriptionBalance": balance })).unwrap();
-        let mut windows = normalize_subscription_stats(&body).unwrap().unwrap();
+        let mut windows = normalize_subscription_stats(&body).unwrap().windows;
         assert_eq!(windows.len(), 1, "a router reads every window as a limit");
         assert_eq!(windows[0].id.as_deref(), Some("kimi-monthly"));
         windows.remove(0).window.unwrap()
@@ -796,7 +829,7 @@ pub(crate) mod tests {
     fn omits_disabled_subscription_code_window() {
         let windows = normalize_subscription_stats(&subscription_fixture(false))
             .unwrap()
-            .unwrap();
+            .windows;
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].id.as_deref(), Some("kimi-monthly"));
         assert!(windows
@@ -936,5 +969,52 @@ pub(crate) mod tests {
             parse_reset_time(Some("1782135879")).as_deref(),
             Some("2026-06-22T13:44:39Z")
         );
+    }
+
+    /// CodexBar v0.88.2 `Tests/CodexBarTests/KimiMenuBarWindowTests.swift` states
+    /// the three moments: an hour ahead, exactly now, and a minute ago.
+    #[test]
+    fn an_ended_membership_month_is_not_published() {
+        let end = "2026-07-23T00:00:00Z";
+        let read = |now: &str, with_code_7d| {
+            super::normalize_subscription_stats(&subscription_fixture(with_code_7d), at(now))
+                .unwrap()
+        };
+        let ids = |usage: &Usage| -> Vec<String> {
+            usage
+                .extra_rate_windows
+                .iter()
+                .flatten()
+                .filter_map(|window| window.id.clone())
+                .collect()
+        };
+
+        let live = publishable_usage(None, read("2026-07-22T23:59:59Z", false)).unwrap();
+        assert_eq!(ids(&live), ["kimi-monthly"]);
+
+        for now in [end, "2026-07-23T00:01:00Z"] {
+            // Free Code windows keep standing without a full month beside them.
+            let coding = normalize_coding_usage(&fixture_body()).unwrap();
+            let usage = publishable_usage(coding, read(now, false)).unwrap();
+            assert_eq!(usage.primary.as_ref().unwrap().used_percent, 25.0);
+            assert_eq!(usage.extra_rate_windows, None, "{now}");
+
+            // So does another membership window on its own.
+            let usage = publishable_usage(None, read(now, true)).unwrap();
+            assert_eq!(ids(&usage), ["kimi-code-7d"], "{now}");
+
+            // With nothing else, the reply was readable but states no quota.
+            let error = publishable_usage(None, read(now, false)).unwrap_err();
+            assert_eq!(error.error_class(), "no_quota_reported", "{now}");
+        }
+    }
+
+    #[test]
+    fn a_membership_month_without_a_stated_end_is_published() {
+        for end in [json!(null), json!(""), json!("soon"), json!("0")] {
+            let window = only_monthly_window(json!({ "amountUsedRatio": 0.5, "expireTime": end }));
+            assert_eq!(window.used_percent, 50.0, "{end}");
+            assert_eq!(window.resets_at, None, "{end}");
+        }
     }
 }

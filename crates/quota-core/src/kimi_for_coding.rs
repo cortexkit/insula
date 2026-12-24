@@ -55,6 +55,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::credential_source::{CredentialSource, ScopedSnapshot};
@@ -446,6 +447,20 @@ fn reset_instant(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         })
 }
 
+/// Whether a period with this stated end is over at `now`.
+///
+/// `false` without a readable end: nothing then shows that the period is over.
+pub(crate) fn has_ended(end: Option<&str>, now: DateTime<Utc>) -> bool {
+    end.and_then(reset_instant).is_some_and(|end| end <= now)
+}
+
+/// The result when an ended month is the only limit Kimi states.
+pub(crate) fn only_an_ended_month() -> FetchError {
+    FetchError::NoQuotaReported(
+        "the monthly limit Kimi states has ended, and it states no other limit".to_string(),
+    )
+}
+
 fn resolved_ratio_window(
     pool: Option<&KimiRatioPool>,
     detail: Option<&KimiUsageDetail>,
@@ -503,11 +518,27 @@ pub(crate) fn monthly_breakdown(
 /// Publish weekly usage in primary and five-hour usage in secondary, so
 /// consumers keep the same slot identities whether readings are ratios or counts.
 /// Optional malformed pools never discard sibling pools or count-based windows.
-pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
-    normalize_with_pool_refusals(body).map(|(usage, _)| usage)
+/// A month that ended at or before `now` is not published.
+pub fn normalize_usage(body: &[u8], now: DateTime<Utc>) -> Result<Usage, FetchError> {
+    normalize_with_pool_refusals(body, now).and_then(|(usage, _)| require_window(usage))
 }
 
-fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>), FetchError> {
+/// Refuse a reading without any window.
+///
+/// [`normalize_with_pool_refusals`] returns one only when the reply's single
+/// limit was a month that has ended. The check is separate from it because a web
+/// session may still add windows first.
+fn require_window(usage: Usage) -> Result<Usage, FetchError> {
+    if usage.primary.is_none() && usage.secondary.is_none() && usage.extra_rate_windows.is_none() {
+        return Err(only_an_ended_month());
+    }
+    Ok(usage)
+}
+
+fn normalize_with_pool_refusals(
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Result<(Usage, Vec<&'static str>), FetchError> {
     let response: KimiCodeApiResponse =
         crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body)
             .map_err(|e| FetchError::Decode(format!("kimi coding usage not decodable: {e}")))?;
@@ -549,13 +580,19 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
         count_minutes,
     )
     .or_else(|| detail.and_then(|detail| window_from_detail(detail, count_minutes)));
-    let monthly = pools.monthly.as_ref().map(|pool| {
+    let has_ended = |pool: &KimiRatioPool| has_ended(pool.reset_time.as_deref(), now);
+    let live_month = pools.monthly.as_ref().filter(|pool| !has_ended(pool));
+    let monthly = live_month.map(|pool| {
         let mut window = ratio_window(pool, None);
         // The wire key explicitly names a month, but states no duration in days.
         window.window_kind = Some(cortexkit_provider_usage::window_kind::MONTHLY.to_string());
         window.breakdown = monthly_breakdown(
             pool.used_ratio,
-            pools.monthly_code.as_ref().and_then(|code| code.used_ratio),
+            pools
+                .monthly_code
+                .as_ref()
+                .filter(|code| !has_ended(code))
+                .and_then(|code| code.used_ratio),
         );
         crate::model::ExtraWindow {
             id: Some("kimi-monthly".to_string()),
@@ -563,7 +600,7 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
             window: Some(window),
         }
     });
-    if primary.is_none() && pools.session.is_none() && monthly.is_none() {
+    if primary.is_none() && pools.session.is_none() && pools.monthly.is_none() {
         return Err(FetchError::Decode(
             "kimi coding usage missing valid weekly window".to_string(),
         ));
@@ -586,9 +623,10 @@ fn normalize_with_pool_refusals(body: &[u8]) -> Result<(Usage, Vec<&'static str>
 ///
 /// CodexBar v0.45.2 `KimiUsageSnapshot.toUsageSnapshot()`:
 /// - monthly: `subscriptionBalance.amountUsedRatio * 100`, guarded by
-///   feature == nil || "FEATURE_OMNI" and type == nil || "SUBSCRIPTION"
+///   feature == nil || "FEATURE_OMNI" and type == nil || "SUBSCRIPTION",
+///   and left out here once its stated end is at or before `now`
 /// - code-7d: `ratelimitCode7d.ratio * 100`, guarded by enabled != false
-fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
+fn parse_subscription_extras(body: &[u8], now: DateTime<Utc>) -> Vec<crate::model::ExtraWindow> {
     let response: SubscriptionStatsResponse = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return Vec::new(),
@@ -604,7 +642,7 @@ fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
             .balance_type
             .as_deref()
             .is_none_or(|t| t == "SUBSCRIPTION");
-        if feature_ok && type_ok {
+        if feature_ok && type_ok && !has_ended(balance.expire_time.as_deref(), now) {
             if let Some(ratio) = balance.amount_used_ratio {
                 if ratio.is_finite() {
                     let used_percent = (ratio * 100.0).clamp(0.0, 100.0);
@@ -708,8 +746,8 @@ fn usage_request(url: &str, bearer: &str) -> JsonRequest {
         .header(Header::new("Accept", "application/json"))
 }
 
-fn subscription_stats_request(web_token: &str) -> JsonRequest {
-    JsonRequest::post_json(SUBSCRIPTION_STATS_URL, b"{}".to_vec())
+fn subscription_stats_request(url: &str, web_token: &str) -> JsonRequest {
+    JsonRequest::post_json(url, b"{}".to_vec())
         .timeout(REQUEST_TIMEOUT)
         .bearer(web_token)
         .header(Header::new("Content-Type", "application/json"))
@@ -751,6 +789,7 @@ pub struct KimiForCodingProvider {
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
     usage_url: String,
+    stats_url: String,
     pool_refusals: Mutex<HashMap<String, Vec<&'static str>>>,
 }
 
@@ -768,6 +807,7 @@ impl KimiForCodingProvider {
             credential_source,
             handle_loader,
             usage_url: USAGE_URL.to_string(),
+            stats_url: SUBSCRIPTION_STATS_URL.to_string(),
             pool_refusals: Mutex::new(HashMap::new()),
         }
     }
@@ -793,7 +833,7 @@ impl KimiForCodingProvider {
     }
 
     fn normalize_for_handle(&self, handle_id: &str, body: &[u8]) -> Result<Usage, FetchError> {
-        let (usage, refusals) = normalize_with_pool_refusals(body)?;
+        let (usage, refusals) = normalize_with_pool_refusals(body, Utc::now())?;
         if self.update_pool_refusals(handle_id, &refusals) {
             for field in refusals {
                 eprintln!("{} warning: kimi-for-coding optional pool unreadable ({handle_id}): {field}; pool skipped", crate::LOG_TAG);
@@ -842,23 +882,28 @@ impl KimiForCodingProvider {
         kimi_auth_token(&header)
     }
 
-    /// Fetch the optional subscription extras and fold them in.
+    /// Fetch the optional subscription extras, fold them in, and refuse a
+    /// reading that then has no window at all.
     ///
     /// Best-effort by design: the usage windows are already resolved by the time
     /// this runs, and a console that is unreachable, logged out, or slow must not
     /// turn a good fetch into a degraded entry. The cost of skipping is two extra
     /// windows a consumer treats as optional; the cost of failing would be the
     /// provider's whole capacity signal.
-    async fn merge_subscription_extras(&self, usage: &mut Usage) {
+    async fn with_subscription_extras(&self, mut usage: Usage) -> Result<Usage, FetchError> {
         let Some(web_token) = self.web_enrichment_token().await else {
-            return;
+            return require_window(usage);
         };
-        if let Ok(stats_body) = subscription_stats_request(&web_token)
+        if let Ok(stats_body) = subscription_stats_request(&self.stats_url, &web_token)
             .send(&self.http)
             .await
         {
-            merge_extras(usage, parse_subscription_extras(&stats_body));
+            merge_extras(
+                &mut usage,
+                parse_subscription_extras(&stats_body, Utc::now()),
+            );
         }
+        require_window(usage)
     }
 
     async fn fetch_local_bearer(&self, bearer: &str) -> FetchAttempt {
@@ -868,9 +913,12 @@ impl KimiForCodingProvider {
             .and_then(|body| {
                 self.normalize_for_handle(CredentialHandle::implicit().stable_id(), &body)
             });
+        let result = match result {
+            Ok(usage) => self.with_subscription_extras(usage).await,
+            Err(error) => Err(error),
+        };
         match result {
-            Ok(mut usage) => {
-                self.merge_subscription_extras(&mut usage).await;
+            Ok(usage) => {
                 FetchAttempt::success(Some(AccountObservation::new(None, None)), "api", usage)
             }
             Err(error) => FetchAttempt::failure(None, None, error),
@@ -916,9 +964,12 @@ impl KimiForCodingProvider {
         if let Err(error) = &result {
             self.report_auth_failure(handle, record_version, error);
         }
+        let result = match result {
+            Ok(usage) => self.with_subscription_extras(usage).await,
+            Err(error) => Err(error),
+        };
         match result {
-            Ok(mut usage) => {
-                self.merge_subscription_extras(&mut usage).await;
+            Ok(usage) => {
                 FetchAttempt::success(observed, "vault", usage).with_account_info(account_info)
             }
             Err(error) => FetchAttempt::failure(observed, Some("vault".to_string()), error),
@@ -991,6 +1042,20 @@ mod tests {
 
     use crate::credential_source::{VaultCredential, VaultGetError};
     use crate::provider::CredentialResolution;
+
+    fn at(time: &str) -> DateTime<Utc> {
+        time.parse().unwrap()
+    }
+
+    /// Read at a moment when no month in these fixtures has ended.
+    fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
+        super::normalize_usage(body, at("2026-06-22T12:00:00Z"))
+    }
+
+    fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
+        super::parse_subscription_extras(body, at("2026-06-22T12:00:00Z"))
+    }
+
     type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
 
     struct MockCredentialSource {
@@ -1440,7 +1505,8 @@ mod tests {
                 let mut body = base.clone();
                 body["usages"][field] = malformed;
                 let (usage, refusals) =
-                    normalize_with_pool_refusals(&serde_json::to_vec(&body).unwrap()).unwrap();
+                    normalize_with_pool_refusals(&serde_json::to_vec(&body).unwrap(), Utc::now())
+                        .unwrap();
                 assert_eq!(
                     refusals,
                     vec![match field {
@@ -2008,5 +2074,103 @@ mod tests {
         );
         assert_eq!(kimi_auth_token("a=1; kimi-auth="), None);
         assert_eq!(kimi_auth_token("a=1"), None);
+    }
+
+    fn extra_ids(usage: &Usage) -> Vec<&str> {
+        usage
+            .extra_rate_windows
+            .iter()
+            .flatten()
+            .filter_map(|extra| extra.id.as_deref())
+            .collect()
+    }
+
+    const MONTH_ONLY: &[u8] = br#"{"usages":{
+        "limit_month_total":{"used_ratio":1,"reset_time":"2026-10-22T14:26:29Z"},
+        "limit_month_code":{"used_ratio":0.5,"reset_time":"2026-10-22T14:26:29Z"}
+    }}"#;
+
+    #[test]
+    fn an_ended_month_from_the_api_key_is_not_published() {
+        let before = at("2026-10-22T14:26:28Z");
+        for body in [CONTRADICTORY_POOLS, MONTH_ONLY] {
+            let usage = super::normalize_usage(body, before).unwrap();
+            assert_eq!(extra_ids(&usage), ["kimi-monthly"]);
+        }
+        for now in [at("2026-10-22T14:26:29Z"), at("2026-10-22T14:27:29Z")] {
+            let usage = super::normalize_usage(CONTRADICTORY_POOLS, now).unwrap();
+            assert_eq!(usage.secondary.unwrap().used_percent, 100.0);
+            assert_eq!(usage.extra_rate_windows, None);
+
+            let error = super::normalize_usage(MONTH_ONLY, now).unwrap_err();
+            assert_eq!(error.error_class(), "no_quota_reported", "{error}");
+        }
+    }
+
+    #[test]
+    fn an_ended_code_share_leaves_a_live_month_without_a_split() {
+        let body = String::from_utf8(MONTH_ONLY.to_vec()).unwrap().replace(
+            r#""used_ratio":0.5,"reset_time":"2026-10-22"#,
+            r#""used_ratio":0.5,"reset_time":"2026-09-22"#,
+        );
+        let split = |now: &str| {
+            let usage = super::normalize_usage(body.as_bytes(), at(now)).unwrap();
+            let month = usage.extra_rate_windows.unwrap().remove(0).window.unwrap();
+            assert_eq!(month.used_percent, 100.0);
+            month.breakdown
+        };
+        assert!(split("2026-09-22T14:26:28Z").is_some());
+        assert_eq!(split("2026-09-22T14:26:29Z"), None);
+    }
+
+    #[test]
+    fn an_ended_month_from_the_web_session_is_not_published() {
+        let ids = |now: &str| -> Vec<String> {
+            super::parse_subscription_extras(LIVE_SUBSCRIPTION_STATS, at(now))
+                .into_iter()
+                .filter_map(|extra| extra.id)
+                .collect()
+        };
+        assert_eq!(
+            ids("2026-08-23T18:08:34Z"),
+            ["kimi-monthly", "kimi-code-7d"]
+        );
+        for now in ["2026-08-23T18:08:35Z", "2026-08-23T18:09:35Z"] {
+            assert_eq!(ids(now), ["kimi-code-7d"], "{now}");
+        }
+    }
+
+    /// Whether anything is left to publish is decided after the web session was
+    /// asked, because it can state windows that the API key's reply lacks.
+    #[tokio::test]
+    async fn an_ended_api_month_still_lets_the_web_session_supply_its_windows() {
+        let ended = String::from_utf8(MONTH_ONLY.to_vec())
+            .unwrap()
+            .replace("2026-10-22", "2020-10-22");
+        const WEB: &str =
+            r#"{"subscriptionBalance":{"amountUsedRatio":0.2},"ratelimitCode7d":{"ratio":0.1}}"#;
+        const WEB_ENDED: &str =
+            r#"{"subscriptionBalance":{"amountUsedRatio":1,"expireTime":"2020-10-22T14:26:29Z"}}"#;
+        for (web, expected) in [
+            (WEB, Ok(vec!["kimi-monthly", "kimi-code-7d"])),
+            (WEB_ENDED, Err("no_quota_reported")),
+        ] {
+            let (mut provider, _) = enrichment_provider(&[
+                ("apikey:kimi-for-coding", "apikey"),
+                ("cookie:kimi.com", "cookie"),
+            ]);
+            let (usage_url, usage_request) = serve_once(200, ended.clone().into_bytes()).await;
+            let (stats_url, stats_request) = serve_once(200, web.as_bytes().to_vec()).await;
+            provider.usage_url = usage_url;
+            provider.stats_url = stats_url;
+            let handle = provider.handles().unwrap().remove(0);
+            let usage = provider.fetch_handle(&handle).await.usage;
+            usage_request.await.unwrap();
+            stats_request.await.unwrap();
+            match &usage {
+                Ok(usage) => assert_eq!(Ok(extra_ids(usage)), expected),
+                Err(error) => assert_eq!(Err(error.error_class()), expected),
+            }
+        }
     }
 }

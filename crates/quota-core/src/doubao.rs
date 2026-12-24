@@ -98,10 +98,6 @@ struct CodingPlanUsageResponse {
 
 #[derive(Debug, Deserialize)]
 struct CodingPlanResult {
-    #[serde(rename = "Status")]
-    _status: Option<String>,
-    #[serde(rename = "UpdateTimestamp")]
-    _update_timestamp: Option<f64>,
     #[serde(rename = "QuotaUsage")]
     quota_usage: Vec<CodingPlanQuota>,
 }
@@ -116,6 +112,13 @@ struct CodingPlanQuota {
     reset_timestamp: Option<f64>,
 }
 
+/// What this host's environment configures for Doubao.
+enum Credentials {
+    /// A complete signing pair, with the Ark key to use when its request fails.
+    CodingPlan(CodingPlanCredentials, Option<String>),
+    ArkKey(String),
+}
+
 /// Header snapshot from a successful Ark probe (200 or 429), for normalization tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DoubaoHeaderSnapshot {
@@ -124,12 +127,25 @@ pub struct DoubaoHeaderSnapshot {
     pub reset_requests: Option<String>,
 }
 
+impl DoubaoHeaderSnapshot {
+    /// A stated request limit with none of it left.
+    fn states_none_left(&self) -> bool {
+        self.limit_requests.is_some_and(|limit| limit > 0)
+            && self
+                .remaining_requests
+                .is_some_and(|remaining| remaining <= 0)
+    }
+}
+
 /// Normalize Ark rate-limit headers to [`Usage`]. Pure — unit-testable.
 ///
 /// A window needs a readable positive limit and either a readable remaining count
 /// or HTTP 429, which itself states that the limit is used up. Without those the
 /// percentage would be invented, so the reading is a decode error. The reset is
 /// optional: a missing or unreadable one leaves only `resets_at` absent.
+///
+/// This reads one answer at face value. Whether an HTTP 200 with nothing left can
+/// be believed takes a second probe, which [`DoubaoProvider::fetch_ark_usage`] makes.
 pub fn normalize_usage(headers: &DoubaoHeaderSnapshot, status: u16) -> Result<Usage, FetchError> {
     let (limit, remaining) = match (headers.limit_requests, headers.remaining_requests) {
         (Some(limit), Some(remaining)) if limit > 0 => (limit, remaining),
@@ -224,11 +240,48 @@ fn coding_plan_window(
     })
 }
 
-fn coding_plan_credentials() -> Option<CodingPlanCredentials> {
-    Some(CodingPlanCredentials {
-        access_key_id: env::first_env(ACCESS_KEY_ID_ENV)?,
-        secret_access_key: env::first_env(SECRET_ACCESS_KEY_ENV)?,
-        region: env::first_env(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_string()),
+/// Read the credentials from an arbitrary environment.
+///
+/// Half a signing pair without an Ark key is unusable rather than absent: somebody
+/// configured this provider, and an absent credential lets a consumer forget the
+/// account. With an Ark key the half pair is ignored and that key is used.
+fn configured_credentials(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Credentials, FetchError> {
+    let first = |names| env::first_env_from(names, &lookup);
+    let api_key = first(API_KEY_ENV);
+    let missing_half = match (first(ACCESS_KEY_ID_ENV), first(SECRET_ACCESS_KEY_ENV)) {
+        (Some(access_key_id), Some(secret_access_key)) => {
+            let pair = CodingPlanCredentials {
+                access_key_id,
+                secret_access_key,
+                region: first(REGION_ENV).unwrap_or_else(|| DEFAULT_REGION.to_string()),
+            };
+            return Ok(Credentials::CodingPlan(pair, api_key));
+        }
+        (Some(_), None) => Some(("secret access key", SECRET_ACCESS_KEY_ENV)),
+        (None, Some(_)) => Some(("access key id", ACCESS_KEY_ID_ENV)),
+        (None, None) => None,
+    };
+    if let Some(api_key) = api_key {
+        return Ok(Credentials::ArkKey(api_key));
+    }
+    // Both messages name the variables rather than describing them. This
+    // provider accepts two different credential schemes under many names, so
+    // "no complete credentials found" leaves a reader with nothing to act on
+    // and no way to learn which spelling this build reads.
+    //
+    // Interpolated from the constants, so a name added or removed cannot leave
+    // the message describing a set that no longer exists.
+    Err(match missing_half {
+        Some((half, names)) => FetchError::CredentialUnusable(format!(
+            "the Volcengine signing pair has no {half}: set one of {names:?}"
+        )),
+        None => FetchError::NoSession(format!(
+            "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
+             Volcengine signing pair from {ACCESS_KEY_ID_ENV:?} and \
+             {SECRET_ACCESS_KEY_ENV:?}"
+        )),
     })
 }
 
@@ -496,7 +549,13 @@ impl DoubaoProvider {
         for model in PROBE_MODELS {
             match probe_model(&self.http, api_url, api_key, model).await {
                 Ok(response) => {
-                    return normalize_usage(&headers_to_snapshot(&response), response.status)
+                    let headers = headers_to_snapshot(&response);
+                    if response.status == 200 && headers.states_none_left() {
+                        return self
+                            .recheck_none_left(api_url, api_key, model, &headers)
+                            .await;
+                    }
+                    return normalize_usage(&headers, response.status);
                 }
                 Err(err) => {
                     if let FetchError::Upstream(ref msg) = err {
@@ -512,6 +571,36 @@ impl DoubaoProvider {
 
         Err(last_error
             .unwrap_or_else(|| FetchError::Upstream("all probe models failed".to_string())))
+    }
+
+    /// Ask the same model once more after an HTTP 200 that stated nothing left.
+    ///
+    /// For some accounts Ark sends a remaining count of 0 with every answer and
+    /// never limits them (CodexBar v0.33.0, `a31709838`). Only a refusal shows that
+    /// the limit is really used up. Publishing 100% without one would make a router
+    /// avoid a working account.
+    async fn recheck_none_left(
+        &self,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+        first: &DoubaoHeaderSnapshot,
+    ) -> Result<Usage, FetchError> {
+        let response = probe_model(&self.http, api_url, api_key, model).await?;
+        let second = headers_to_snapshot(&response);
+        if response.status == 429 {
+            // The refusal confirms the first answer, so that one stands when the
+            // refusal states no limit of its own.
+            return normalize_usage(&second, 429).or_else(|_| normalize_usage(first, 200));
+        }
+        if second.states_none_left() {
+            return Err(FetchError::NoQuotaReported(
+                "Ark reports 0 requests left while it still answers, so its \
+                 request count does not show how much is used"
+                    .to_string(),
+            ));
+        }
+        normalize_usage(&second, response.status)
     }
 }
 
@@ -529,43 +618,17 @@ impl UsageProvider for DoubaoProvider {
 
     async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
         let result: Result<ProviderUsage, FetchError> = async {
-            let api_key = env::first_env(API_KEY_ENV);
-
-            // Prefer Coding Plan because it reports usage directly. If its signed
-            // request fails, an available Ark API key can still recover usage.
-            if let Some(credentials) = coding_plan_credentials() {
-                match fetch_coding_plan_usage(&self.http, &credentials).await {
-                    Ok(usage) => {
-                        return Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage));
-                    }
-                    Err(coding_plan_error) => {
-                        if let Some(api_key) = api_key.as_deref() {
-                            let usage = self.fetch_ark_usage(API_URL, api_key).await?;
-                            return Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage));
-                        }
-                        return Err(coding_plan_error);
+            let usage = match configured_credentials(|key| std::env::var_os(key))? {
+                // Prefer Coding Plan because it reports usage directly. If its signed
+                // request fails, an available Ark API key can still recover usage.
+                Credentials::CodingPlan(pair, api_key) => {
+                    match (fetch_coding_plan_usage(&self.http, &pair).await, api_key) {
+                        (Err(_), Some(api_key)) => self.fetch_ark_usage(API_URL, &api_key).await?,
+                        (result, _) => result?,
                     }
                 }
-            }
-
-            let api_key = api_key.ok_or_else(|| {
-                // Names the variables rather than describing them. This
-                // provider accepts two different credential schemes across
-                // sixteen accepted names, so "no complete credentials found"
-                // leaves a reader with nothing to act on and no way to learn
-                // which spelling this build reads -- and the aliases exist
-                // precisely because the upstream's own tools disagree.
-                //
-                // Interpolated from the constants, so a name added or removed
-                // cannot leave the message describing a set that no longer
-                // exists.
-                FetchError::NoSession(format!(
-                    "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
-                     Volcengine signing pair from {ACCESS_KEY_ID_ENV:?} and \
-                     {SECRET_ACCESS_KEY_ENV:?}"
-                ))
-            })?;
-            let usage = self.fetch_ark_usage(API_URL, &api_key).await?;
+                Credentials::ArkKey(api_key) => self.fetch_ark_usage(API_URL, &api_key).await?,
+            };
             Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
         }
         .await;
@@ -946,5 +1009,157 @@ mod tests {
         let primary = result.unwrap().primary.unwrap();
         assert_eq!(primary.used_percent, 100.0);
         assert_eq!(primary.resets_at, None);
+    }
+
+    const NONE_LEFT: &str = "x-ratelimit-limit-requests: 1000\r\n\
+                             x-ratelimit-remaining-requests: 0\r\n";
+
+    /// Answer one probe after another with these statuses and headers. Returns the
+    /// reading and the model of every probe sent; a probe past the last answer fails.
+    async fn ark_answers(answers: &[(u16, &str)]) -> (Result<Usage, FetchError>, Vec<String>) {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let provider = DoubaoProvider::new();
+        let mut models = Vec::new();
+        let result = tokio::select! {
+            result = provider.fetch_ark_usage(&url, "fixture-key") => result,
+            _ = async {
+                for (status, headers) in answers {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let request = crate::loopback::read_request(&mut stream).await;
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+                    models.push(payload["model"].as_str().unwrap().to_owned());
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\n{headers}\
+                         content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                listener.accept().await.unwrap();
+            } => panic!("Ark got a probe after {} answers", answers.len()),
+        };
+        (result, models)
+    }
+
+    /// The states are those of CodexBar v0.88.2
+    /// `Tests/CodexBarTests/DoubaoUsageFetcherTests.swift`, plus a second answer
+    /// with requests left.
+    #[tokio::test]
+    async fn nothing_left_on_http_200_is_believed_only_after_a_refusal() {
+        // Two answers with nothing left contradict themselves: Ark still answers.
+        let (result, models) = ark_answers(&[(200, NONE_LEFT), (200, NONE_LEFT)]).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.error_class(), "no_quota_reported");
+        assert!(error.to_string().contains("0 requests left"), "{error}");
+        assert_eq!(models, ["ark-code-latest", "ark-code-latest"]);
+
+        // A refusal confirms it, with or without headers of its own.
+        for refusal in [
+            NONE_LEFT,
+            "x-ratelimit-limit-requests: 1000\r\n",
+            "",
+            "x-ratelimit-limit-requests: 0\r\n",
+        ] {
+            let (result, models) = ark_answers(&[(200, NONE_LEFT), (429, refusal)]).await;
+            let used = result.unwrap().primary.unwrap().used_percent;
+            assert_eq!(used, 100.0, "{refusal:?}");
+            assert_eq!(models.len(), 2, "{refusal:?}");
+        }
+
+        let some_left = NONE_LEFT.replace("requests: 0", "requests: 750");
+        let (result, _) = ark_answers(&[(200, NONE_LEFT), (200, &some_left)]).await;
+        assert_eq!(result.unwrap().primary.unwrap().used_percent, 25.0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_recheck_publishes_its_own_error_and_tries_no_other_model() {
+        for (status, class) in [
+            (401, "credential_rejected"),
+            (403, "upstream_failed"),
+            (404, "upstream_failed"),
+            (500, "upstream_failed"),
+            // An answer without any request count.
+            (200, "decode_failed"),
+        ] {
+            let (result, models) = ark_answers(&[(200, NONE_LEFT), (status, "")]).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.error_class(), class, "HTTP {status}: {error}");
+            assert_eq!(models.len(), 2, "HTTP {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recheck_asks_the_model_that_answered() {
+        let (_, models) = ark_answers(&[(404, ""), (200, NONE_LEFT), (429, "")]).await;
+        assert_eq!(
+            models,
+            [
+                "ark-code-latest",
+                "doubao-1.5-pro-32k",
+                "doubao-1.5-pro-32k"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_count_above_zero_takes_one_probe() {
+        let one_left = NONE_LEFT.replace("requests: 0", "requests: 1");
+        for (status, headers, used) in [(429, NONE_LEFT, 100.0), (200, &one_left, 99.9)] {
+            let (result, models) = ark_answers(&[(status, headers)]).await;
+            assert_eq!(result.unwrap().primary.unwrap().used_percent, used);
+            assert_eq!(models.len(), 1);
+        }
+    }
+
+    #[test]
+    fn half_a_signing_pair_is_unusable_and_names_the_missing_half() {
+        const VALUE: &str = "fixture-value";
+        let read = |set: &[&str]| {
+            configured_credentials(|name| {
+                set.contains(&name)
+                    .then(|| VALUE.into())
+                    // An empty variable counts as one that is not set.
+                    .or_else(|| (!set.is_empty()).then(|| " ".into()))
+            })
+        };
+        for (present, missing) in [
+            (ACCESS_KEY_ID_ENV, SECRET_ACCESS_KEY_ENV),
+            (SECRET_ACCESS_KEY_ENV, ACCESS_KEY_ID_ENV),
+        ] {
+            for name in present {
+                let error = read(&[name]).err().unwrap();
+                assert_eq!(error.error_class(), "credential_unusable", "{name}");
+                let message = error.to_string();
+                assert!(message.contains(&format!("{missing:?}")), "{message}");
+                assert!(!message.contains(VALUE), "{message}");
+
+                // An Ark key works alone, whatever stands beside it.
+                assert!(matches!(
+                    read(&[name, "ARK_API_KEY"]),
+                    Ok(Credentials::ArkKey(key)) if key == VALUE
+                ));
+            }
+        }
+        assert!(matches!(
+            read(&["VOLCENGINE_ACCESS_KEY", "VOLC_SECRETKEY", "ARK_API_KEY"]),
+            Ok(Credentials::CodingPlan(_, Some(_)))
+        ));
+        // A region is a setting, not half of a credential.
+        for set in [&[][..], &["VOLCENGINE_REGION"][..]] {
+            assert_eq!(read(set).err().unwrap().error_class(), "credential_absent");
+        }
+    }
+
+    #[test]
+    fn a_changed_type_in_an_unread_coding_plan_field_costs_nothing() {
+        let payload = br#"{"Result":{"Status":1,"UpdateTimestamp":"2026-06-22T12:00:00Z",
+            "QuotaUsage":[{"Level":"weekly","Percent":10.0}]}}"#;
+        let usage = normalize_coding_plan_usage(payload).unwrap();
+        assert_eq!(usage.secondary.unwrap().used_percent, 10.0);
     }
 }

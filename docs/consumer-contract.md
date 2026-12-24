@@ -1232,7 +1232,10 @@ unchanged and do not carry `modelScope`.
   refuses calls because that limit is reached, so the five-hour and weekly
   windows can show room that is not usable. A `cookie:kimi.com` deposit can
   supply the total; when that optional request fails, the total is missing again
-  and the entry carries no error.
+  and the entry carries no error. A month whose stated end has passed is not
+  published either, from any of the three replies that can state one, so a full
+  month that is over never reads as a stop. If it was the only window, the entry
+  is `no_quota_reported`.
 - **`vercel-budget`** publishes one `primary` window for the user's personal AI
   Gateway budget, including a cumulative budget with no reset, length or kind;
   see [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
@@ -1257,10 +1260,16 @@ unchanged and do not carry `modelScope`.
   `provider: "stepfun"`, and the entry doesn't say which service answered.
   Checked against CodexBar v0.88.0 fixtures only.
 - **`doubao`** Ark key lane: `primary` comes from the `x-ratelimit-*-requests`
-  response headers, on HTTP 200 and 429 alike. It needs a readable limit above
+  response headers, on HTTP 200 and 429. It needs a readable limit above
   zero and a readable remaining count; a 429 with a limit and no readable
   remaining count is 100% used. Anything less is `decode_failed`, never an
-  invented 0% or 100%. The reset header may be an RFC 3339 date, bare seconds, or
+  invented 0% or 100%. An HTTP 200 with 0 requests left is not believed on its
+  own, because Ark sends that to some accounts it never limits: insula asks the
+  same model once more. If that is a 429, the limit is used up and `primary` is
+  100% used. If it is a 200 with requests left, that count is published. If it is
+  a 200 with 0 left again, the headers say nothing about the quota and the entry
+  is `no_quota_reported`: the key works. Any other failure of the second request
+  is published as that failure. The reset header may be an RFC 3339 date, bare seconds, or
   `d`/`h`/`m`/`s`/`ms` components with optional decimals, in any case. A missing
   or not fully understood one leaves only `resetsAt` absent. Fixture-verified
   only.
@@ -1285,7 +1294,13 @@ unchanged and do not carry `modelScope`.
 `no_usages_retains_complete_legacy_fixture`,
 `a_missing_or_malformed_reset_keeps_the_window_without_one`,
 `a_429_with_a_limit_and_no_remaining_is_fully_used`,
-`unreadable_counts_are_a_decode_error_whatever_the_reset_says`.
+`unreadable_counts_are_a_decode_error_whatever_the_reset_says`,
+`nothing_left_on_http_200_is_believed_only_after_a_refusal`,
+`a_failed_recheck_publishes_its_own_error_and_tries_no_other_model`,
+`an_ended_membership_month_is_not_published`,
+`an_ended_month_from_the_api_key_is_not_published`,
+`an_ended_month_from_the_web_session_is_not_published`,
+`an_ended_api_month_still_lets_the_web_session_supply_its_windows`.
 
 <a id="breakdown-who-consumed-a-window"></a>
 
@@ -1298,7 +1313,8 @@ unchanged and do not carry `modelScope`.
 - the monthly total (`kimi-monthly`) of `kimi-for-coding` and `kimi`, with one
   row, `limit_month_code`: the part Kimi Code used. The rest was used by other
   benefits of the same Kimi membership, so this row alone does not sum to 100.
-  It is not a limit of its own. The row has the same key and meaning whether the
+  It is not a limit of its own. A row whose own stated end has passed is left
+  out. The row has the same key and meaning whether the
   total came from the API key's reply (`limit_month_code`) or from a kimi.com web
   session (`kimiCodeUsedRatio`), and always comes from the reply that supplied
   the total.
@@ -1342,7 +1358,8 @@ The Claude form:
 `an_unusable_web_code_share_leaves_the_monthly_window_alone`,
 `the_api_monthly_total_never_borrows_the_web_code_share`,
 `the_membership_code_share_is_a_breakdown_and_never_a_window`,
-`an_unusable_membership_code_share_leaves_the_monthly_window_alone`.
+`an_unusable_membership_code_share_leaves_the_monthly_window_alone`,
+`an_ended_code_share_leaves_a_live_month_without_a_split`.
 
 <a id="100-used-does-not-mean-requests-are-being-refused"></a>
 
@@ -3721,8 +3738,13 @@ match. Capture tools take the URL from this table:
   required: every cookie in the deposit is sent, to `api.trae.cn` only. The
   second call, `https://api.trae.cn/trae/api/v2/pay/user_current_entitlement_list`,
   sends the same header plus a token exchanged from it for that refresh only.
-  A 401, 403, redirect, or in-band `code: 1001` means re-capture the login;
-  any other failure is transient.
+  A 401, 403 or redirect means re-capture the login. So does an HTTP 200 reply
+  to either call with `code: 1001` or
+  `ResponseMetadata.Error.Code: "Unauthorized"`. Any other failure says nothing
+  about the login.
+- **qoder**: an ended session can answer with a redirect to `/login` or
+  `/signin` on qoder.com instead of a 401. Both are `credential_rejected`. No
+  redirect is followed; any other one is `upstream_failed` with its HTTP status.
 - Langdock, Trae CN and the claude.ai capture URL are fixture-verified only.
 
 insula logs a deposit's first rejection after it has served, with its age

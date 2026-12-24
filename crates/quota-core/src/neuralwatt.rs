@@ -44,8 +44,6 @@ struct NeuralWattBalance {
     credits_remaining_usd: Option<Box<RawValue>>,
     total_credits_usd: Option<f64>,
     credits_used_usd: Option<f64>,
-    #[serde(rename = "accounting_method")]
-    _accounting_method: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -106,8 +104,6 @@ struct NeuralWattKey {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct NeuralWattQuotaResponse {
-    #[serde(rename = "snapshot_at")]
-    _snapshot_at: Option<String>,
     balance: Option<NeuralWattBalance>,
     #[serde(rename = "usage")]
     _usage: Option<NeuralWattUsage>,
@@ -847,6 +843,24 @@ mod tests {
             matches!(&attempt.usage, Err(FetchError::CredentialUnusable(message)) if message.contains("NEURALWATT_API_URL")),
             "{:?}",
             attempt.usage
+        );
+    }
+
+    #[test]
+    fn a_changed_type_in_an_unread_field_costs_nothing() {
+        let original = std::str::from_utf8(PREPAID_WITH_WINDOWS).unwrap();
+        let body = original
+            .replace("\"2026-04-16T18:30:00Z\"", "1776364200")
+            .replace(
+                "\"accounting_method\": \"energy\"",
+                "\"accounting_method\": 1",
+            );
+        for changed in ["1776364200", "\"accounting_method\": 1"] {
+            assert!(body.contains(changed), "{changed}");
+        }
+        assert_eq!(
+            normalize_usage(body.as_bytes()).unwrap(),
+            normalize_usage(PREPAID_WITH_WINDOWS).unwrap()
         );
     }
 }

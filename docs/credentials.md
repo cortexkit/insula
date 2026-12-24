@@ -279,7 +279,7 @@ provider's source state it.
 | `copilot` | | `COPILOT_API_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` |
 | `cursor` | Cursor's `state.vscdb` | |
 | `deepseek` | OpenCode's `deepseek` entry | `DEEPSEEK_API_KEY`, `DEEPSEEK_TOKEN` |
-| `doubao` | | Volcengine access key settings; `ARK_API_KEY`, `VOLCENGINE_API_KEY`, `DOUBAO_API_KEY` |
+| `doubao` | | Volcengine access key id and secret, both needed (half a pair without an Ark key is `credential_unusable`); `ARK_API_KEY`, `VOLCENGINE_API_KEY`, `DOUBAO_API_KEY` |
 | `elevenlabs` | | `ELEVENLABS_API_KEY`, `XI_API_KEY` |
 | `grok` | OpenCode's `xai` OAuth entry | |
 | `jetbrains` | the IDE's `AIAssistantQuotaManager2.xml` and `idea.log` | |
