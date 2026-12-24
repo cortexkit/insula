@@ -1163,6 +1163,11 @@ unchanged and do not carry `modelScope`.
   resets, breakdowns and Extra usage. Those poll-only fields are at most about
   fifteen minutes old during healthy operation; failed polls can leave them
   older. `fetchedAt` dates the newest applied reading, not every retained field.
+- **`alibaba`** publishes the windows of the plan that is running, not those of an
+  ended plan listed beside it. A running plan listed without quota is
+  `no_quota_reported`. The China gateway is asked when the international one refuses
+  the key or knows no plan for it. A refusal stated inside an HTTP 200 reply has the
+  class of the status it states. Fixture-verified only.
 - **`synthetic`** publishes the weekly credit pool as `secondary` and hourly
   search as `tertiary`, without moving either into an empty `primary`. A
   readable `planWeeklyLimit` at the root or under `data` suppresses the retired
