@@ -12,8 +12,12 @@ use std::path::Path;
 /// Expressions that name a `ck-*` binary the tests run.
 const SPAWNED_BINARIES: [&str; 2] = ["CARGO_BIN_EXE_", "build_subc_daemon()"];
 
+/// Calls that a binary's own path may be given to: the one that renames it, and the
+/// one that only reads its file (`cortexkit-windows-program-info`).
+const WITHOUT_A_SPAWN: [&str; 2] = ["ckdev_binary(", "check_program("];
+
 /// Every place in `source` that names a spawned binary without passing it
-/// through `ckdev_binary`, as `line: text`.
+/// through one of [`WITHOUT_A_SPAWN`], as `line: text`.
 fn unwrapped_spawns(source: &str) -> Vec<String> {
     let mut found = Vec::new();
     for needle in SPAWNED_BINARIES {
@@ -30,7 +34,8 @@ fn unwrapped_spawns(source: &str) -> Vec<String> {
             // window would let a neighbouring statement's `ckdev_binary(` excuse
             // a direct spawn on the next line.
             let statement_start = source[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
-            if !source[statement_start..at].contains("ckdev_binary(") {
+            let statement = &source[statement_start..at];
+            if !WITHOUT_A_SPAWN.iter().any(|call| statement.contains(call)) {
                 let number = source[..at].matches('\n').count() + 1;
                 found.push(format!("{number}: {}", line.trim()));
             }
@@ -79,6 +84,7 @@ fn the_ckdev_scan_flags_a_planted_direct_spawn_and_passes_wrapped_ones() {
         let a = Command::new(env!("CARGO_BIN_EXE_ck-insula"));
         let b = Command::new(&build_subc_daemon());
         let subc = ckdev_binary(&build_subc_daemon(), &rig, "subc");
+        check_program(&path, &expected).unwrap();
         let c = PathBuf::from(env!("CARGO_BIN_EXE_ck-insula"));
     "#;
     assert_eq!(
@@ -97,6 +103,7 @@ fn the_ckdev_scan_flags_a_planted_direct_spawn_and_passes_wrapped_ones() {
             &rig,
             "insula",
         );
+        check_program(env!("CARGO_BIN_EXE_ck-insula").as_ref(), &expected).unwrap();
     "#;
     assert!(
         unwrapped_spawns(wrapped).is_empty(),

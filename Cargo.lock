@@ -573,9 +573,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
+checksum = "6d626768c062f195ccc38293fcab790f440032784b0430c699c90a5faafccaea"
 dependencies = [
  "base64 0.22.1",
  "percent-encoding",
@@ -587,6 +587,12 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "cortexkit-windows-program-info"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18a5d44ed91a5fe8bfbc1f879af600488ae4149d3f3461e0dd0eea0d7526c8c5"
 
 [[package]]
 name = "cpufeatures"
@@ -1770,6 +1776,7 @@ dependencies = [
  "cortexkit-doctor-conformance",
  "cortexkit-paths",
  "cortexkit-test-support",
+ "cortexkit-windows-program-info",
  "libc",
  "nkeys",
  "quota-core",

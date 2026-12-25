@@ -27,3 +27,5 @@ mod doctor;
 mod quota_bus;
 mod real_daemon_e2e;
 mod skeleton_e2e;
+#[cfg(windows)]
+mod windows_program_info;

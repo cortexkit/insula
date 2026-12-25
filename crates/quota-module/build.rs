@@ -21,6 +21,8 @@
 
 use std::path::{Path, PathBuf};
 
+use cortexkit_windows_program_info::{embed, module_name, Program};
+
 /// Overrides the resolved commit, so two builds can be made byte-comparable.
 ///
 /// The stamp is compiled in, so a binary built from one commit differs from one
@@ -47,6 +49,14 @@ use std::path::{Path, PathBuf};
 const STAMP_OVERRIDE: &str = "CK_QUOTA_BUILD_COMMIT_OVERRIDE";
 
 fn main() {
+    // What Windows shows a person in Task Manager, in the firewall's question and in
+    // the file's properties. Does nothing in a build for another system.
+    embed(&Program {
+        file: "ck-insula",
+        description: module_name("insula"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
+
     let git_dir = locate_git_dir();
 
     // Rebuild when HEAD moves, so the stamp cannot go stale within a worktree.

@@ -57,8 +57,11 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 # for the runtime, so this adds no new third-party surface.
 [build-dependencies]
 sha2 = { workspace = true }
+cortexkit-windows-program-info = "0.1"
 
 [dev-dependencies]
+# tests/build_provenance.rs compiles build.rs, on every system.
+cortexkit-windows-program-info = "0.1"
 quota-core = { path = "../quota-core", features = ["test-hooks"] }
 # The quota-wire vector test hashes its generated files for SHA256SUMS
 # in-process, so it also runs where no `shasum` command exists (Windows).
