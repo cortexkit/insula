@@ -167,11 +167,15 @@ if [ -n "$PACKAGE" ]; then
     echo "REFUSING: $PACKAGE doesn't match its .sha256 file, or one of the two is missing." >&2
     exit 1
   fi
-  if ! unzip -q -j "$PACKAGE" "$BIN" -d "$unpacked"; then
-    echo "REFUSING: $PACKAGE has no $BIN at its root." >&2
+  # A macOS package holds the program inside an app. It's placed here as a plain
+  # program, signed anew below.
+  unzip -q "$PACKAGE" -d "$unpacked"
+  BUILT="$unpacked/$BIN"
+  if [ ! -f "$BUILT" ]; then BUILT="$unpacked/Usage Limits.app/Contents/MacOS/$BIN"; fi
+  if [ ! -f "$BUILT" ]; then
+    echo "REFUSING: $PACKAGE has no $BIN." >&2
     exit 1
   fi
-  BUILT="$unpacked/$BIN"
   packaged_sha="$("$BUILT" --manifest | sed -nE 's/.*"build_git_sha": *"([0-9a-f]{40})".*/\1/p' || true)"
   if [ "$packaged_sha" != "$(git rev-parse HEAD)" ]; then
     echo "REFUSING: the package was built from '${packaged_sha:-unknown}', not from HEAD." >&2

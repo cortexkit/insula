@@ -1,7 +1,7 @@
 # Releasing insula
 
 The public changelog is [GitHub Releases](https://github.com/cortexkit/insula/releases).
-A release is an annotated `vX.Y.Z` tag on a landed, CI-tested commit, six binary
+A release is an annotated `vX.Y.Z` tag on a landed, CI-tested commit, five binary
 ZIPs with SHA256 sidecars, and `release-manifest.json`. The release index at
 `https://cortexkit.io/releases/v1/index.json` advertises the version and its
 `requires_core` floor to installers.
@@ -57,7 +57,8 @@ release command when the core is out: it sees that the crates carry the version
 already, commits nothing, and tags the landed commit.
 
 Each ZIP contains the executable and the generated `THIRD-PARTY-NOTICES.md` at
-its root. The workflow verifies the notices against a fresh generation before
+its root. The macOS one holds `Usage Limits.app` with both inside, made by the
+shared `macos-module-app` action in `cortexkit/commons`. The workflow verifies the notices against a fresh generation before
 checksumming and uploading the finished ZIP.
 
 ## What the command does
@@ -98,8 +99,8 @@ Assets are named `ck-insula-<os>-<arch>.zip` with `.zip.sha256` sidecars:
 darwin-arm64, linux-x64, linux-arm64, windows-x64 and windows-arm64, the five
 targets `ck setup` supports. Each target runs the test suite natively on its own
 architecture before its binary is built.
-The macOS build is signed with the Developer ID and notarized before
-checksumming. Every target also runs its built binary's `--version` on its
+The macOS app is signed with the Developer ID and carries Apple's notarization
+ticket. Every target also runs its built binary's `--version` on its
 runner.
 
 Linux x64 and arm64 release binaries target `GLIBC_2.28`, matching the core's

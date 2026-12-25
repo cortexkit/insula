@@ -188,6 +188,12 @@ class DeployPolicyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("nothing is compiled here", result.stdout)
 
+    def test_package_with_the_macos_app_is_accepted(self):
+        inside = "Usage Limits.app/Contents/MacOS/ck-insula"
+        path = str(self.package(self.base, name=inside))
+        result = self.deploy("--dry-run", "--package", path)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_package_of_another_commit_refuses(self):
         path = str(self.package("0" * 40))
         self.refuses("not from HEAD", "--package", path)

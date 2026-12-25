@@ -227,20 +227,12 @@ jobs:
           program-name: ck-insula
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
-      # DARWIN SIGNS AND NOTARIZES BEFORE PACKAGING, and the ordering is the
-      # whole point -- see scripts/release/macos-sign-notarize.sh. Signing mutates
-      # the binary and stapling mutates the ZIP, so the checksum step below must
-      # stay AFTER this or the published sidecar describes bytes nobody receives.
-      #
-      # NOT GATED ON SECRET PRESENCE. Absent secrets fail this step rather than
-      # skipping it, because a silently unsigned darwin asset is the exact defect
-      # this exists to remove and it is invisible to every check we run: curl and
-      # gh-download set no quarantine attribute, so an adhoc asset passes
-      # consumer verification here and hangs for anyone who downloads it in a
-      # browser. Skipping on absence would restore that silently on the first run
-      # with a misnamed secret. Opting out is explicit and recorded.
+      # The Mac program ships inside an app, so that macOS names it "Usage Limits" and
+      # not "ck-insula" wherever it asks a person something. Absent secrets fail the
+      # next step instead of skipping it: an app without Apple's ticket hangs for
+      # anyone who downloads it in a browser, and passes every other check here.
       - name: Import Developer ID certificate
-        if: runner.os == 'macOS' && vars.ALPHA_DARWIN_UNSIGNED != 'true'
+        if: runner.os == 'macOS'
         env:
           DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
           DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
@@ -249,7 +241,6 @@ jobs:
           if [ -z "$DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64" ] || [ -z "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" ]; then
             echo "::error::Developer ID secrets are absent. A darwin asset signed ad-hoc HANGS for"
             echo "::error::anyone who downloads it in a browser, and passes every check we run."
-            echo "::error::Set the secrets, or set the ALPHA_DARWIN_UNSIGNED variable to ship unsigned deliberately."
             exit 1
           fi
           KEYCHAIN_PATH="$RUNNER_TEMP/developer-id.keychain-db"
@@ -268,7 +259,7 @@ jobs:
           rm -f "$CERTIFICATE_PATH"
 
       - name: Write App Store Connect API key
-        if: runner.os == 'macOS' && vars.ALPHA_DARWIN_UNSIGNED != 'true'
+        if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -281,19 +272,45 @@ jobs:
           fi
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
 
-      - name: Sign, notarize, and package (darwin)
-        if: runner.os == 'macOS' && vars.ALPHA_DARWIN_UNSIGNED != 'true'
+      - name: Sign, notarize and package the macOS app
+        if: runner.os == 'macOS'
+        id: app
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          module-id: insula
+          program: target/${{ matrix.target }}/release/ck-insula
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          api-key-path: ${{ runner.temp }}/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the finished macOS app ZIP
+        if: runner.os == 'macOS'
+        uses: *macos-module-app
+        with:
+          mode: check
+          module-id: insula
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+
+      - name: Take the macOS app ZIP and its checksum
+        if: runner.os == 'macOS'
         env:
-          APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-        run: bash scripts/release/macos-sign-notarize.sh "target/${{ matrix.target }}/release" "${{ matrix.asset }}.zip"
+          ARCHIVE: ${{ steps.app.outputs.archive }}
+          CHECKSUM: ${{ steps.app.outputs.checksum }}
+        run: |
+          mv "$ARCHIVE" "$CHECKSUM" .
+          shasum -a 256 -c "${{ matrix.asset }}.zip.sha256"
 
       # Keep the executable at the archive root for the installer, with the
-      # notices beside it. The signing step packages the signed Darwin build.
+      # notices beside it. The macOS app has its own steps above.
       - name: Package
         shell: bash
-        if: runner.os != 'macOS' || vars.ALPHA_DARWIN_UNSIGNED == 'true'
+        if: runner.os != 'macOS'
         run: |
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
@@ -304,6 +321,7 @@ jobs:
           fi
 
       - name: Check third-party notices in the release ZIP
+        if: runner.os != 'macOS'
         uses: *third-party-notices
         with:
           mode: check
@@ -316,6 +334,7 @@ jobs:
       # shasum format (`<hex>  <filename>`), over the ZIP bytes, so a consumer can
       # verify with `shasum -a 256 -c` without reformatting.
       - name: Checksum
+        if: runner.os != 'macOS'
         shell: bash
         run: |
           set -euo pipefail
