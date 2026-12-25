@@ -1924,6 +1924,7 @@ impl Registry {
             .filter(|row| row.state == "needs_reauth")
             .map(|row| row.credential_id.clone())
             .collect();
+        self.show_ended_sign_ins(&snapshot, &listed_rows, turn_start);
         // A credential that cannot be fetched must not take a slot from the batch.
         snapshot.retain(|(key, _)| {
             !key.handle
@@ -1991,6 +1992,51 @@ impl Registry {
             fetch_deadline,
         )
         .await;
+    }
+
+    /// Publish the failure of each sign-in that the vault lists as ended.
+    ///
+    /// These are never fetched, so no fetch would report them: one that had ended
+    /// before this process started would have no entry at all, and one that ended
+    /// later would keep showing its last good reading. The slot takes the same
+    /// state as if the vault had refused the fetch, and the account is the one
+    /// that the listing names. So an ended sign-in of an account that another
+    /// sign-in still reads folds into that account's entry.
+    fn show_ended_sign_ins(
+        &self,
+        slots: &[(SlotKey, ProviderSlot)],
+        listing: &HashMap<&str, &credential_source::ScopedRowState>,
+        now: Instant,
+    ) {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (key, slot) in slots {
+            let row = key
+                .handle
+                .vault_credential_id()
+                .and_then(|id| listing.get(id))
+                .filter(|row| row.state == "needs_reauth");
+            let shows_a_failure =
+                slot.last_failure_class == Some(refresh::FetchClass::NonTransient);
+            let Some(row) = row.filter(|_| !shows_a_failure) else {
+                continue;
+            };
+            let mut refused = FetchAttempt::unverified_vault_failure(
+                credential_source::VaultGetError::AuthRequired,
+            );
+            let account = row.account_id.as_deref().map(str::trim);
+            if let Some(account) = account.filter(|account| !account.is_empty()) {
+                refused.observed = Some(provider::AccountObservation::new(
+                    Some(account.to_string()),
+                    Some(row.record_version),
+                ));
+                refused.credential_resolution = provider::CredentialResolution::Verified;
+            }
+            let next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            self.publish_reading(&mut store, key, slot, next, now);
+        }
     }
 
     /// Fetch the admitted units, at most `at_once` together, and publish each

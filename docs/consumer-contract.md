@@ -944,9 +944,11 @@ credential recovers sooner:
 | a vault-backed slot is in non-transient backoff | it also asks the vault for the credential's status once per 60 s, and a replaced record ends the backoff |
 | a cookie or API-key lane, which records no version | after the 300 s backoff |
 
-A record in `needs_reauth` is not fetched at all until it is repaired, so
-continued `credential_unusable` until the vault shows the repair is expected,
-not evidence that the repair failed.
+A record in `needs_reauth` is not fetched at all until it is repaired. Its entry
+says `credential_unusable` from the first listing that shows that state, also right
+after a start of insula, until the vault shows the repair. It carries `account`
+where the vault's listing names one.
+(Proven by `a_sign_in_that_ended_before_the_start_has_its_entry_without_a_fetch`.)
 
 A record in the vault's `retired` state is dropped from the listing before
 anything reads it: it produces no entry, no account id and no handle, exactly

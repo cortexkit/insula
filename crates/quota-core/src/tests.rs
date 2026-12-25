@@ -11306,12 +11306,67 @@ async fn enumeration_version_and_reactivation_accelerate_while_needs_reauth_supp
         2,
         "needs_reauth must suppress fetch"
     );
+    let entries = registry.usage_snapshot(Some("claude")).await.entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].error_class.as_deref(),
+        Some("credential_unusable"),
+        "the last good reading must not outlive the sign-in"
+    );
+    assert!(entries[0].usage.is_none());
 
     tick(&registry).await;
     assert_eq!(
         fetches.load(Ordering::SeqCst),
         3,
         "reactivation must fetch now"
+    );
+}
+
+/// The vault may have ended a sign-in before this process started. It's never
+/// fetched then, and still has its entry, beside a sibling that works.
+#[tokio::test]
+async fn a_sign_in_that_ended_before_the_start_has_its_entry_without_a_fetch() {
+    let loader = Arc::new(VaultHandleLoader::default());
+    let listing = |ended_state| {
+        Ok(scoped_snapshot(
+            2,
+            vec![
+                scoped_row("oauth:anthropic", "oauth", 1, ended_state),
+                scoped_row("oauth:anthropic:second", "oauth", 1, "active"),
+            ],
+        ))
+    };
+    let source = Arc::new(ScriptedScopedSource::new(vec![
+        listing("needs_reauth"),
+        listing("needs_reauth"),
+        listing("active"),
+    ]));
+    let (provider, fetches, _) =
+        loader_provider("claude", Arc::clone(&loader), ScopedAccessor::Anthropic);
+    let registry = scoped_registry(vec![provider], loader, source);
+    for _ in 0..2 {
+        tick(&registry).await;
+        defer_provider_slots(&registry, "claude", Duration::from_secs(240));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "only the sibling");
+        let snapshot = registry.usage_snapshot(Some("claude")).await;
+        let ended: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.error_class.is_some())
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].error_class.as_deref(), Some("credential_unusable"));
+        assert_eq!(ended[0].credential_ref.as_deref(), Some("oauth:anthropic"));
+        assert_eq!(snapshot.entries.len(), 2, "the sibling keeps its entry");
+        assert!(snapshot.complete_providers.is_empty());
+    }
+
+    tick(&registry).await;
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        2,
+        "the repaired sign-in is fetched in the turn that lists it"
     );
 }
 

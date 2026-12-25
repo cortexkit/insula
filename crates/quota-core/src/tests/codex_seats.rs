@@ -209,6 +209,27 @@ async fn a_needs_reauth_seat_without_a_person_keeps_the_workspace_merged() {
     assert_eq!(persons(&rows), [None], "{rows:?}");
 }
 
+/// The listing says whose sign-in has ended, so the entry does, too.
+#[tokio::test]
+async fn an_ended_sign_in_keeps_its_account_and_person() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "needs_reauth"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)], "{rows:?}");
+    assert!(rows.iter().all(|row| row.0 == WORKSPACE));
+    assert!(complete);
+    let entries = registry.usage_snapshot(Some("codex")).await.entries;
+    let ended = entries
+        .iter()
+        .find(|entry| entry.person_id.as_deref() == Some(SECOND))
+        .unwrap();
+    assert_eq!(ended.error_class.as_deref(), Some("credential_unusable"));
+    assert_eq!(ended.credential_ref.as_deref(), Some(OTHER_SEAT));
+}
+
 #[tokio::test]
 async fn a_retired_row_without_a_person_does_not_block_the_split() {
     let loader = listed(vec![
