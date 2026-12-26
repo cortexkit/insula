@@ -9827,6 +9827,26 @@ async fn a_credential_reaching_no_account_is_named_in_health() {
         "and it is not a fault, which is why it needs its own line"
     );
 
+    // Named also when the sibling that resolves is another vault sign-in, whether
+    // the unnamed one serves or fails.
+    for fails in [false, true] {
+        let siblings = CompletenessProvider::new(&["V1", "V2"], &[("V1", None), ("V2", Some("B"))]);
+        *siblings.handles.lock().unwrap() = Ok(vec![
+            CredentialHandle::scoped("V1", "oauth"),
+            CredentialHandle::scoped("V2", "oauth"),
+        ]);
+        if fails {
+            siblings.fail.lock().unwrap().insert("V1".to_string());
+        }
+        let registry = Registry::new(vec![Box::new(siblings)]);
+        tick(&registry).await;
+        assert_eq!(
+            registry.health().handles_without_account,
+            vec!["complete".to_string()],
+            "a sign-in without an account beside a named one, failing: {fails}"
+        );
+    }
+
     // Silent for a VAULT handle that serves while resolving nothing when NO
     // sibling resolves either. This is the control for the serving arm above,
     // and it is the load-bearing one: it proves the arm does not fire on the

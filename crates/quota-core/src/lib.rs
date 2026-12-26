@@ -2546,23 +2546,15 @@ impl Registry {
                     .is_some()
             });
 
-            let vault_rows: Vec<_> = keyed
-                .iter()
-                .filter(|(key, _)| key.handle.is_vault())
-                .collect();
-            let all_vault_rows_are_unidentified_oauth = !vault_rows.is_empty()
-                && vault_rows.iter().all(|(key, slot)| {
-                    key.handle.vault_credential_type() == Some("oauth")
-                        && slot
-                            .observation
-                            .as_ref()
-                            .and_then(|observation| observation.account_id.as_deref())
-                            .is_none()
-                });
-            if (has_fresh || has_stale)
-                && has_identified_handle
-                && all_vault_rows_are_unidentified_oauth
-            {
+            // One is enough, also beside a vault sign-in that resolves: either way
+            // it takes the names off its siblings, or fails without one. A sign-in
+            // that hasn't been read yet can't be judged.
+            let has_unidentified_sign_in = keyed.iter().any(|(key, slot)| {
+                key.handle.vault_credential_type() == Some("oauth")
+                    && slot.last_attempt_at.is_some()
+                    && slot.account_id().is_none()
+            });
+            if (has_fresh || has_stale) && has_identified_handle && has_unidentified_sign_in {
                 handles_without_account.push(name.to_string());
             }
 
