@@ -21,7 +21,9 @@ pub(super) fn adapter(rows: &[(&str, &str)], source: Arc<dyn CredentialSource>) 
 }
 
 pub(super) async fn published(provider: MimoProvider) -> ProviderUsage {
-    let registry = Registry::new(vec![Box::new(provider)]);
+    let loader = Arc::clone(&provider.handle_loader);
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader);
     registry.refresh_tick(&CancellationToken::new()).await;
     let mut entries = registry.usage_snapshot(Some("mimo")).await.entries;
     assert_eq!(entries.len(), 1);
@@ -130,7 +132,7 @@ async fn competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane() {
             .error
             .as_deref()
             .unwrap()
-            .contains("conflicting Token Plan keys"));
+            .contains("2 keys are stored"));
     }
 
     let (source, reports) = MockSource::serving(&[(COOKIE, credential("tracking=fixture", 17))]);

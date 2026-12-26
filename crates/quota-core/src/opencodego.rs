@@ -982,6 +982,10 @@ impl UsageProvider for OpenCodeGoProvider {
         }
     }
 
+    fn own_key_replaces(&self, family: &str) -> bool {
+        family == crate::opencode::COOKIE_FAMILY && (self.env_api_key)().is_some()
+    }
+
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         if is_api_key_handle(handle) {
             return self.fetch_vault_api(handle).await;
@@ -1865,7 +1869,6 @@ pub(crate) mod tests {
             API_USAGE_URL,
             format!("https://opencode.ai{API_USAGE_PATH}")
         );
-        assert_eq!(API_KEY_FAMILY, "apikey:opencode-go");
     }
 
     /// Rolling only: one window, and the API's percent is already a percent.
@@ -2015,6 +2018,37 @@ pub(crate) mod tests {
         // No key and no deposit: no lane at all.
         let provider = provider_with_rows(&[], "");
         assert_eq!(ids(provider.handles().unwrap()), Vec::<String>::new());
+    }
+
+    /// Two sessions that can't be told apart don't matter while the environment's
+    /// key is read, but they are no reason to read the CLI's login.
+    #[tokio::test]
+    async fn two_sessions_stop_the_cli_login_but_not_the_environment_key() {
+        let rows = [
+            ("cookie:opencode.ai:a", "cookie"),
+            ("cookie:opencode.ai:b", "cookie"),
+        ];
+        for (env_key, served) in [(true, 1), (false, 0)] {
+            let (base, requests) =
+                serve(|_, _| Reply::Body(200, r#"{"usage":{"rolling":{"percent":12}}}"#)).await;
+            let mut provider = provider_with_rows(&rows, "");
+            point_at(&mut provider, &base);
+            if env_key {
+                provider.env_api_key = || Some("env-key".into());
+            }
+            provider.cli_credential = Arc::new(|| Ok(Some("cli-key".into())));
+            let loader = Arc::clone(&provider.handle_loader);
+            let mut registry = crate::Registry::new(vec![Box::new(provider)]);
+            registry.attach_vault_handle_loader(loader);
+            registry
+                .refresh_tick(&tokio_util::sync::CancellationToken::new())
+                .await;
+
+            let entries = registry.get_usage(None).await;
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].usage.is_some(), env_key, "{entries:?}");
+            assert_eq!(paths(&requests).len(), served);
+        }
     }
 
     fn install_cli_store(provider: &mut OpenCodeGoProvider, value: &str) {

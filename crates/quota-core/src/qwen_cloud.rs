@@ -149,13 +149,15 @@ struct DataV2 {
     data: Option<serde_json::Value>,
 }
 
+/// What the token-plan API itself says, inside the console gateway's reply. The
+/// usage, quota-config and subscription replies differ only in `data`.
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-struct TokenPlanResult {
+struct TokenPlanResult<T> {
     msg: Option<String>,
     code: Option<String>,
     success: Option<bool>,
-    data: Option<TokenPlanUsage>,
+    data: Option<T>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,16 +176,7 @@ struct TokenPlanUsage {
     per_month_reset_time: Option<i64>,
 }
 
-/// Per-tier quota caps from `/quota-config`.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct QuotaConfigResult {
-    msg: Option<String>,
-    code: Option<String>,
-    success: Option<bool>,
-    data: Option<std::collections::HashMap<String, TierCaps>>,
-}
-
+/// The quota caps of one tier, from `/quota-config`.
 #[derive(Debug, Deserialize)]
 struct TierCaps {
     five_hour: Option<f64>,
@@ -192,15 +185,6 @@ struct TierCaps {
 }
 
 /// Plan metadata from `/subscription`.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct SubscriptionResult {
-    msg: Option<String>,
-    code: Option<String>,
-    success: Option<bool>,
-    data: Option<SubscriptionData>,
-}
-
 #[derive(Debug, Deserialize)]
 struct SubscriptionData {
     #[serde(rename = "specCode")]
@@ -243,58 +227,36 @@ fn record_is_the_token_plan(data: &SubscriptionData) -> bool {
     }
 }
 
+/// The data of a reply that only adds counts: nothing unless both the gateway and
+/// the token-plan API report success.
+fn optional_plan_data<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
+    let reply: GatewayResponse = serde_json::from_slice(body).ok()?;
+    if reply.success_response != Some(true) {
+        return None;
+    }
+    let result: TokenPlanResult<T> = serde_json::from_value(reply.data?.data_v2?.data?).ok()?;
+    if result.success != Some(true) {
+        return None;
+    }
+    result.data
+}
+
 /// Enrich windows with absolute counts from the quota-config + subscription
 /// responses. Best-effort: if either call fails or the tier is unknown, the
 /// windows keep `used_count: None, total_count: None` (the percentage is still
 /// honest).
 fn enrich_with_counts(usage: &mut Usage, quota_config_body: &[u8], subscription_body: &[u8]) {
-    let config: GatewayResponse = match serde_json::from_slice(quota_config_body) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let sub: GatewayResponse = match serde_json::from_slice(subscription_body) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    if config.success_response != Some(true) || sub.success_response != Some(true) {
-        return;
-    }
-    let config_result: QuotaConfigResult = match config
-        .data
-        .as_ref()
-        .and_then(|d| d.data_v2.as_ref())
-        .and_then(|d| d.data.as_ref())
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-    {
-        Some(v) => v,
-        None => return,
-    };
-    let sub_result: SubscriptionResult = match sub
-        .data
-        .as_ref()
-        .and_then(|d| d.data_v2.as_ref())
-        .and_then(|d| d.data.as_ref())
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-    {
-        Some(v) => v,
-        None => return,
-    };
-    if config_result.success != Some(true) || sub_result.success != Some(true) {
-        return;
-    }
-    let caps = match config_result.data {
-        Some(c) => c,
-        None => return,
-    };
-    let Some(sub_data) = sub_result.data.as_ref() else {
+    let caps: Option<HashMap<String, TierCaps>> = optional_plan_data(quota_config_body);
+    let subscription: Option<SubscriptionData> = optional_plan_data(subscription_body);
+    let (Some(caps), Some(subscription)) = (caps, subscription) else {
         return;
     };
-    if !record_is_the_token_plan(sub_data) {
+    if !record_is_the_token_plan(&subscription) {
         // Another product's subscription. Leave the percentages alone rather
         // than deriving counts from a cap table this record does not describe.
         return;
     }
-    let spec = match sub_data.spec_code.as_deref() {
+    let spec = match subscription.spec_code.as_deref() {
         Some(s) => s,
         None => return,
     };
@@ -511,9 +473,10 @@ fn usage_from_reply(body: &[u8]) -> Result<Usage, FetchError> {
         )
     })?;
     let result_value = result.clone();
-    let result: TokenPlanResult = serde_json::from_value(result_value.clone()).map_err(|e| {
-        FetchError::Decode(format!("qwen-cloud token-plan result not decodable: {e}"))
-    })?;
+    let result: TokenPlanResult<TokenPlanUsage> = serde_json::from_value(result_value.clone())
+        .map_err(|e| {
+            FetchError::Decode(format!("qwen-cloud token-plan result not decodable: {e}"))
+        })?;
     if result.success != Some(true) || result.code.as_deref() != Some("SUCCESS") {
         // Same boundary as above: a content-free envelope is "nothing came back"
         // (transient), while a rejection that names itself with a code/msg is a
@@ -2120,14 +2083,6 @@ mod tests {
             normalize_usage(body.to_string().as_bytes()),
             Err(FetchError::Decode(_))
         ));
-    }
-
-    #[test]
-    fn epoch_milliseconds_convert_to_utc() {
-        assert_eq!(
-            epoch_ms_to_iso8601(1_784_506_140_000).as_deref(),
-            Some("2026-07-20T00:09:00Z")
-        );
     }
 
     #[test]

@@ -33,6 +33,7 @@ use crate::vault_handles::VaultHandleLoader;
 
 mod codex_seats;
 mod ended_sign_ins;
+mod refused_deposits;
 mod replaced_records;
 
 fn handle(id: &str) -> CredentialHandle {
@@ -3146,11 +3147,7 @@ async fn a_pending_account_forfeits_the_claim() {
     labels.lock().unwrap().insert("H2".into(), Some("B".into()));
     {
         let mut store = registry.store.lock().unwrap();
-        store.reconcile(
-            "complete",
-            &[handle("H1"), handle("H2")],
-            std::time::Instant::now(),
-        );
+        store.insert_known("complete", &[handle("H2")], std::time::Instant::now());
     }
 
     let mid = registry.usage_snapshot(None).await;
@@ -4604,7 +4601,7 @@ fn stale_slots_bound_cold_transient_failures_and_identify_vault_credentials() {
         .collect();
     {
         let mut store = registry.store.lock().unwrap();
-        store.reconcile("test-lane", &handles, now);
+        store.insert_known("test-lane", &handles, now);
         for (index, handle) in handles.iter().enumerate() {
             let error = if index == 0 {
                 FetchError::NoSession("not configured".into())
@@ -4636,11 +4633,10 @@ fn stale_slots_bound_cold_transient_failures_and_identify_vault_credentials() {
         Some("oauth:test-lane:test-32")
     );
 
-    registry
-        .store
-        .lock()
-        .unwrap()
-        .reconcile("test-lane", &handles[..33], now);
+    registry.store.lock().unwrap().reconcile_batch(
+        &AuthoritativeHandles::new([("test-lane", &handles[..33])]),
+        now,
+    );
     let snapshot = registry.health();
     assert_eq!(snapshot.stale_slots.len(), 32);
     assert!(!snapshot.stale_slots_truncated);
@@ -11132,7 +11128,7 @@ async fn an_error_before_any_install_preserves_an_existing_vault_slot() {
         loader_provider("claude", Arc::clone(&loader), ScopedAccessor::Anthropic);
     let registry = scoped_registry(vec![provider], loader, source);
     let existing = CredentialHandle::scoped("oauth:anthropic", "oauth");
-    registry.store.lock().unwrap().reconcile(
+    registry.store.lock().unwrap().insert_known(
         "claude",
         std::slice::from_ref(&existing),
         Instant::now(),
@@ -11699,7 +11695,7 @@ async fn default_fail_closed_list_does_not_condemn_or_reap_a_slot() {
         loader_provider("claude", Arc::clone(&loader), ScopedAccessor::Anthropic);
     let registry = scoped_registry(vec![provider], loader, Arc::new(DefaultListSource));
     let existing = CredentialHandle::scoped("oauth:anthropic", "oauth");
-    registry.store.lock().unwrap().reconcile(
+    registry.store.lock().unwrap().insert_known(
         "claude",
         std::slice::from_ref(&existing),
         Instant::now(),

@@ -9,13 +9,18 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::credential_source::{ScopedRowState, ScopedSnapshot};
-use crate::provider::{CredentialHandle, HandlesError};
+use crate::provider::{CredentialHandle, FetchError, HandlesError};
 
 pub(crate) const SILICONFLOW_CN_COOKIE: &str = "cookie:cloud.siliconflow.cn";
 pub(crate) const MIMO_CONSOLE_COOKIE: &str = "cookie:mimo.mi.com";
 /// Sessions of the console MiMo moved away from. They are never read or sent,
 /// only recognised so the provider can ask for a new sign-in.
 pub(crate) const MIMO_RETIRED_CONSOLE_COOKIE: &str = "cookie:xiaomimimo.com";
+/// The Token Plan keys of MiMo's two regions. They share the provider's one row.
+const MIMO_TOKEN_PLANS: &[&str] = &[
+    "apikey:xiaomi-token-plan-cn",
+    "apikey:xiaomi-token-plan-sgp",
+];
 
 /// Credential-id families consumed by this module and their registry providers.
 pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
@@ -113,6 +118,50 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
     ("cookie:claude.ai", "claude"),
     ("cookie:dev.meta.ai", "muse"),
 ];
+
+/// Families that a provider reads only while the listing has nothing of the
+/// families named last. A deposit that is listed but can't be used still counts:
+/// the lower lane could show another account in its place.
+const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    ("cookie:cursor.com", "cursor", &["oauth:cursor"]),
+    (
+        SILICONFLOW_CN_COOKIE,
+        "siliconflow-cn",
+        &["apikey:siliconflow-cn"],
+    ),
+    ("cookie:ollama.com", "ollama", &["apikey:ollama-cloud"]),
+    ("cookie:opencode.ai", "opencodego", &["apikey:opencode-go"]),
+    (MIMO_CONSOLE_COOKIE, "mimo", MIMO_TOKEN_PLANS),
+    // Someone who deposited a session of the new console, or a key, doesn't need
+    // to be told that the console moved.
+    (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", MIMO_TOKEN_PLANS),
+    (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", &[MIMO_CONSOLE_COOKIE]),
+];
+
+/// Several deposits of one family whose owners can't be told apart. None of
+/// them is read, which is not the same as none being stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefusedDeposits {
+    pub(crate) family: &'static str,
+    count: usize,
+}
+
+impl RefusedDeposits {
+    /// What to tell the person. Record ids can carry a person's name, so none is
+    /// in it; the health warning lists them.
+    pub(crate) fn error(&self) -> FetchError {
+        let deposits = if self.family.starts_with("cookie:") {
+            "web sign-ins"
+        } else {
+            "keys"
+        };
+        FetchError::CredentialUnusable(format!(
+            "{} {deposits} are stored for this provider, and it can't say whose is whose. \
+             Keep one of them in the vault.",
+            self.count
+        ))
+    }
+}
 
 /// What the vault's listing says about the people sharing one Codex workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,6 +278,9 @@ enum ProviderKind {
 #[derive(Clone, Default)]
 struct ProviderHandleSnapshot {
     by_provider: HashMap<ProviderKind, Vec<CredentialHandle>>,
+    /// The providers whose own lane is refused. A family that a provider ignores
+    /// because of a better one isn't among them.
+    refused: HashMap<ProviderKind, RefusedDeposits>,
 }
 
 impl ProviderHandleSnapshot {
@@ -530,6 +582,21 @@ impl VaultHandleLoader {
             .unwrap_or_default()
     }
 
+    /// The deposits that keep `provider` from saying whose account it reads, and
+    /// the handles that are still clear beside them. `None` without a conflict.
+    pub(crate) fn refused_deposits(
+        &self,
+        provider: &str,
+    ) -> Option<(RefusedDeposits, Vec<CredentialHandle>)> {
+        let kind = provider_kind(provider)?;
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let refused = state.mapped.refused.get(&kind)?.clone();
+        Some((refused, state.mapped.for_provider(kind).to_vec()))
+    }
+
     pub fn codex_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Codex)
     }
@@ -636,18 +703,6 @@ impl VaultHandleLoader {
 
     pub fn cursor_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Cursor)
-    }
-
-    pub fn qwen_cloud_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::QwenCloud)
-    }
-
-    pub fn qoder_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::Qoder)
-    }
-
-    pub fn factory_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::Factory)
     }
 
     pub fn mimo_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
@@ -892,7 +947,7 @@ pub fn handle_id_names_family(id: &str, prefix: &str) -> bool {
 }
 
 fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<String>) {
-    let mut refused_families: Vec<(&str, Vec<&str>)> = CREDENTIAL_FAMILIES
+    let mut refused_families: Vec<(&'static str, Vec<&str>)> = CREDENTIAL_FAMILIES
         .iter()
         .filter(|(prefix, _)| prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
         // Console sessions resolve an organization UUID before publishing. Other
@@ -902,14 +957,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         // outcome can be diagnosed. The registry still collapses unknown owners
         // to one unlabelled row; duplicate keys must not imply distinct balances.
         .filter(|(prefix, _)| *prefix != "apikey:openai-session")
-        // MiMo refuses competing keys as one provider row, including keys from
-        // different regions. It must see every deposit to prevent cookie fallback.
-        .filter(|(prefix, _)| {
-            !matches!(
-                *prefix,
-                "apikey:xiaomi-token-plan-cn" | "apikey:xiaomi-token-plan-sgp"
-            )
-        })
         // Old MiMo console sessions are never read, so several of them can't be
         // confused with each other. They still need the row asking for a sign-in.
         .filter(|(prefix, _)| *prefix != MIMO_RETIRED_CONSOLE_COOKIE)
@@ -919,36 +966,56 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
                 .any(|(family, _)| family == prefix)
         })
         .filter_map(|(prefix, _)| {
+            let competing = if MIMO_TOKEN_PLANS.contains(prefix) {
+                MIMO_TOKEN_PLANS
+            } else {
+                std::slice::from_ref(prefix)
+            };
             let ids: Vec<_> = rows
                 .iter()
-                .filter(|row| handle_id_names_family(&row.credential_id, prefix))
+                .filter(|row| {
+                    competing
+                        .iter()
+                        .any(|family| handle_id_names_family(&row.credential_id, family))
+                })
                 .map(|row| row.credential_id.as_str())
                 .collect();
             (ids.len() > 1).then_some((*prefix, ids))
         })
         .collect();
-    refused_families.dedup_by_key(|(family, _)| *family);
     let refused_ids: HashSet<&str> = refused_families
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
+    let outranked = |family: &str, provider: &str| {
+        OUTRANKED_FAMILIES
+            .iter()
+            .filter(|(lower, reader, _)| *lower == family && *reader == provider)
+            .flat_map(|(_, _, better)| *better)
+            .any(|better| {
+                rows.iter()
+                    .any(|row| handle_id_names_family(&row.credential_id, better))
+            })
+    };
 
-    let cursor_oauth_present = rows
-        .iter()
-        .any(|row| handle_id_names_family(&row.credential_id, "oauth:cursor"));
-    // Inspect the snapshot before filtering refused rows: even duplicate keys
-    // must not cause a switch to a potentially different console account.
-    let siliconflow_cn_key_present = rows
-        .iter()
-        .any(|row| handle_id_names_family(&row.credential_id, "apikey:siliconflow-cn"));
-    // Checked before refused rows are dropped: someone who deposited sessions of
-    // the new console doesn't need to be told that it moved.
-    let mimo_console_present = rows
-        .iter()
-        .any(|row| handle_id_names_family(&row.credential_id, MIMO_CONSOLE_COOKIE));
+    let mut mapped = ProviderHandleSnapshot::default();
+    for (family, provider) in CREDENTIAL_FAMILIES {
+        let refused = refused_families.iter().find(|(name, _)| name == family);
+        let (Some((_, ids)), Some(kind)) = (refused, provider_kind(provider)) else {
+            continue;
+        };
+        if !outranked(family, provider) {
+            mapped.refused.entry(kind).or_insert(RefusedDeposits {
+                family,
+                count: ids.len(),
+            });
+        }
+    }
+    // A family of two providers, and MiMo's two regions, are one conflict each.
+    refused_families.dedup_by(|later, earlier| later.1 == earlier.1);
+
     let mut unsupported = Vec::new();
     let mut ignored_cursor_cookie = Vec::new();
-    let mut mapped = ProviderHandleSnapshot::default();
     for row in rows {
         // Enrichment deposits are read from the snapshot by the matching usage
         // lane. Enumerating one would collapse labelled Claude usage into an
@@ -963,35 +1030,27 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         if refused_ids.contains(row.credential_id.as_str()) {
             continue;
         }
-        if cursor_oauth_present && handle_id_names_family(&row.credential_id, "cookie:cursor.com") {
-            ignored_cursor_cookie.push(row.credential_id.clone());
+        let readers: Vec<_> = CREDENTIAL_FAMILIES
+            .iter()
+            .filter(|(family, _)| handle_id_names_family(&row.credential_id, family))
+            .collect();
+        if readers.is_empty() {
+            unsupported.push(row.credential_id.clone());
             continue;
         }
-        if siliconflow_cn_key_present
-            && handle_id_names_family(&row.credential_id, SILICONFLOW_CN_COOKIE)
-        {
-            continue;
-        }
-        if mimo_console_present
-            && handle_id_names_family(&row.credential_id, MIMO_RETIRED_CONSOLE_COOKIE)
-        {
-            continue;
-        }
-        let providers = providers_for_id(&row.credential_id);
-        if providers.is_empty() {
-            let enrichment = ENRICHMENT_FAMILIES
-                .iter()
-                .any(|(family, _)| handle_id_names_family(&row.credential_id, family));
-            if !enrichment {
-                unsupported.push(row.credential_id.clone());
+        for (family, provider) in readers {
+            if outranked(family, provider) {
+                if *provider == "cursor" {
+                    ignored_cursor_cookie.push(row.credential_id.clone());
+                }
+                continue;
             }
-            continue;
-        }
-        for provider in providers {
-            mapped.push(
-                provider,
-                CredentialHandle::scoped(&row.credential_id, &row.credential_type),
-            );
+            if let Some(kind) = provider_kind(provider) {
+                mapped.push(
+                    kind,
+                    CredentialHandle::scoped(&row.credential_id, &row.credential_type),
+                );
+            }
         }
     }
 
@@ -1179,6 +1238,101 @@ mod tests {
             .is_some_and(|warning| warning.contains("multiple identity-less credentials")));
     }
 
+    /// A conflict counts only for a provider that would read the family, and it
+    /// opens no lower lane.
+    #[test]
+    fn a_conflict_is_noted_only_where_the_provider_cannot_tell() {
+        const OPENCODE: [&str; 2] = ["cookie:opencode.ai:a", "cookie:opencode.ai:b"];
+        const GO_KEY: &str = "apikey:opencode-go";
+        type Case<'a> = (&'a [&'a str], &'a str, Option<(usize, &'a [&'a str])>);
+        let cases: &[Case] = &[
+            (&OPENCODE, "opencode", Some((2, &[]))),
+            (&OPENCODE, "opencodego", Some((2, &[]))),
+            // The key replaces the sessions for one of the family's two readers.
+            (
+                &[OPENCODE[0], OPENCODE[1], GO_KEY],
+                "opencode",
+                Some((2, &[])),
+            ),
+            (&[OPENCODE[0], OPENCODE[1], GO_KEY], "opencodego", None),
+            // Refused keys still come before a session of another account.
+            (
+                &[OPENCODE[0], GO_KEY, "apikey:opencode-go:b"],
+                "opencodego",
+                Some((2, &[])),
+            ),
+            (
+                &[OPENCODE[0], GO_KEY, "apikey:opencode-go:b"],
+                "opencode",
+                None,
+            ),
+            (
+                &[
+                    "cookie:ollama.com",
+                    "apikey:ollama-cloud",
+                    "apikey:ollama-cloud:b",
+                ],
+                "ollama",
+                Some((2, &[])),
+            ),
+            (
+                &["oauth:cursor", "cookie:cursor.com:a", "cookie:cursor.com:b"],
+                "cursor",
+                None,
+            ),
+            // MiMo has one row for the keys of both regions.
+            (
+                &[
+                    "apikey:xiaomi-token-plan-cn",
+                    "apikey:xiaomi-token-plan-sgp",
+                    "cookie:mimo.mi.com",
+                    "cookie:xiaomimimo.com",
+                ],
+                "mimo",
+                Some((2, &[])),
+            ),
+            (
+                &[
+                    "kimi-for-coding",
+                    "apikey:kimi-for-coding:a",
+                    "apikey:kimi-for-coding:b",
+                ],
+                "kimi-for-coding",
+                Some((2, &["kimi-for-coding"])),
+            ),
+            // These say whose they are, or add only extras.
+            (
+                &[
+                    "cookie:platform.claude.com:a",
+                    "cookie:platform.claude.com:b",
+                ],
+                "claude-console",
+                None,
+            ),
+            (
+                &["apikey:openai-session:a", "apikey:openai-session:b"],
+                "openai-platform",
+                None,
+            ),
+            (
+                &["cookie:claude.ai:a", "cookie:claude.ai:b"],
+                "claude",
+                None,
+            ),
+        ];
+        for (ids, provider, expected) in cases {
+            let loader = VaultHandleLoader::default();
+            install(&loader, ids.iter().map(|id| row(id, "synthetic")).collect());
+            let found = loader.refused_deposits(provider);
+            let found = found.as_ref().map(|(refused, readable)| {
+                let readable: Vec<_> = readable.iter().map(CredentialHandle::stable_id).collect();
+                (refused.count, readable)
+            });
+            let expected = expected.map(|(count, readable)| (count, readable.to_vec()));
+            assert_eq!(found, expected, "{provider}: {ids:?}");
+        }
+    }
+
     #[test]
     fn two_apikey_deposits_are_refused_but_two_oauth_ids_are_not() {
         let loader = VaultHandleLoader::default();
@@ -1268,6 +1422,10 @@ mod tests {
                     .any(|(family, _)| handle_id_names_family(id, family)),
                 "the retired {id} spelling must not route to any provider"
             );
+            assert!(!handle_id_names_family(
+                id,
+                crate::opencodego::API_KEY_FAMILY
+            ));
         }
     }
 

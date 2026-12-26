@@ -245,6 +245,11 @@ pub struct FetchAttempt {
     /// sign in again: it can't take work until somebody does. A 403 isn't
     /// enough, because it can also refuse just this request.
     pub sign_in_rejected: bool,
+    /// Which of the account's allowances was read, for a provider whose
+    /// credential or settings can select another one, such as another team's
+    /// budget. Never published. Readings of two allowances are never compared,
+    /// and one never stands in for the other.
+    pub(crate) allowance: Option<String>,
 }
 
 /// What an upstream said about its rate limit when it answered HTTP 429.
@@ -278,6 +283,7 @@ impl FetchAttempt {
             rate_limited: None,
             limit_reading: None,
             sign_in_rejected: false,
+            allowance: None,
         }
     }
 
@@ -301,6 +307,7 @@ impl FetchAttempt {
             rate_limited: None,
             limit_reading: None,
             sign_in_rejected,
+            allowance: None,
         }
     }
 
@@ -371,6 +378,7 @@ impl FetchAttempt {
             rate_limited: None,
             limit_reading: None,
             sign_in_rejected,
+            allowance: None,
         }
     }
 
@@ -383,6 +391,12 @@ impl FetchAttempt {
     /// Attach what this poll says about the account's limits and saved resets.
     pub fn with_limit_reading(mut self, reading: crate::saved_resets::LimitReading) -> Self {
         self.limit_reading = Some(reading);
+        self
+    }
+
+    /// Say which allowance of the account this attempt was for.
+    pub(crate) fn with_allowance(mut self, allowance: Option<String>) -> Self {
+        self.allowance = allowance;
         self
     }
 
@@ -463,6 +477,7 @@ impl FetchAttempt {
                     rate_limited: None,
                     limit_reading: None,
                     sign_in_rejected: false,
+                    allowance: None,
                 }
             }
             Err(error) => Self::failure(None, None, error),
@@ -481,6 +496,13 @@ pub trait UsageProvider: Send + Sync {
     /// credential source use the default implicit handle.
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         Ok(vec![CredentialHandle::implicit()])
+    }
+
+    /// Whether this provider has a key of its own that it reads instead of the
+    /// vault's `family`. Then deposits of that family that can't be told apart
+    /// don't matter to it.
+    fn own_key_replaces(&self, _family: &str) -> bool {
+        false
     }
 
     /// Resolve and fetch one credential handle.

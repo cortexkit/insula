@@ -360,6 +360,19 @@ fn credential_ref(key: &SlotKey) -> Option<String> {
         .then(|| key.handle.stable_id().to_string())
 }
 
+/// The entry of a provider whose stored deposits can't be told apart. It names
+/// no account and no record, because it stands for all of them.
+fn refused_deposits_entry(
+    provider: &str,
+    refused: &vault_handles::RefusedDeposits,
+) -> ProviderUsage {
+    let error = refused.error();
+    let mut entry = ProviderUsage::degraded_with_class(provider, &error, error.error_class());
+    entry.api_provider =
+        api_provider_for_slot(&SlotKey::new(provider, CredentialHandle::implicit()));
+    entry
+}
+
 /// Replace a reading that is past its source's time limit with the reason. The
 /// account keeps its entry: it still exists, only its figures are unknown.
 fn withhold_expired_reading(
@@ -1263,7 +1276,7 @@ impl Registry {
     /// than no claim at all: it authorises a consumer to delete accounts the
     /// array does not support.
     pub async fn usage_snapshot(&self, provider_filter: Option<&str>) -> UsageSnapshot {
-        let (mut snapshot, enumerated_ok, number) = {
+        let (mut snapshot, enumerated_ok, refused_deposits, number) = {
             let store = self
                 .store
                 .lock()
@@ -1278,7 +1291,12 @@ impl Registry {
                 .snapshots_taken
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
-            (store.snapshot(), enumerated_ok, number)
+            (
+                store.snapshot(),
+                enumerated_ok,
+                store.refused_deposits().clone(),
+                number,
+            )
         };
         // The published figure is OpenAI's own unless `codex.auto_use_resets` is
         // on and `codex.saved_resets` is absent. Checked here too, because a poll
@@ -1342,11 +1360,15 @@ impl Registry {
             // name any that were added, so it is silent about the account set
             // rather than confirming it.
             let enumeration_succeeded = enumerated_ok[index];
+            let refused = refused_deposits
+                .get(name)
+                .map(|refused| refused_deposits_entry(name, refused));
             let slots: Vec<_> = snapshot
                 .iter()
                 .filter(|(key, _)| key.provider == name)
                 .collect();
             if slots.is_empty() {
+                out.extend(refused);
                 // A successful enumeration that returned no handles is a
                 // statement that this provider has no accounts, and it is the
                 // only way a consumer is ever authorised to clear one. Keying
@@ -1678,7 +1700,12 @@ impl Registry {
             // Emitting it keeps a dead handle reportable to an operator; the
             // alternative is a provider that renders perfectly while quietly
             // holding a credential that can never resolve again.
-            if let Some((key, slot)) = unidentified
+            //
+            // Deposits that can't be told apart come first: a provider has at most
+            // one unlabelled entry, and only a person can end this state.
+            if let Some(entry) = refused {
+                out.push(entry);
+            } else if let Some((key, slot)) = unidentified
                 .into_iter()
                 .min_by(|(left, _), (right, _)| left.handle.sort_cmp(&right.handle))
             {
@@ -1840,10 +1867,22 @@ impl Registry {
         // Each provider either enumerated its full set (`Ok`) or failed, possibly
         // still naming handles it knows exist (`Err` with `known`).
         let mut partial: Vec<(&str, Vec<CredentialHandle>)> = Vec::new();
+        let mut refused_deposits = HashMap::new();
         let enumerated: Vec<Option<Vec<CredentialHandle>>> = self
             .providers
             .iter()
             .map(|provider| {
+                // The provider sees no usable key here and would turn to a local
+                // one, which can belong to somebody else.
+                let refused = self
+                    .vault_handle_loader
+                    .as_ref()
+                    .and_then(|loader| loader.refused_deposits(&provider.name))
+                    .filter(|(refused, _)| !provider.fetcher.own_key_replaces(refused.family));
+                if let Some((refused, readable)) = refused {
+                    refused_deposits.insert(provider.name.clone(), refused);
+                    return Some(readable);
+                }
                 match std::panic::catch_unwind(AssertUnwindSafe(|| provider.fetcher.handles())) {
                     Ok(Ok(mut handles)) => {
                         if !authoritative_vault_install {
@@ -1892,6 +1931,7 @@ impl Registry {
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
             }
+            store.note_refused_deposits(refused_deposits);
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {
                     store.mark_account_due(&provider.name, &account, turn_start);
@@ -2288,7 +2328,11 @@ impl Registry {
                 // The time the new reading describes. For a cache-backed lane or
                 // a forwarded call reading, that isn't when it reached insula.
                 next.last_success_wall,
-                refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref()),
+                refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
+                    || refresh::allowances_differ(
+                        prev.allowance.as_deref(),
+                        next.allowance.as_deref(),
+                    ),
                 completed_at,
                 refresh::poll_interval(&key.provider),
             ),
@@ -2488,6 +2532,7 @@ impl Registry {
             quota_drops_observed_continuously,
             quota_comparisons_no_drop,
             quota_not_comparable,
+            refused_deposits,
         ) = match self.store.lock() {
             Ok(store) => (
                 store.snapshot(),
@@ -2501,6 +2546,7 @@ impl Registry {
                 store.quota_drops_observed_continuously(),
                 store.quota_comparisons_no_drop(),
                 store.quota_not_comparable(),
+                store.refused_deposits().clone(),
             ),
             Err(_) => return HealthSnapshot::poisoned(providers_total, cookie_cohort_total),
         };
@@ -2523,6 +2569,10 @@ impl Registry {
                 .filter(|(key, _)| key.provider == name)
                 .collect();
             let slots: Vec<&ProviderSlot> = keyed.iter().map(|(_, slot)| slot).collect();
+            if slots.is_empty() && refused_deposits.contains_key(name) {
+                degraded.push(name.to_string());
+                continue;
+            }
             if slots.is_empty() {
                 // Registered but holding no slots, so it contributes to no count
                 // below. Report it by name rather than skipping it: otherwise the

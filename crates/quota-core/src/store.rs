@@ -10,6 +10,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 
 use crate::provider::CredentialHandle;
+use crate::vault_handles::RefusedDeposits;
 
 /// How many drop records the ring holds.
 ///
@@ -175,6 +176,8 @@ pub struct SlotStore {
     /// has none. Both leave the provider with no fresh handle list, so without
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
+    /// Providers whose stored deposits can't be told apart, as of the last turn.
+    refused_deposits: HashMap<String, RefusedDeposits>,
     created_at: Instant,
     last_tick_at: Option<Instant>,
     next_incarnation: u128,
@@ -280,6 +283,7 @@ impl SlotStore {
         Self {
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
+            refused_deposits: HashMap::new(),
             created_at: now,
             last_tick_at: None,
             next_incarnation: 1,
@@ -304,30 +308,6 @@ impl SlotStore {
     /// Whether this provider's most recent handle enumeration succeeded.
     pub fn enumeration_succeeded(&self, provider: &str) -> bool {
         self.enumerated_ok.contains(provider)
-    }
-
-    /// Apply one authoritative, canonical handle snapshot for a provider.
-    /// Missing handles are reaped and new handles become immediately due.
-    ///
-    /// **Test-only.** Production reconciles every provider in one pass through
-    /// [`Self::reconcile_batch`], because a per-provider `retain` walks the whole
-    /// map once per provider. This exists so a test can set up one provider
-    /// without building a whole authoritative snapshot.
-    ///
-    /// It is therefore a SECOND implementation of the slot lifetime rule -- a
-    /// slot exists exactly while its handle is enumerated -- and the two share
-    /// only the birth half (`insert_missing`). The reaping halves are separate
-    /// expressions, so this one can drift from the shipped one while every test
-    /// built on it still passes. `batch_matches_per_provider_reconciliation`
-    /// pins them together; without it, tests here would describe behaviour the
-    /// module does not have.
-    #[cfg(test)]
-    pub fn reconcile(&mut self, provider: &str, handles: &[CredentialHandle], now: Instant) {
-        let active: HashSet<&CredentialHandle> = handles.iter().collect();
-        self.slots
-            .retain(|key, _| key.provider != provider || active.contains(&key.handle));
-
-        self.insert_missing(provider, handles, now);
     }
 
     /// Apply every successful provider enumeration with one store-wide retain pass.
@@ -357,6 +337,20 @@ impl SlotStore {
         for (provider, handles) in &authoritative.ordered {
             self.insert_missing(provider, handles, now);
         }
+    }
+
+    /// Record which providers have deposits that can't be told apart. Called after
+    /// [`Self::reconcile_batch`]: their refused handles are gone by then, but the
+    /// accounts behind them still exist, so the enumeration can't count as the
+    /// whole account set.
+    pub(crate) fn note_refused_deposits(&mut self, refused: HashMap<String, RefusedDeposits>) {
+        self.enumerated_ok
+            .retain(|provider| !refused.contains_key(provider));
+        self.refused_deposits = refused;
+    }
+
+    pub(crate) fn refused_deposits(&self) -> &HashMap<String, RefusedDeposits> {
+        &self.refused_deposits
     }
 
     /// Give handles a failed enumeration still knows about a slot, without
@@ -1001,57 +995,30 @@ mod tests {
     }
     use super::*;
 
-    /// The test-only per-provider reconcile must agree with the shipped batch one.
-    ///
-    /// Seventeen tests in this file set up their world through `reconcile`, which
-    /// production never calls -- so if its reaping rule drifts from
-    /// `reconcile_batch`, those tests keep passing while describing a module that
-    /// does not exist. The two share the birth half and implement the death half
-    /// separately, which is exactly where a divergence would live.
-    ///
-    /// Driven with a case where reaping is the whole point: a handle is removed
-    /// from one provider while another provider keeps both of its own.
+    const NONE: &[CredentialHandle] = &[];
+
+    /// A handle that is no longer enumerated loses its slot, and no other does.
     #[test]
-    fn batch_matches_per_provider_reconciliation() {
+    fn a_batch_reaps_only_the_handle_that_is_gone() {
         let now = Instant::now();
-        let kept = CredentialHandle::new("kept");
-        let removed = CredentialHandle::new("removed");
-        let other = [CredentialHandle::new("o1"), CredentialHandle::new("o2")];
+        let a_both = [CredentialHandle::new("kept"), CredentialHandle::new("gone")];
+        let b_both = [CredentialHandle::new("o1"), CredentialHandle::new("o2")];
+        let mut store = SlotStore::new(now);
+        store.insert_known("a", &a_both, now);
+        store.insert_known("b", &b_both, now);
 
-        let mut per_provider = SlotStore::new(now);
-        per_provider.reconcile("a", &[kept.clone(), removed.clone()], now);
-        per_provider.reconcile("b", &other, now);
-        per_provider.reconcile("a", std::slice::from_ref(&kept), now);
-
-        let mut batched = SlotStore::new(now);
-        let a_both = [kept.clone(), removed.clone()];
-        let a_kept = [kept.clone()];
-        batched.reconcile_batch(
-            &AuthoritativeHandles::new([("a", a_both.as_slice()), ("b", other.as_slice())]),
-            now,
-        );
-        batched.reconcile_batch(
-            &AuthoritativeHandles::new([("a", a_kept.as_slice()), ("b", other.as_slice())]),
+        store.reconcile_batch(
+            &AuthoritativeHandles::new([("a", &a_both[..1]), ("b", &b_both[..])]),
             now,
         );
 
-        let keys = |store: &SlotStore| {
-            let mut keys: Vec<String> = store
-                .slots
-                .keys()
-                .map(|key| format!("{}/{}", key.provider, key.handle.stable_id()))
-                .collect();
-            keys.sort();
-            keys
-        };
-        assert_eq!(
-            keys(&per_provider),
-            keys(&batched),
-            "the test-only reconcile disagrees with the shipped batch path"
-        );
-        // Not vacuous: reaping actually happened, so agreeing on "everything
-        // survived" is not what this proves.
-        assert!(!keys(&batched).contains(&"a/removed".to_string()));
+        let mut left: Vec<String> = store
+            .slots
+            .keys()
+            .map(|key| format!("{}/{}", key.provider, key.handle.stable_id()))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["a/kept", "b/o1", "b/o2"]);
     }
 
     #[test]
@@ -1061,8 +1028,8 @@ mod tests {
         let a_new = CredentialHandle::new("A-new");
         let b_handles = [CredentialHandle::new("B1"), CredentialHandle::new("B2")];
         let mut store = SlotStore::new(now);
-        store.reconcile("a", std::slice::from_ref(&a_old), now);
-        store.reconcile("b", &b_handles, now);
+        store.insert_known("a", std::slice::from_ref(&a_old), now);
+        store.insert_known("b", &b_handles, now);
 
         for handle in &b_handles {
             let key = SlotKey::new("b", handle.clone());
@@ -1105,10 +1072,10 @@ mod tests {
         let key = SlotKey::new("mock", handle.clone());
         let mut store = SlotStore::new(now);
 
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let first = store.get(&key).unwrap().incarnation;
-        store.reconcile("mock", &[], now);
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.reconcile_batch(&AuthoritativeHandles::new([("mock", NONE)]), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let second = store.get(&key).unwrap().incarnation;
 
         assert_ne!(first, second);
@@ -1125,7 +1092,7 @@ mod tests {
         let first_key = SlotKey::new("codex", first_handle.clone());
         let second_key = SlotKey::new("codex", second_handle.clone());
         let mut store = SlotStore::new(now);
-        store.reconcile("codex", &[first_handle], now);
+        store.insert_known("codex", &[first_handle], now);
         let mut observed = store.get(&first_key).unwrap().clone();
         observed.observation = Some(crate::provider::AccountObservation::new(
             Some("prior-account".to_string()),
@@ -1139,7 +1106,11 @@ mod tests {
             observed,
         ));
 
-        store.reconcile("codex", &[second_handle], now);
+        let retyped = [second_handle];
+        store.reconcile_batch(
+            &AuthoritativeHandles::new([("codex", retyped.as_slice())]),
+            now,
+        );
 
         assert!(store.get(&first_key).is_none());
         let rekeyed = store.get(&second_key).unwrap();
@@ -1155,14 +1126,14 @@ mod tests {
         let key = SlotKey::new("mock", handle.clone());
         let mut store = SlotStore::new(now);
 
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let old_incarnation = store.get(&key).unwrap().incarnation;
         let (old, old_sequence) = store.admit(&key, old_incarnation).unwrap();
-        store.reconcile("mock", &[], now);
+        store.reconcile_batch(&AuthoritativeHandles::new([("mock", NONE)]), now);
         assert!(!store.publish_if_current(&key, old_incarnation, old_sequence, old.clone()));
         assert!(store.get(&key).is_none());
 
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         assert!(!store.publish_if_current(&key, old_incarnation, old_sequence, old));
         assert_ne!(store.get(&key).unwrap().incarnation, old_incarnation);
     }
@@ -1173,7 +1144,7 @@ mod tests {
         let handle = CredentialHandle::new("H");
         let key = SlotKey::new("mock", handle.clone());
         let mut store = SlotStore::new(now);
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let incarnation = store.get(&key).unwrap().incarnation;
 
         let (old, old_sequence) = store.admit(&key, incarnation).unwrap();
@@ -1188,7 +1159,7 @@ mod tests {
         let handle = CredentialHandle::scoped("oauth:anthropic", "oauth");
         let key = SlotKey::new("claude", handle.clone());
         let mut store = SlotStore::new(now);
-        store.reconcile("claude", &[handle], now);
+        store.insert_known("claude", &[handle], now);
         let incarnation = store.get(&key).unwrap().incarnation;
         let (in_flight, sequence) = store.admit(&key, incarnation).unwrap();
 
@@ -1226,14 +1197,14 @@ mod tests {
         let key = SlotKey::new("mock", handle.clone());
         let mut store = SlotStore::new(now);
 
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let old_incarnation = store.get(&key).unwrap().incarnation;
         let (in_flight, _) = store.admit(&key, old_incarnation).unwrap();
 
         // The handle goes away and comes back: a new incarnation, and the slot
         // is fresh.
-        store.reconcile("mock", &[], now);
-        store.reconcile("mock", std::slice::from_ref(&handle), now);
+        store.reconcile_batch(&AuthoritativeHandles::new([("mock", NONE)]), now);
+        store.insert_known("mock", std::slice::from_ref(&handle), now);
         let new_incarnation = store.get(&key).unwrap().incarnation;
         assert_ne!(new_incarnation, old_incarnation);
 
@@ -1268,8 +1239,8 @@ mod redeem_due_tests {
             CredentialHandle::new("oauth:anthropic"),
         ];
         let handles = [wanted.clone(), others].concat();
-        store.reconcile("claude", &handles, Instant::now());
-        store.reconcile("codex", &wanted, Instant::now());
+        store.insert_known("claude", &handles, Instant::now());
+        store.insert_known("codex", &wanted, Instant::now());
 
         let mut found: Vec<_> = store
             .slots_for_credential("claude", "oauth:anthropic")

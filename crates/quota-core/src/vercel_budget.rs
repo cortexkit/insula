@@ -420,7 +420,7 @@ impl VercelBudgetProvider {
             subscription_renews_at: None,
             subscription_ends_at: None,
         });
-        match result {
+        let (attempt, reportable) = match result {
             Ok(Some(window)) => {
                 let usage = Usage {
                     unmetered_pools: None,
@@ -460,7 +460,9 @@ impl VercelBudgetProvider {
                     reportable,
                 )
             }
-        }
+        };
+        // Each team gives the same user a budget of its own.
+        (attempt.with_allowance(Some(credential.team)), reportable)
     }
 
     async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -1177,6 +1179,84 @@ mod tests {
         let loader = VaultHandleLoader::default();
         loader.install_rows_for_test(&[("apikey:vercel", "apikey")]);
         assert!(loader.vercel_budget_handles().unwrap().is_empty());
+    }
+
+    /// One user has a budget in each team. Neither figure stands in for the other,
+    /// and going from one to the other is not a drop.
+    #[tokio::test]
+    async fn a_change_of_team_is_no_drop_and_keeps_no_figure_of_the_other_team() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct Vault(Arc<std::sync::Mutex<(&'static str, u64)>>);
+        #[async_trait]
+        impl CredentialSource for Vault {
+            async fn get_scoped(
+                &self,
+                _: &str,
+                _: u64,
+            ) -> Result<
+                crate::credential_source::VaultCredential,
+                crate::credential_source::VaultGetError,
+            > {
+                let (team, version) = *self.0.lock().unwrap();
+                let payload = format!(r#"{{"token":"{TOKEN}","team_id":"{team}"}}"#);
+                Ok(credential(&payload, version))
+            }
+        }
+
+        let spent = Arc::new(AtomicU64::new(90));
+        let down = Arc::new(AtomicBool::new(false));
+        let (spent_now, down_now) = (Arc::clone(&spent), Arc::clone(&down));
+        let (base, _) = routes(move |path, _| {
+            if path == USER_PATH {
+                return (200, USER.as_bytes().to_vec());
+            }
+            if down_now.load(Ordering::SeqCst) {
+                return (503, Vec::new());
+            }
+            let spent = spent_now.load(Ordering::SeqCst).to_string();
+            let own = budget("usr_fixtureUser", &spent, "100", "weekly", None);
+            (200, page(&[own], None).into_bytes())
+        })
+        .await;
+        let record = Arc::new(std::sync::Mutex::new(("team_a", 1)));
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[("apikey:vercel-budget", "apikey")]);
+        let provider = provider(
+            Some(Arc::new(Vault(Arc::clone(&record)))),
+            loader,
+            hosts(&base),
+            &[],
+        );
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        for (team, version, percent, drops) in [
+            ("team_a", 1, 90, 0),
+            ("team_b", 2, 10, 0),
+            ("team_b", 2, 5, 1),
+        ] {
+            *record.lock().unwrap() = (team, version);
+            spent.store(percent, Ordering::SeqCst);
+            crate::tests::force_due(&registry, PROVIDER_NAME);
+            registry.refresh_tick(&cancel).await;
+            let entry = registry.get_usage(None).await.remove(0);
+            let shown = entry.usage.unwrap().primary.unwrap().used_percent;
+            assert_eq!(shown, percent as f64, "{team}");
+            let seen = registry.drop_page(None).await.drops.len();
+            assert_eq!(seen, drops, "{team} at {percent}%");
+        }
+
+        // An outage keeps the figure of the team it was read for, and no other.
+        down.store(true, Ordering::SeqCst);
+        for (team, version, kept) in [("team_b", 2, true), ("team_c", 3, false)] {
+            *record.lock().unwrap() = (team, version);
+            crate::tests::force_due(&registry, PROVIDER_NAME);
+            registry.refresh_tick(&cancel).await;
+            let entry = registry.get_usage(None).await.remove(0);
+            assert_eq!(entry.usage.is_some(), kept, "{team}: {entry:?}");
+            assert_eq!(entry.account.as_deref(), Some("fixtureUser"), "{team}");
+        }
     }
 
     /// The two credentials never reach each other's host.

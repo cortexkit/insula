@@ -852,7 +852,9 @@ Notes on single rows:
 
 - `credential_unusable` is also what a vault credential reports once the vault
   has marked it as needing re-authentication; this module does not refresh
-  OAuth tokens itself.
+  OAuth tokens itself. An entry with neither `account` nor `credentialRef` can
+  also mean that several stored keys can't be told apart
+  ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)).
 - `local_source_unavailable` exists so that `credential_absent` keeps one
   meaning. A provider that reads a running application would otherwise appear
   and disappear as someone opens and closes it, while `credential_absent` is a
@@ -3005,8 +3007,9 @@ and local mock servers, not a live account.
 not the account behind it, so never join it to `account` or to the vault's
 account id. It exists for entries with no `account`: a bare API key carries no
 identity, so a consumer keeping per-lane history keys such an entry by
-`(provider, credentialRef)`, and a second key for the same provider shows up as
-a second lane instead of merging into the first. On an account read through two
+`(provider, credentialRef)`. Several keys of one family that name no owner don't
+become several lanes: none of them is read
+([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)). On an account read through two
 lanes, it names the lane whose reading won. The label was chosen when the
 credential was stored and can read like a nickname, so a redacting renderer
 hides it.
@@ -3223,8 +3226,24 @@ unlabelled row. Such providers are listed in `withoutHandles`. **Retain, do not
 prune**: the accounts are not gone, and a provider that emitted nothing cannot
 be named in `completeProviders`.
 
+**Several stored keys that can't be told apart are not an empty vault.** Most API
+keys and web sessions don't say whose they are, so with two of one family insula
+reads neither, and no local or environment key steps in. While that lasts, the
+provider is not named in `completeProviders`, health counts it as `degraded`, and
+one entry says why: `credential_unusable`, no `account`, no `credentialRef`, and
+an `error` that asks to keep one of them. **Retain, do not prune** here too.
+Readings of a provider's other families stay beside it. A reading without an
+`account` takes the entry's place, because a provider has at most one unlabelled
+entry. As soon as one key is left, it is read at once. A provider is only affected
+where the refused family would be read: two `cookie:opencode.ai` sessions stop
+`opencode`, but not an `opencodego` that has a key.
+
 **Proven by:** `an_error_before_any_install_preserves_an_existing_vault_slot`,
-`known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`.
+`known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`,
+`a_second_stored_key_is_a_conflict_and_not_an_empty_vault`,
+`a_conflict_leaves_the_providers_other_family_readable`,
+`a_conflict_is_noted_only_where_the_provider_cannot_tell`,
+`two_sessions_stop_the_cli_login_but_not_the_environment_key`.
 
 <a id="completeproviders-is-how-an-account-may-be-removed"></a>
 
@@ -3240,6 +3259,7 @@ including removing accounts the entries do not name. A provider is named only
 when all of these hold:
 
 - its latest handle enumeration succeeded;
+- none of its stored keys was refused because they can't be told apart;
 - every handle resolved an account identity;
 - no account was withheld or still pending;
 - the accounts emitted equal that inventory as a set (two credentials resolving
@@ -3378,7 +3398,9 @@ a goodwill grant, a plan change and an upstream correction look the same.
 
 These do not count as drops:
 
-- a decrease across an account change (two accounts are not one series);
+- a decrease across an account change (two accounts are not one series), or
+  across a change of the team whose allowance is read (`vercel-budget`, and
+  `muse` readings from a dev.meta.ai team);
 - a lower figure in a slot that now holds another allowance, shown by another
   `modelScope` (a `doubao` slot when a Coding Plan starts or ends) or by a
   `windowMinutes` of another kind (a week in place of a month, for `cursor`; months
@@ -3410,7 +3432,9 @@ because two identity-less credentials cannot be shown to be one account.
 `the_same_decrease_across_a_gap_is_not_observed_continuously`,
 `a_suspend_shaped_clock_disagreement_is_not_observed_continuously`,
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
-`a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
+`a_changed_account_is_never_a_drop`,
+`a_change_of_team_is_no_drop_and_keeps_no_figure_of_the_other_team`,
+`ordinary_consumption_is_not_a_drop`,
 `a_plan_that_starts_or_ends_is_not_a_quota_drop`,
 `a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
@@ -3706,8 +3730,8 @@ A cookie-backed provider reads its web session only from the vault. Cerebellum
 captures a login in a throwaway browser and deposits it as
 `cookie:<domain>:<account>` (or a bare `cookie:<domain>`). Without a deposit the
 cookie lane is unconfigured. A cookie usage lane without in-band account identity
-takes **one** deposit; a second deposit for the same domain is refused when the
-listing is installed. `claude-console` is the exception: each session resolves an
+takes **one** deposit; with a second one for the same domain, neither is read
+([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)). `claude-console` is the exception: each session resolves an
 organization UUID, so several deposits can serve distinct organizations. Two
 deposits resolving the same organization produce one row. Account-suffixed
 deposits take precedence over a bare deposit.
@@ -3865,7 +3889,10 @@ Muse's `POST https://api.meta.ai/muse-code/key` omits `subs_usage` while the
 5-hour window is idle, even when weekly usage is nonzero. A remembered full
 reading for the mint response's `user_email` wins: 5h becomes 0% without a reset,
 and the weekly figure stays unchanged until its reset passes (then 0% without
-a known next reset). This memory is per process, not durable.
+a known next reset). This memory is per process, not durable. It counts only
+while polls follow each other: an idle answer says that the 5-hour window is idle
+now, not that nothing was used since. After more than 10 minutes without an
+answered poll, for example a sleep, the reading is no longer remembered.
 
 Without a remembered reading, a deposited dev.meta.ai session can supply the
 quota of the team that holds the login's subscription. With no team configured,
@@ -3879,7 +3906,10 @@ explicitly, set the optional string `muse.team_id` in the quota config, for
 example `{"muse":{"team_id":"424242424242"}}`; it reloads live on the same
 schedule as `codex.auto_use_resets`, and then only that team is read. A web
 reading that serves is remembered like a full one, so later idle answers cost
-no further requests.
+no further requests. It is remembered for that choice of team: when
+`muse.team_id` or the login's plan changes, the next idle answer reads the web
+again. If the newly chosen team can't be verified, the figures of the team before
+are withheld too.
 
 The web lane follows CodexBar v0.79.0:
 
@@ -3921,7 +3951,10 @@ rows of their own.
 `email_mismatch_withholds_web_reading`, `tier_mismatch_withholds_web_reading`,
 `remembered_reading_wins_without_any_web_requests`,
 `web_never_receives_device_token`, `mint_never_receives_cookie`,
-`team_selection_reloads_on_the_existing_provider` (`muse/web_tests.rs`).
+`team_selection_reloads_on_the_existing_provider`,
+`another_team_is_read_anew_and_only_once`,
+`an_unverified_team_shows_no_figures_of_the_team_before`,
+`a_pause_between_polls_ends_the_remembered_week` (`muse/web_tests.rs`).
 
 **Anthropic five-hour windows reset at a boundary; they do not slide.** Polling
 one account repeatedly within an active window shows its `resetsAt` constant
