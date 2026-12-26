@@ -3485,7 +3485,7 @@ Module health comes from `health.check`, not from the array:
 | Status | When |
 |---|---|
 | `failing` | the slot store is poisoned (a serving or refresher task panicked while holding it) |
-| `degraded` | `refresherStalled` or `fetchBlackout` is true, or `vaultEnumerationFailure` is `principal is not granted` (the vault gives insula no permission) |
+| `degraded` | `refresherStalled` or `fetchBlackout` is true, or `vaultEnumerationFailure` is `principal is not granted` (the vault gives insula no permission) or `the vault is locked`, or the vault has given no usable answer for more than a minute since insula started (`vaultHandleState` stays `awaiting`) |
 | `ok` | otherwise |
 
 Per-provider failures never change the module status: most providers lack
@@ -3626,7 +3626,7 @@ not happened, never zero.
 | `usageWatchNoticesDropped` | number | oldest notices evicted from full per-watch queues since process start; sequence gaps tell each reader to reload |
 | `vaultHandleState` | string or null | `no_vault`, `awaiting`, `answered`, or null without a vault loader |
 | `scopedCredentialIds` | array | vault credential ids in the installed listing |
-| `vaultEnumerationFailure` | string or null | the latest vault listing failure |
+| `vaultEnumerationFailure` | string or null | the latest vault listing failure; `the vault is locked` while the vault waits for its password |
 | `retainedVaultSnapshotAgeSecs` | number or null | age of the retained listing; null when none was ever installed |
 | `vaultMappingWarning` | string or null | a warning from mapping the listing to providers |
 | `vaultConnectionsEstablished` | number | vault connections opened |

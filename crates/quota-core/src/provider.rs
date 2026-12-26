@@ -325,6 +325,9 @@ impl FetchAttempt {
             VaultGetError::Unreachable => {
                 FetchError::Upstream("credential vault did not answer".to_string())
             }
+            VaultGetError::Locked => FetchError::Upstream(
+                "Run `ck auth unlock`. The Credential Vault is locked.".to_string(),
+            ),
             // A record exists for this handle in both cases -- it was minted
             // deliberately -- so neither is an absent credential. One needs a
             // login, the other cannot be served at all. The case where NO
@@ -1166,6 +1169,7 @@ mod tests {
         let all = [
             VaultGetError::Transient,
             VaultGetError::Unreachable,
+            VaultGetError::Locked,
             VaultGetError::AuthRequired,
             VaultGetError::Permanent,
             VaultGetError::NotFound,
@@ -1181,6 +1185,7 @@ mod tests {
             match case {
                 VaultGetError::Transient
                 | VaultGetError::Unreachable
+                | VaultGetError::Locked
                 | VaultGetError::AuthRequired
                 | VaultGetError::Permanent
                 | VaultGetError::NotFound

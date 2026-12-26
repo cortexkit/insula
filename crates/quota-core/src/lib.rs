@@ -2003,6 +2003,9 @@ impl Registry {
                 // A vault that has granted this module nothing. Every start of a
                 // new installation begins so, until the daemon recognises it.
                 Some(Err(VaultGetError::NotFound)) => loader.note_refusal(turn_start),
+                Some(Err(VaultGetError::Locked)) => {
+                    loader.retain_after_failure(vault_handles::VAULT_LOCKED)
+                }
                 // Anything else, `module_warming` included, says nothing about
                 // what the vault holds. Keep what is installed, and keep waiting
                 // if nothing is.
@@ -2917,6 +2920,10 @@ impl Registry {
                 .vault_handle_loader
                 .as_ref()
                 .map(|loader| loader.handle_state()),
+            vault_silent: self
+                .vault_handle_loader
+                .as_ref()
+                .is_some_and(|loader| loader.silent_since_start(now)),
             scoped_credential_ids: self
                 .vault_handle_loader
                 .as_ref()

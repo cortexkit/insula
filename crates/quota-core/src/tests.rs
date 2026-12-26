@@ -11888,6 +11888,41 @@ async fn a_cold_start_whose_first_list_fails_publishes_no_local_fallback() {
     );
 }
 
+/// A vault that waits for its password, or never comes up, leaves every account
+/// away. Health says so until the vault has answered.
+#[tokio::test(start_paused = true)]
+async fn health_tells_a_locked_vault_from_a_silent_one_until_it_answers() {
+    let source = Arc::new(ScriptedScopedSource::new(vec![
+        Err(VaultGetError::Transient),
+        Err(VaultGetError::Locked),
+        Err(VaultGetError::Transient),
+        Ok(scoped_snapshot(
+            1,
+            vec![scoped_row("oauth:anthropic", "oauth", 1, "active")],
+        )),
+    ]));
+    let registry = vault_or_local_registry(source);
+    let told = || {
+        let health = registry.health();
+        (
+            health.vault_locked(),
+            health.vault_silent,
+            health.is_degraded(),
+        )
+    };
+
+    tick(&registry).await;
+    assert_eq!(told(), (false, false, false), "still starting");
+    tick(&registry).await;
+    assert_eq!(told(), (true, false, true));
+    assert!(registry.get_usage(None).await.is_empty());
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tick(&registry).await;
+    assert_eq!(told(), (false, true, true));
+    tick(&registry).await;
+    assert_eq!(told(), (false, false, false));
+}
+
 /// What a scripted vault provider's upstream answers on the next fetch.
 const SITE_SERVES: u8 = 0;
 const SITE_REJECTS: u8 = 1;
