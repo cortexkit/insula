@@ -11,6 +11,21 @@
 
 use crate::model::Amount;
 
+/// Restate both amounts at the larger exponent so callers can compare them
+/// without rounding. An overflow leaves the pair unknown.
+pub(crate) fn common_exponent(a: Amount, b: Amount) -> Option<(Amount, Amount)> {
+    let exponent = a.exponent.max(b.exponent);
+    let rescale = |amount: Amount| -> Option<Amount> {
+        let factor = 10i64.checked_pow(u32::from(exponent - amount.exponent))?;
+        Some(Amount {
+            minor: amount.minor.checked_mul(factor)?,
+            exponent,
+            unit: amount.unit,
+        })
+    };
+    Some((rescale(a)?, rescale(b)?))
+}
+
 /// Parse a decimal string into integer minor units.
 ///
 /// The provider's own precision is preserved rather than normalised: `"110.00"`
@@ -78,6 +93,21 @@ pub fn parse_amount(raw: &str, unit: &str) -> Option<Amount> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_common_exponent_preserves_minor_units_without_overflow() {
+        let whole = parse_amount("90", "credit").unwrap();
+        let decimal = parse_amount("12.34", "credit").unwrap();
+        let (whole, same_decimal) = common_exponent(whole, decimal.clone()).unwrap();
+        assert_eq!(
+            (whole.minor, whole.exponent, whole.unit.as_str()),
+            (9000, 2, "credit")
+        );
+        assert_eq!(same_decimal, decimal);
+
+        let large = parse_amount("9223372036854775807", "credit").unwrap();
+        assert!(common_exponent(large, decimal).is_none());
+    }
 
     /// Amounts keep the precision the provider stated, in integer minor units.
     #[test]

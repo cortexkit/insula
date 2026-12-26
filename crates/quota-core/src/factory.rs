@@ -173,8 +173,7 @@ enum ResetState {
     Live(String),
     /// `windowEnd` parsed cleanly and lies in the past: the window really rolled.
     Expired,
-    /// Reset metadata is present but unresolvable (unparseable `windowEnd`, or a
-    /// non-finite/negative `secondsRemaining`). We cannot tell whether it expired.
+    /// Reset metadata is present but unresolvable. We cannot tell whether it expired.
     Unresolvable,
     /// No reset metadata at all. A legitimate provider answer: emit the window
     /// from the percent alone (ratified in db7a205 — percent is load-bearing,
@@ -186,11 +185,13 @@ enum ResetState {
 /// `secondsRemaining` first, then `windowEnd`, and a `windowEnd` counts only
 /// while it is still in the future (`FactoryStatusProbe.swift:260-268`).
 fn reset_state_for_window(window: &FactoryBillingWindow, now: DateTime<Utc>) -> ResetState {
-    if let Some(secs) = window.seconds_remaining {
-        if secs.is_finite() && secs > 0.0 {
-            let reset = now + chrono::Duration::milliseconds((secs * 1000.0).round() as i64);
-            return ResetState::Live(format_reset(reset));
-        }
+    let countdown_reset = window
+        .seconds_remaining
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .and_then(|secs| chrono::Duration::try_milliseconds((secs * 1000.0).round() as i64))
+        .and_then(|delta| now.checked_add_signed(delta));
+    if let Some(reset) = countdown_reset {
+        return ResetState::Live(format_reset(reset));
     }
     let Some(ref end) = window.window_end else {
         // No windowEnd. Either secondsRemaining was absent entirely (no reset
@@ -346,7 +347,12 @@ pub fn normalize_billing_limits(value: &Value, now: DateTime<Utc>) -> Result<Usa
         )
     });
 
-    if primary.is_none() && secondary.is_none() && tertiary.is_none() {
+    let extra_rate_windows = core_extra_windows(limits, now);
+    if primary.is_none()
+        && secondary.is_none()
+        && tertiary.is_none()
+        && extra_rate_windows.is_none()
+    {
         return Err(FetchError::Decode(
             "factory: no usable usage windows".to_string(),
         ));
@@ -357,7 +363,7 @@ pub fn normalize_billing_limits(value: &Value, now: DateTime<Utc>) -> Result<Usa
         primary,
         secondary,
         tertiary,
-        extra_rate_windows: core_extra_windows(limits, now),
+        extra_rate_windows,
     })
 }
 
@@ -603,15 +609,50 @@ mod tests {
 
     #[test]
     fn unusable_seconds_remaining_keeps_the_reported_percent() {
-        // Present-but-unusable reset metadata is Unresolvable, not expiry.
-        let value: Value = serde_json::from_str(
-            r#"{"limits":{"standard":{"fiveHour":{"usedPercent":88.0,"secondsRemaining":-5.0}}}}"#,
-        )
-        .unwrap();
+        for seconds in [-5.0, 10_000_000_000_000.0] {
+            let value = serde_json::json!({"limits":{"standard":{"fiveHour":{
+                "usedPercent": 88.0, "secondsRemaining": seconds
+            }}}});
+            let usage = normalize_billing_limits(&value, fixed_now()).unwrap();
+            let primary = usage.primary.unwrap();
+            assert_eq!(primary.used_percent, 88.0);
+            assert_eq!(primary.resets_at, None);
+        }
+    }
+
+    #[test]
+    fn out_of_range_countdown_falls_back_to_window_end() {
+        let value = serde_json::json!({"limits":{"standard":{"fiveHour":{
+            "usedPercent": 88.0, "secondsRemaining": 10_000_000_000_000.0,
+            "windowEnd": "2026-06-30T00:00:00Z"
+        }}}});
         let usage = normalize_billing_limits(&value, fixed_now()).unwrap();
         let primary = usage.primary.unwrap();
         assert_eq!(primary.used_percent, 88.0);
-        assert_eq!(primary.resets_at, None);
+        assert_eq!(primary.resets_at.as_deref(), Some("2026-06-30T00:00:00Z"));
+    }
+
+    #[test]
+    fn empty_standard_keeps_core_as_named_extras() {
+        let core = serde_json::json!({"fiveHour": {"usedPercent": 100}});
+        let with_standard = serde_json::json!({"limits": {"standard": {}, "core": core}});
+        let usage = normalize_billing_limits(&with_standard, fixed_now()).unwrap();
+        assert!(usage.primary.is_none() && usage.secondary.is_none() && usage.tertiary.is_none());
+        let extras = usage.extra_rate_windows.unwrap();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].id.as_deref(), Some("factory-core-5h"));
+        assert_eq!(extras[0].window.as_ref().unwrap().used_percent, 100.0);
+
+        let core_only = serde_json::json!({"limits": {"core": core}});
+        let usage = normalize_billing_limits(&core_only, fixed_now()).unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 100.0);
+        assert!(usage.extra_rate_windows.is_none());
+
+        let no_windows = serde_json::json!({"limits": {"standard": {}, "core": {}}});
+        assert!(matches!(
+            normalize_billing_limits(&no_windows, fixed_now()),
+            Err(FetchError::Decode(_)),
+        ));
     }
 
     #[test]

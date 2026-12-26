@@ -58,7 +58,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 struct Sub2ApiUsageResponse {
     #[serde(rename = "isValid")]
     is_valid: Option<bool>,
-    #[serde(rename = "rate_limits")]
     rate_limits: Option<Vec<RateLimitResponse>>,
 }
 
@@ -68,7 +67,6 @@ struct RateLimitResponse {
     limit: f64,
     used: f64,
     remaining: f64,
-    #[serde(rename = "reset_at")]
     reset_at: Option<String>,
 }
 

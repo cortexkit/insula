@@ -48,11 +48,8 @@ struct SubscriptionEnvelope {
 #[derive(Debug, Deserialize)]
 struct DataPayload {
     plan: Plan,
-    #[serde(rename = "account_status")]
     account_status: String,
-    #[serde(rename = "quota_5_hour")]
     quota_5_hour: Quota,
-    #[serde(rename = "quota_7_day")]
     quota_7_day: Quota,
 }
 
@@ -60,22 +57,16 @@ struct DataPayload {
 #[allow(dead_code)]
 struct Plan {
     tier: String,
-    #[serde(rename = "expires_at")]
     expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct Quota {
-    #[serde(rename = "usage_percentage")]
     usage_percentage: f64,
-    #[serde(rename = "resets_at")]
     resets_at: Option<String>,
-    #[serde(rename = "max_flows")]
     max_flows: f64,
-    #[serde(rename = "used_flows")]
     used_flows: f64,
-    #[serde(rename = "remaining_flows")]
     remaining_flows: f64,
 }
 
@@ -128,11 +119,6 @@ fn login_method(plan_tier: &str, account_status: &str) -> Option<String> {
             None => Some(status_cap),
         }
     }
-}
-
-pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
-    let (usage, _) = normalize_usage_envelope(body)?;
-    Ok(usage)
 }
 
 pub fn normalize_usage_envelope(body: &[u8]) -> Result<(Usage, Option<AccountInfo>), FetchError> {

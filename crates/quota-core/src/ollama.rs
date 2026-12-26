@@ -129,19 +129,8 @@ fn label_text_node_range(html: &str, label: &str) -> Option<std::ops::Range<usiz
     })
 }
 
-/// Slice from just after `label` to the next other-label, or to the end of the
-/// page when no other label follows.
-///
-/// NO BYTE CAP. There was one, and it silently dropped a real reset -- see
-/// `MAX_RESET_HORIZON_MINUTES` for the measurement. The next label is a true
-/// boundary; a byte distance only approximates one, and the approximation fails
-/// exactly when a section grows.
-///
-/// `floor_char_boundary` is retained though both bounds are now always on a
-/// character boundary (a label match and the string end both are). It costs
-/// nothing and it is the guard that would matter if a byte bound ever came back --
-/// slicing mid-character panics, and a panicking fetch is classified non-transient,
-/// so a working provider would read as absent rather than degraded.
+/// A block ends at the next label or the end of the page, both on character
+/// boundaries. A byte cap can cut off the quota's reset time when a section grows.
 fn block_after<'a>(html: &'a str, label: &str) -> Option<&'a str> {
     let start = label_text_node_range(html, label)?.end;
     let tail = &html[start..];
@@ -151,7 +140,7 @@ fn block_after<'a>(html: &'a str, label: &str) -> Option<&'a str> {
         .filter_map(|l| label_text_node_range(tail, l).map(|range| range.start))
         .min()
         .unwrap_or(tail.len());
-    Some(&tail[..crate::text::floor_char_boundary(tail, end)])
+    Some(&tail[..end])
 }
 
 /// Parse `N% used` (preferred), else `$X of $Y used`, else `width: N%` from a

@@ -468,20 +468,6 @@ impl GrokProvider {
         }
     }
 
-    fn report_auth_failure(
-        &self,
-        handle: &CredentialHandle,
-        record_version: u64,
-        error: &FetchError,
-    ) {
-        crate::credential_source::report_vault_auth_failure(
-            self.credential_source.as_ref(),
-            handle,
-            record_version,
-            error,
-        );
-    }
-
     async fn fetch_local_bearer(&self, bearer: &str) -> FetchAttempt {
         let result = usage_request(&self.usage_url, bearer)
             .send(&self.http)
@@ -536,7 +522,12 @@ impl GrokProvider {
             .map(|response| response.body)
             .and_then(|body| normalize_usage(&body));
         if let Err(error) = &result {
-            self.report_auth_failure(handle, record_version, error);
+            crate::credential_source::report_vault_auth_failure(
+                self.credential_source.as_ref(),
+                handle,
+                record_version,
+                error,
+            );
         }
         match result {
             Ok(usage) => {
@@ -657,13 +648,11 @@ impl UsageProvider for GrokProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
+    use crate::credential_source::testkit::{self, fixed_read as source};
     use crate::credential_source::{VaultCredential, VaultGetError};
     use crate::provider::CredentialResolution;
     use crate::refresh::{next_slot_after_attempt, Incarnation, ProviderSlot};
-
-    type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
 
     #[test]
     fn vault_usage_defaults_to_the_grok_origin() {
@@ -676,59 +665,10 @@ mod tests {
         assert_eq!(url.origin().ascii_serialization(), "https://grok.com");
     }
 
-    struct MockCredentialSource {
-        get_result: Result<VaultCredential, VaultGetError>,
-        reports: Reports,
-    }
-
-    #[async_trait]
-    impl CredentialSource for MockCredentialSource {
-        async fn get_scoped(
-            &self,
-            _credential_id: &str,
-            min_ttl_ms: u64,
-        ) -> Result<VaultCredential, VaultGetError> {
-            assert_eq!(min_ttl_ms, 120_000);
-            self.get_result.clone()
-        }
-
-        async fn report_auth_failure_scoped(
-            &self,
-            _credential_id: &str,
-            provider_status: u16,
-            record_version: u64,
-        ) {
-            self.reports
-                .lock()
-                .unwrap()
-                .push((provider_status, record_version));
-        }
-    }
-
-    fn source(
-        get_result: Result<VaultCredential, VaultGetError>,
-    ) -> (Arc<dyn CredentialSource>, Reports) {
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        (
-            Arc::new(MockCredentialSource {
-                get_result,
-                reports: Arc::clone(&reports),
-            }),
-            reports,
-        )
-    }
-
     fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
-        VaultCredential {
-            person_id: None,
-            payload: payload.to_vec(),
-            expires_at_ms: None,
-            record_version,
-            account_id: Some("   ".to_string()),
-            email: None,
-            org_name: None,
-            project_id: None,
-        }
+        let mut credential = testkit::credential(payload, record_version);
+        credential.account_id = Some("   ".to_string());
+        credential
     }
 
     fn test_provider(source: Arc<dyn CredentialSource>, usage_url: String) -> GrokProvider {

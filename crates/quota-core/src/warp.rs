@@ -111,7 +111,7 @@ fn graph_ql_error_summary(errors: &[Value]) -> String {
     }
     if summary.len() > MAX_GRAPHQL_ERROR_SUMMARY_BYTES {
         let budget = MAX_GRAPHQL_ERROR_SUMMARY_BYTES.saturating_sub('…'.len_utf8());
-        let end = crate::text::floor_char_boundary(&summary, budget);
+        let end = summary.floor_char_boundary(budget);
         summary.truncate(end);
         summary.push('…');
     }

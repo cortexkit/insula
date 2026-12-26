@@ -177,20 +177,6 @@ impl DeepSeekProvider {
         }
     }
 
-    fn report_auth_failure(
-        &self,
-        handle: &CredentialHandle,
-        record_version: u64,
-        error: &FetchError,
-    ) {
-        crate::credential_source::report_vault_auth_failure(
-            self.credential_source.as_ref(),
-            handle,
-            record_version,
-            error,
-        );
-    }
-
     /// The API key, from the environment or the shared auth store.
     ///
     /// Both are checked because a host may have either: the environment is the
@@ -270,7 +256,12 @@ impl DeepSeekProvider {
                 Ok(pools)
             });
         if let Err(error) = &result {
-            self.report_auth_failure(handle, record_version, error);
+            crate::credential_source::report_vault_auth_failure(
+                self.credential_source.as_ref(),
+                handle,
+                record_version,
+                error,
+            );
         }
         match result {
             Ok(pools) => {
@@ -342,6 +333,8 @@ impl UsageProvider for DeepSeekProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credential_source::testkit::{credential, fixed_read as source};
+    use crate::credential_source::VaultGetError;
     use crate::model::Amount;
 
     /// Live-shape fixture from the published documentation, values as sent.
@@ -474,67 +467,6 @@ mod tests {
             normalize_pools(b"not json"),
             Err(FetchError::Decode(message)) if message.starts_with("deepseek: ")
         ));
-    }
-
-    use std::sync::Mutex;
-
-    use crate::credential_source::{VaultCredential, VaultGetError};
-
-    type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
-
-    struct MockCredentialSource {
-        get_result: Result<VaultCredential, VaultGetError>,
-        reports: Reports,
-    }
-
-    #[async_trait]
-    impl CredentialSource for MockCredentialSource {
-        async fn get_scoped(
-            &self,
-            _credential_id: &str,
-            min_ttl_ms: u64,
-        ) -> Result<VaultCredential, VaultGetError> {
-            assert_eq!(min_ttl_ms, 120_000);
-            self.get_result.clone()
-        }
-
-        async fn report_auth_failure_scoped(
-            &self,
-            _credential_id: &str,
-            provider_status: u16,
-            record_version: u64,
-        ) {
-            self.reports
-                .lock()
-                .unwrap()
-                .push((provider_status, record_version));
-        }
-    }
-
-    fn source(
-        get_result: Result<VaultCredential, VaultGetError>,
-    ) -> (Arc<dyn CredentialSource>, Reports) {
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        (
-            Arc::new(MockCredentialSource {
-                get_result,
-                reports: Arc::clone(&reports),
-            }),
-            reports,
-        )
-    }
-
-    fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
-        VaultCredential {
-            person_id: None,
-            payload: payload.to_vec(),
-            expires_at_ms: None,
-            record_version,
-            account_id: None,
-            email: None,
-            org_name: None,
-            project_id: None,
-        }
     }
 
     #[test]

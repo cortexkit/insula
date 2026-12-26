@@ -60,6 +60,7 @@ use crate::codex_resets::{
 use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
 use crate::model::{Amount, Pool, PoolBasis, PoolFunding};
+use crate::money::common_exponent;
 use crate::provider::AccountObservation;
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::vault_handles::VaultHandleLoader;
@@ -644,27 +645,6 @@ fn unstated_individual_limit_pool() -> Pool {
         expires_at: None,
         unlimited: None,
     }
-}
-
-/// Restate two amounts at the larger of their two exponents.
-///
-/// The limit and remainder arrive as independent decimal strings ("1000" beside
-/// "749.5"), so each parses at its own precision. Left like that the pool states
-/// its remaining and total in different terms, and nothing downstream can
-/// compare them: the wire rules report the mismatch rather than convert. Scaling
-/// up by a power of ten is exact, so no precision is lost; an overflow drops
-/// the pool instead of publishing a wrong figure.
-fn common_exponent(a: Amount, b: Amount) -> Option<(Amount, Amount)> {
-    let exponent = a.exponent.max(b.exponent);
-    let rescale = |amount: Amount| -> Option<Amount> {
-        let factor = 10i64.checked_pow(u32::from(exponent - amount.exponent))?;
-        Some(Amount {
-            minor: amount.minor.checked_mul(factor)?,
-            exponent,
-            unit: amount.unit,
-        })
-    };
-    Some((rescale(a)?, rescale(b)?))
 }
 
 /// Codex states no currency on this balance, and the account's billing currency

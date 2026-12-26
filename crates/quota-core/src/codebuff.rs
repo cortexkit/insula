@@ -117,7 +117,7 @@ fn resolve_token() -> Result<Option<String>, FetchError> {
 fn flex_f64(v: &serde_json::Value) -> Option<f64> {
     match v {
         serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     }
 }
@@ -134,8 +134,7 @@ fn field_str(obj: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 /// Credits window from `/api/v1/usage` (CodexBar `resolvedTotal`/`resolvedUsed`).
-/// Emits a window when a real total is available; `next_quota_reset` is optional and
-/// is never fabricated.
+/// Requires a readable total and a used or remaining amount. The reset is optional.
 fn credits_window(usage: &serde_json::Value) -> Option<RateWindow> {
     let used = field_f64(usage, &["usage", "used"]);
     let total = field_f64(usage, &["quota", "limit"]);
@@ -147,9 +146,7 @@ fn credits_window(usage: &serde_json::Value) -> Option<RateWindow> {
             _ => None,
         })
         .filter(|t| *t > 0.0)?;
-    let used = used
-        .or_else(|| remaining.map(|r| (total - r).max(0.0)))
-        .unwrap_or(0.0);
+    let used = used.or_else(|| remaining.map(|r| (total - r).max(0.0)))?;
 
     let resets_at = field_str(usage, "next_quota_reset");
     Some(RateWindow {
@@ -170,9 +167,7 @@ fn credits_window(usage: &serde_json::Value) -> Option<RateWindow> {
 fn weekly_window(subscription: &serde_json::Value) -> Option<RateWindow> {
     let rate = subscription.get("rateLimit")?;
     let limit = field_f64(rate, &["weeklyLimit", "limit"]).filter(|l| *l > 0.0)?;
-    let used = field_f64(rate, &["weeklyUsed", "used"])
-        .unwrap_or(0.0)
-        .max(0.0);
+    let used = field_f64(rate, &["weeklyUsed", "used"])?.max(0.0);
     let resets_at = field_str(rate, "weeklyResetsAt");
     Some(RateWindow {
         window_kind: ["weeklyLimit", "weeklyUsed", "weeklyResetsAt"]
@@ -303,6 +298,30 @@ mod tests {
             br#"{ "used": "20", "remaining": "80", "next_quota_reset": "2026-07-01T00:00:00Z" }"#;
         let result = normalize_usage(usage, None).unwrap();
         assert_eq!(result.primary.unwrap().used_percent, 20.0);
+    }
+
+    #[test]
+    fn limits_without_readable_usage_do_not_emit_windows() {
+        let weekly_zero = br#"{"rateLimit":{"weeklyLimit":100,"weeklyUsed":0}}"#;
+        for body in [
+            br#"{"quota":100}"#.as_slice(),
+            br#"{"quota":100,"used":"unknown"}"#,
+            br#"{"quota":100,"used":"NaN"}"#,
+        ] {
+            let usage = normalize_usage(body, Some(weekly_zero)).unwrap();
+            assert!(usage.primary.is_none());
+            assert_eq!(usage.secondary.unwrap().used_percent, 0.0);
+        }
+
+        let weekly_limit_only = br#"{"rateLimit":{"weeklyLimit":100}}"#;
+        for (body, expected) in [
+            (br#"{"quota":100,"usage":0}"#.as_slice(), 0.0),
+            (br#"{"quota":100,"remaining":75}"#, 25.0),
+        ] {
+            let usage = normalize_usage(body, Some(weekly_limit_only)).unwrap();
+            assert_eq!(usage.primary.unwrap().used_percent, expected);
+            assert!(usage.secondary.is_none());
+        }
     }
 
     #[test]

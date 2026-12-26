@@ -625,20 +625,6 @@ impl SyntheticProvider {
         })
     }
 
-    fn report_auth_failure(
-        &self,
-        handle: &CredentialHandle,
-        record_version: u64,
-        error: &FetchError,
-    ) {
-        crate::credential_source::report_vault_auth_failure(
-            self.credential_source.as_ref(),
-            handle,
-            record_version,
-            error,
-        );
-    }
-
     async fn fetch_with_key(&self, key: &str) -> Result<ProviderUsage, FetchError> {
         let body = JsonRequest::get(self.base())
             .bearer(key)
@@ -684,7 +670,12 @@ impl SyntheticProvider {
             .and_then(|body| normalize_usage(&body))
             .map(|usage| ProviderUsage::healthy(PROVIDER_NAME, None, "vault", usage));
         if let Err(error) = &result {
-            self.report_auth_failure(handle, record_version, error);
+            crate::credential_source::report_vault_auth_failure(
+                self.credential_source.as_ref(),
+                handle,
+                record_version,
+                error,
+            );
         }
         match result {
             Ok(entry) => FetchAttempt::from_provider_usage(Ok(entry)),

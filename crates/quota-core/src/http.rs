@@ -12,12 +12,28 @@
 //! bytes makes those normalizers unit-testable against recorded real payloads
 //! without going through this module.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
+
+use tokio::time::Instant;
 
 use crate::provider::FetchError;
 use crate::LOG_TAG;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound the full enrichment sequence so the fetch can still publish the usage it already read.
+pub(crate) async fn optional_within_fetch<T>(
+    started: Instant,
+    task: impl Future<Output = T>,
+) -> Option<T> {
+    let now = Instant::now();
+    let publish_by = started + (crate::refresh::FETCH_DEADLINE - Duration::from_secs(1));
+    if now >= publish_by {
+        return None;
+    }
+    let deadline = publish_by.min(now + Duration::from_secs(5));
+    tokio::time::timeout_at(deadline, task).await.ok()
+}
 
 /// Safety bound, not a limit tuned to observed provider payloads. A 32 MiB quota
 /// response is already implausibly large, so this leaves generous compatibility

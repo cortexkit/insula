@@ -64,12 +64,14 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
@@ -1047,6 +1049,7 @@ impl QwenCloudProvider {
         source: &str,
         handle_id: &str,
         urls: FetchUrls<'_>,
+        started: Instant,
     ) -> Result<ProviderUsage, FetchError> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1103,13 +1106,10 @@ impl QwenCloudProvider {
             .await?;
 
         let usage = normalize_usage(&body)?;
-        let mut enriched = usage;
-
-        // Best-effort enrichment: fetch quota-config + subscription to derive
-        // absolute counts. If either call fails the windows stay without counts
-        // (the percentage is still honest).
-        let config_body = self
-            .send_personal(
+        let usage = personal_usage_with_counts(
+            usage,
+            started,
+            self.send_personal(
                 JsonRequest::post_form(
                     config_url,
                     &[
@@ -1125,10 +1125,8 @@ impl QwenCloudProvider {
                 .header(Header::new("User-Agent", BROWSER_USER_AGENT))
                 .header(Header::new("Origin", "https://home.qwencloud.com"))
                 .header(Header::new("Referer", plan_url)),
-            )
-            .await;
-        let sub_body = self
-            .send_personal(
+            ),
+            self.send_personal(
                 JsonRequest::post_form(
                     subscription_url,
                     &[
@@ -1144,18 +1142,11 @@ impl QwenCloudProvider {
                 .header(Header::new("User-Agent", BROWSER_USER_AGENT))
                 .header(Header::new("Origin", "https://home.qwencloud.com"))
                 .header(Header::new("Referer", plan_url)),
-            )
-            .await;
-        if let (Ok(config_bytes), Ok(sub_bytes)) = (config_body, sub_body) {
-            enrich_with_counts(&mut enriched, &config_bytes, &sub_bytes);
-        }
+            ),
+        )
+        .await;
 
-        Ok(ProviderUsage::healthy(
-            PROVIDER_NAME,
-            None,
-            source,
-            enriched,
-        ))
+        Ok(ProviderUsage::healthy(PROVIDER_NAME, None, source, usage))
     }
 
     fn settle_team_skip(&self, handle_id: &str, reason: Option<&str>) {
@@ -1186,6 +1177,25 @@ impl QwenCloudProvider {
     }
 }
 
+async fn personal_usage_with_counts(
+    mut usage: Usage,
+    started: Instant,
+    quota_config: impl Future<Output = Result<Vec<u8>, FetchError>>,
+    subscription: impl Future<Output = Result<Vec<u8>, FetchError>>,
+) -> Usage {
+    // Both responses are needed for counts, but neither is needed for percentages.
+    let counts = crate::http::optional_within_fetch(started, async {
+        let config = quota_config.await?;
+        let subscription = subscription.await?;
+        Ok::<_, FetchError>((config, subscription))
+    })
+    .await;
+    if let Some(Ok((config, subscription))) = counts {
+        enrich_with_counts(&mut usage, &config, &subscription);
+    }
+    usage
+}
+
 #[async_trait]
 impl UsageProvider for QwenCloudProvider {
     fn name(&self) -> &str {
@@ -1201,6 +1211,7 @@ impl UsageProvider for QwenCloudProvider {
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let started = Instant::now();
         let result: Result<ProviderUsage, FetchError> = async {
             let (jar, source) = self.vault.jar_for(handle).await?;
             if !jar.has_cookie_named(|name| name == "login_qwencloud_ticket") {
@@ -1222,6 +1233,7 @@ impl UsageProvider for QwenCloudProvider {
                         SUBSCRIPTION_URL,
                     ],
                 },
+                started,
             )
             .await
         }
@@ -1631,6 +1643,7 @@ mod tests {
                             &personal_urls[3],
                         ],
                     },
+                    Instant::now(),
                 )
                 .await
                 .expect("a Team billing 403 must not reject a working personal session");
@@ -2288,6 +2301,7 @@ mod tests {
                         team: [&urls[0], &urls[1], &urls[2]],
                         personal: [&personal[0], &personal[1], &personal[2], &personal[3]],
                     },
+                    Instant::now(),
                 )
                 .await
                 .unwrap_err();
@@ -2362,6 +2376,46 @@ mod tests {
     /// layer would exercise an early return rather than the mapping under test.
     fn gateway(inner: &str) -> Vec<u8> {
         format!(r#"{{"successResponse":true,"data":{{"DataV2":{{"data":{inner}}}}}}}"#).into_bytes()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quota_config_and_subscription_share_one_budget() {
+        let started = Instant::now();
+        let mut subscription_requested = false;
+        let usage = personal_usage_with_counts(
+            usage_at(50.0, 25.0),
+            started,
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(caps_body("pro", "1000", "40000"))
+            },
+            async {
+                subscription_requested = true;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(subscription_body("pro"))
+            },
+        )
+        .await;
+        assert!(subscription_requested);
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let primary = usage.primary.unwrap();
+        let secondary = usage.secondary.unwrap();
+        assert_eq!((primary.used_percent, secondary.used_percent), (50.0, 25.0));
+        assert_eq!((primary.total_count, secondary.total_count), (None, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_quota_config_does_not_request_subscription() {
+        let usage = personal_usage_with_counts(
+            usage_at(50.0, 25.0),
+            Instant::now(),
+            async { Err(FetchError::Upstream("fixture refusal".into())) },
+            async { panic!("subscription cannot supply counts without quota config") },
+        )
+        .await;
+        let primary = usage.primary.unwrap();
+        assert_eq!(primary.used_percent, 50.0);
+        assert_eq!(primary.total_count, None);
     }
 
     /// Counts are derived only from a record that belongs to the token plan.

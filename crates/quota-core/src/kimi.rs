@@ -24,15 +24,18 @@
 //! copy of this token. A token that is not a JWT, or carries no `sub`,
 //! publishes with no account, as it did before this was read.
 
+use std::future::Future;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     env,
-    http::{Header, JsonRequest},
+    http::{optional_within_fetch, Header, JsonRequest},
     model::{ExtraWindow, ProviderUsage, RateWindow, Usage},
     provider::{FetchError, UsageProvider},
 };
@@ -243,9 +246,9 @@ fn detail_used_percent(detail: &KimiUsageDetail) -> Option<f64> {
     let used = if let Some(u) = detail.used.as_deref().and_then(parse_i64) {
         u
     } else if let Some(rem) = detail.remaining.as_deref().and_then(parse_i64) {
-        (limit - rem).max(0)
+        limit - rem.clamp(0, limit)
     } else {
-        0
+        return None;
     };
     let used_clamped = used.clamp(0, limit);
     Some((used_clamped as f64 / limit as f64) * 100.0)
@@ -506,6 +509,39 @@ fn web_request(
     req
 }
 
+async fn fetch_web_usage<F>(
+    auth_token: &str,
+    started: Instant,
+    mut send: impl FnMut(JsonRequest) -> F,
+) -> Result<ProviderUsage, FetchError>
+where
+    F: Future<Output = Result<Vec<u8>, FetchError>>,
+{
+    let body = serde_json::to_vec(&json!({ "scope": ["FEATURE_CODING"] }))
+        .map_err(|e| FetchError::Decode(e.to_string()))?;
+    let session = decode_session_info(auth_token);
+    let response = send(web_request(USAGE_URL, body, auth_token, session.as_ref())).await?;
+    let coding = normalize_coding_usage(&response)?;
+
+    // Membership may add windows or supply the only reading if the Code plan lapses.
+    let membership = optional_within_fetch(started, async {
+        let response = send(web_request(
+            SUBSCRIPTION_STATS_URL,
+            b"{}".to_vec(),
+            auth_token,
+            session.as_ref(),
+        ))
+        .await?;
+        normalize_subscription_stats(&response, Utc::now())
+    })
+    .await
+    .and_then(Result::ok)
+    .unwrap_or_default();
+
+    let usage = publishable_usage(coding, membership)?;
+    Ok(web_entry(usage, session.as_ref()))
+}
+
 /// The Kimi official usage provider.
 pub struct KimiProvider {
     http: reqwest::Client,
@@ -532,41 +568,13 @@ impl UsageProvider for KimiProvider {
     }
 
     async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+        let started = Instant::now();
         let result: Result<ProviderUsage, FetchError> = async {
             let auth_token = resolve_auth_token().ok_or_else(|| {
                 FetchError::NoSession(format!("none of {AUTH_TOKEN_ENV:?} is set"))
             })?;
 
-            let body = serde_json::to_vec(&json!({ "scope": ["FEATURE_CODING"] }))
-                .map_err(|e| FetchError::Decode(e.to_string()))?;
-
-            let session = decode_session_info(&auth_token);
-            let response = web_request(USAGE_URL, body, &auth_token, session.as_ref())
-                .send(&self.http)
-                .await?;
-            let coding = normalize_coding_usage(&response)?;
-
-            // Subscription data is optional enrichment: a failed request or malformed
-            // response must not discard the already-normalized GetUsages windows.
-            // When GetUsages had no Code usage (a lapsed plan), these windows are
-            // all that can be published.
-            let membership = match web_request(
-                SUBSCRIPTION_STATS_URL,
-                b"{}".to_vec(),
-                &auth_token,
-                session.as_ref(),
-            )
-            .send(&self.http)
-            .await
-            {
-                Ok(response) => {
-                    normalize_subscription_stats(&response, Utc::now()).unwrap_or_default()
-                }
-                Err(_) => Membership::default(),
-            };
-
-            let usage = publishable_usage(coding, membership)?;
-            Ok(web_entry(usage, session.as_ref()))
+            fetch_web_usage(&auth_token, started, |req| req.send(&self.http)).await
         }
         .await;
         FetchAttempt::from_provider_usage(result)
@@ -580,6 +588,40 @@ pub(crate) mod tests {
     /// GetUsages alone, as published when GetSubscriptionStats yields nothing.
     fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         publishable_usage(normalize_coding_usage(body)?, Membership::default())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_membership_does_not_discard_code_usage() {
+        use std::time::Duration;
+
+        let started = Instant::now();
+        let mut replies = [
+            (
+                10,
+                br#"{"usages":[{"scope":"FEATURE_CODING","detail":{"limit":"100","used":"25"}}]}"#
+                    .as_slice(),
+            ),
+            (28, b"{}".as_slice()),
+        ]
+        .into_iter();
+        let entry = tokio::time::timeout(
+            crate::refresh::FETCH_DEADLINE,
+            fetch_web_usage("fixture-token", started, |_| {
+                let (delay, body) = replies.next().expect("only two Kimi requests");
+                async move {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    Ok(body.to_vec())
+                }
+            }),
+        )
+        .await
+        .expect("membership must not run down the fetch deadline")
+        .unwrap();
+        assert!(replies.next().is_none());
+        assert!(started.elapsed() < Duration::from_secs(16));
+        let usage = entry.usage.unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 25.0);
+        assert!(usage.extra_rate_windows.is_none());
     }
 
     fn at(time: &str) -> DateTime<Utc> {
@@ -848,6 +890,31 @@ pub(crate) mod tests {
         let usage = normalize_usage(body).unwrap();
         let primary = usage.primary.unwrap();
         assert_eq!(primary.used_percent, 70.0);
+        assert!(usage.secondary.is_none());
+    }
+
+    #[test]
+    fn coding_limits_require_readable_usage_or_remaining() {
+        let body = br#"{
+            "usages": [{
+                "scope": "FEATURE_CODING",
+                "detail": {"limit": "100", "used": "unknown", "remaining": "unknown"},
+                "limits": [{"detail": {"limit": "100", "used": "0"}}]
+            }]
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        assert!(usage.primary.is_none());
+        assert_eq!(usage.secondary.unwrap().used_percent, 0.0);
+
+        let body = br#"{
+            "usages": [{
+                "scope": "FEATURE_CODING",
+                "detail": {"limit": "100", "remaining": "75"},
+                "limits": [{"detail": {"limit": "100"}}]
+            }]
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 25.0);
         assert!(usage.secondary.is_none());
     }
 
