@@ -90,9 +90,7 @@ struct WalletResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 struct BaseResp {
-    #[serde(rename = "status_code")]
     status_code: Option<serde_json::Value>,
-    #[serde(rename = "status_msg")]
     status_msg: Option<String>,
 }
 
@@ -100,53 +98,34 @@ struct BaseResp {
 struct ModelRemains {
     // Boost permill/permille fields only feed upstream's synthetic counts. Ignore
     // them here: used/total percentages already account for boosted allowances.
-    #[serde(rename = "model_name")]
     model_name: Option<String>,
-    #[serde(rename = "current_interval_total_count")]
     current_interval_total_count: Option<serde_json::Value>,
-    #[serde(rename = "current_interval_usage_count")]
     current_interval_usage_count: Option<serde_json::Value>,
-    #[serde(rename = "current_interval_status")]
     current_interval_status: Option<serde_json::Value>,
-    #[serde(rename = "current_interval_remaining_percent")]
     current_interval_remaining_percent: Option<serde_json::Value>,
-    #[serde(rename = "current_interval_used_percent")]
     current_interval_used_percent: Option<serde_json::Value>,
-    #[serde(rename = "current_interval_total_percent")]
     current_interval_total_percent: Option<serde_json::Value>,
-    #[serde(rename = "start_time")]
     start_time: Option<serde_json::Value>,
-    #[serde(rename = "end_time")]
     end_time: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_total_count")]
     current_weekly_total_count: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_usage_count")]
     current_weekly_usage_count: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_status")]
     current_weekly_status: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_remaining_percent")]
     current_weekly_remaining_percent: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_used_percent")]
     current_weekly_used_percent: Option<serde_json::Value>,
-    #[serde(rename = "current_weekly_total_percent")]
     current_weekly_total_percent: Option<serde_json::Value>,
-    #[serde(rename = "weekly_start_time")]
     weekly_start_time: Option<serde_json::Value>,
-    #[serde(rename = "weekly_end_time")]
     weekly_end_time: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodingPlanData {
-    #[serde(rename = "base_resp")]
     base_resp: Option<BaseResp>,
-    #[serde(rename = "model_remains", default)]
+    #[serde(default)]
     model_remains: Vec<ModelRemains>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodingPlanPayload {
-    #[serde(rename = "base_resp")]
     base_resp: Option<BaseResp>,
     data: Option<CodingPlanData>,
     #[serde(rename = "model_remains", default)]
