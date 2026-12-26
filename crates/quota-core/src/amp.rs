@@ -257,6 +257,21 @@ impl AmpProvider {
     }
 }
 
+fn redirect_error(status: u16, location: Option<&str>) -> FetchError {
+    if let Some(location) = location {
+        let lower = location.to_ascii_lowercase();
+        if ["auth.ampcode.com", "login", "signin", "sign-in"]
+            .iter()
+            .any(|marker| lower.contains(*marker))
+        {
+            return FetchError::Unauthorized(format!("redirected to login: {location}"));
+        }
+    }
+    FetchError::Upstream(format!(
+        "redirected to unknown location with status {status}"
+    ))
+}
+
 #[async_trait]
 impl UsageProvider for AmpProvider {
     fn name(&self) -> &str {
@@ -309,23 +324,7 @@ impl UsageProvider for AmpProvider {
             }
 
             if (300..400).contains(&response.status) {
-                if let Some(location) = response.header("Location") {
-                    let loc_lower = location.to_ascii_lowercase();
-                    if loc_lower.contains("auth.ampcode.com")
-                        || loc_lower.contains("login")
-                        || loc_lower.contains("signin")
-                        || loc_lower.contains("sign-in")
-                    {
-                        return Err(FetchError::Unauthorized(format!(
-                            "redirected to login: {}",
-                            location
-                        )));
-                    }
-                }
-                return Err(FetchError::NoSession(format!(
-                    "redirected to unknown location with status {}",
-                    response.status
-                )));
+                return Err(redirect_error(response.status, response.header("Location")));
             }
 
             if !(200..300).contains(&response.status) {
@@ -352,6 +351,20 @@ impl UsageProvider for AmpProvider {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn an_unknown_settings_redirect_is_not_an_absent_session() {
+        for location in [None, Some("/maintenance")] {
+            assert_eq!(
+                redirect_error(302, location).error_class(),
+                "upstream_failed"
+            );
+        }
+        assert_eq!(
+            redirect_error(302, Some("/sign-in")).error_class(),
+            "credential_rejected"
+        );
+    }
 
     const HEALTHY_FIXTURE: &str = r#"
       <script>
