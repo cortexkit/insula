@@ -577,8 +577,8 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
         // reads, while every id-keyed check downstream stays green.
         //
         // Scoped per provider because one person legitimately holds the same email
-        // across products (beatricelau0414@ is a live codex AND claude account
-        // here), so a fleet-wide uniqueness rule would fire on the normal case.
+        // across products (one person's Codex and Claude logins often share
+        // it), so a fleet-wide uniqueness rule would fire on the normal case.
         //
         // One Claude login in several organizations is several accounts,
         // `<account uuid>:<organization uuid>`, all showing the login's email.
@@ -2221,8 +2221,7 @@ mod tests {
     /// The load-bearing control, and the reason the rule is scoped per provider:
     /// the same human legitimately holds accounts on several products, and this is
     /// the live shape on this host rather than an invented one --
-    /// beatricelau0414@ is a real codex account and a real claude account at the
-    /// same time. A fleet-wide uniqueness rule would fire on every such host, and a
+    /// One person's Codex and Claude logins often have the same email. A fleet-wide uniqueness rule would fire on every such host, and a
     /// checker with a permanent finding stops being read.
     #[test]
     fn one_email_across_two_providers_is_not_a_finding() {
