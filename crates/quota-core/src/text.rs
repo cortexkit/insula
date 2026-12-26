@@ -1,26 +1,5 @@
 //! Small text helpers shared by the HTML/text-scraping providers.
 
-/// Round `index` down to the nearest UTF-8 character boundary in `text`.
-///
-/// Slicing a `&str` at an arbitrary byte offset panics when the offset lands
-/// inside a multibyte character, and any provider response can carry
-/// user-chosen text. Scrapers that bound a search window by a fixed BYTE budget
-/// (rather than by a match position, which is always a boundary) must pass that
-/// budget through here before slicing.
-///
-/// Returns `text.len()` when `index` is past the end, so callers can clamp and
-/// round in one step.
-pub(crate) fn floor_char_boundary(text: &str, index: usize) -> usize {
-    if index >= text.len() {
-        return text.len();
-    }
-    let mut end = index;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
 /// Bound a string that is about to be published, keeping the front and naming
 /// what was dropped.
 ///
@@ -38,7 +17,7 @@ pub fn truncate_for_wire(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
     }
-    let end = floor_char_boundary(text, limit);
+    let end = text.floor_char_boundary(limit);
     format!("{}… [{} more bytes]", &text[..end], text.len() - end)
 }
 
@@ -160,49 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn boundary_index_is_unchanged() {
-        assert_eq!(floor_char_boundary("abcdef", 3), 3);
-        assert_eq!(floor_char_boundary("héllo", 1), 1);
-    }
-
-    #[test]
-    fn index_inside_a_multibyte_scalar_rounds_down() {
-        // "é" occupies bytes 1..3, so byte 2 is interior.
-        let text = "aéb";
-        assert_eq!(floor_char_boundary(text, 2), 1);
-        assert!(text.is_char_boundary(floor_char_boundary(text, 2)));
-    }
-
-    #[test]
-    fn index_past_the_end_clamps_to_the_length() {
-        assert_eq!(floor_char_boundary("abc", 99), 3);
-        // A 4-byte scalar: every interior index must round back to 0.
-        let emoji = "\u{1f600}";
-        for index in 1..emoji.len() {
-            assert_eq!(floor_char_boundary(emoji, index), 0);
-        }
-    }
-
-    #[test]
-    fn every_index_of_a_mixed_string_yields_a_sliceable_offset() {
-        let text = "aé中\u{1f600}z";
-        for index in 0..=text.len() + 2 {
-            let end = floor_char_boundary(text, index);
-            // Safe to slice at: a non-boundary would panic here.
-            let _ = &text[..end];
-            // And the GREATEST such offset: never past the index, and no
-            // boundary lies between it and the index. Returning 0 every time
-            // would pass the slice above and fail here.
-            let bound = index.min(text.len());
-            assert!(end <= bound, "index {index}: {end}");
-            assert!(
-                (end + 1..=bound).all(|later| !text.is_char_boundary(later)),
-                "index {index}: {end} is not the nearest boundary below it"
-            );
-        }
-    }
-
-    #[test]
     fn a_string_within_the_limit_is_returned_unchanged() {
         assert_eq!(truncate_for_wire("short", 64), "short");
         // Exactly at the limit is still unchanged: the bound is inclusive.
@@ -227,15 +163,8 @@ mod tests {
     fn truncation_lands_on_a_character_boundary() {
         // A multibyte character straddling the limit would panic a naive slice.
         let text = format!("{}中中中中", "a".repeat(30));
-        for limit in 28..36 {
+        for (limit, kept) in (28..36).zip([28, 29, 30, 30, 30, 33, 33, 33]) {
             let out = truncate_for_wire(&text, limit);
-            // The kept front is the longest whole-character prefix within the
-            // limit, and the suffix accounts for every byte dropped.
-            let kept = floor_char_boundary(&text, limit);
-            assert!(
-                kept <= limit && kept + 3 > limit,
-                "limit {limit}: kept {kept}"
-            );
             assert_eq!(
                 out,
                 format!("{}… [{} more bytes]", &text[..kept], text.len() - kept),

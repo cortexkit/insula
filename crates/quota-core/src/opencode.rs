@@ -990,7 +990,7 @@ fn window_block<'a>(text: &'a str, window_key: &str) -> Option<&'a str> {
     let slice = &text[pos..];
     let end = slice
         .find('}')
-        .unwrap_or_else(|| crate::text::floor_char_boundary(slice, slice.len().min(2500)));
+        .unwrap_or_else(|| slice.floor_char_boundary(2500));
     Some(&slice[..end])
 }
 
