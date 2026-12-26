@@ -109,7 +109,7 @@ impl Stub {
                             "credential.list_scoped" => {
                                 let read = listed.fetch_add(1, Ordering::Relaxed);
                                 let refused = refuse
-                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
                                     .is_ok();
                                 if refused || matches!(opening, Opening::NotReady(refused) if read < refused) {
                                     write_frame(&mut socket, &reply(&frame, FrameType::Response, not_ready())).await.unwrap();
