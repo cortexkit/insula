@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::codex_resets::{ConsumeOutcome, RedemptionJournal, SavedResetError, SendError};
 use crate::config::{LiveQuotaConfig, QuotaConfig};
-use crate::credential_source::{CredentialSource, ScopedSnapshot, VaultGetError};
+use crate::credential_source::{CredentialSource, ScopedRowState, ScopedSnapshot, VaultGetError};
 use crate::provider::{AccountObservation, FetchAttempt, FetchError, HandlesError, UsageProvider};
 use crate::saved_resets::grounds::minute;
 use crate::saved_resets::reading::{Inventory, LimitKind, LimitWindow};
@@ -40,6 +40,10 @@ struct Account {
     back_in_hours: f64,
     resets: Vec<HeldReset>,
     fails: Option<Fails>,
+    /// The vault doesn't hand the sign-in out, so nobody asks the provider.
+    withheld: Option<VaultGetError>,
+    /// Whose account the sign-in reads; without it, one of its own.
+    owner: Option<&'static str>,
 }
 
 struct Stand {
@@ -92,8 +96,12 @@ impl UsageProvider for Shared {
             .unwrap()
             .1
             .clone();
+        if let Some(error) = account.withheld {
+            return FetchAttempt::unverified_vault_failure(error);
+        }
+        let owner = account.owner.unwrap_or(id).to_owned();
         let version = self.0.record_version.load(Ordering::SeqCst);
-        let observed = Some(AccountObservation::new(Some(id.to_owned()), Some(version)));
+        let observed = Some(AccountObservation::new(Some(owner), Some(version)));
         if let Some(fails) = account.fails {
             return FetchAttempt::failure(observed, None, fails());
         }
@@ -227,6 +235,8 @@ fn at_limit(provider: &str, reset: &str) -> Account {
         back_in_hours: if reset == "ra" { 31.0 } else { 30.0 },
         resets: vec![held(provider, reset, 240)],
         fails: None,
+        withheld: None,
+        owner: None,
     }
 }
 
@@ -236,6 +246,31 @@ fn with_room() -> Account {
         back_in_hours: 30.0,
         resets: vec![],
         fails: None,
+        withheld: None,
+        owner: None,
+    }
+}
+
+fn withheld(error: VaultGetError) -> Account {
+    Account {
+        withheld: Some(error),
+        ..with_room()
+    }
+}
+
+/// The vault's list: each sign-in with its version and its account.
+fn listing(rows: &[(&str, u64, &str)]) -> ScopedSnapshot {
+    let rows = rows.iter().map(|(id, version, account)| ScopedRowState {
+        credential_id: (*id).into(),
+        credential_type: "oauth".into(),
+        record_version: *version,
+        state: "active".into(),
+        account_id: Some((*account).into()),
+        person_id: None,
+    });
+    ScopedSnapshot {
+        grants: 1,
+        rows: rows.collect(),
     }
 }
 
@@ -323,6 +358,13 @@ impl Fixture {
 
     fn loader(&self) -> Arc<VaultHandleLoader> {
         self.registry.vault_handle_loader.clone().unwrap()
+    }
+
+    /// A new list of the vault arrives, and nothing is polled for it yet.
+    fn list(&self, rows: &[(&str, u64, &str)]) {
+        let loader = self.loader();
+        loader.install_snapshot(listing(rows), scheduler_now());
+        lock(&self.registry.store).vault_listing_generation = loader.listing_generation();
     }
 
     /// Poll this account and no other.
@@ -611,8 +653,6 @@ async fn the_caller_stops_waiting_even_if_the_decision_has_not_returned() {
 
 #[tokio::test(start_paused = true)]
 async fn work_stops_waits_for_current_vault_evidence_from_every_account() {
-    use crate::credential_source::ScopedRowState;
-
     struct Connected;
     impl CredentialSource for Connected {}
 
@@ -714,31 +754,111 @@ async fn a_reported_reply_reading_is_not_a_reading_of_insulas_own() {
     assert!(fixture.stand.poll_count.load(Ordering::SeqCst) > before);
 }
 
+/// Once without a client for the vault, and once with one, which the running
+/// program always has. The vault's list calls every sign-in active throughout.
 #[tokio::test(start_paused = true)]
 async fn an_account_that_fails_may_have_room_and_a_rejected_sign_in_does_not_count() {
+    fn failing(fails: Fails) -> Account {
+        Account {
+            fails: Some(fails),
+            ..with_room()
+        }
+    }
     for provider in PROVIDERS {
-        let cases: [(Fails, &str); 5] = [
+        let cases = [
             (
-                || FetchError::ProviderStatus(503, "down".into()),
-                "reading_unknown",
+                failing(|| FetchError::ProviderStatus(503, "down".into())),
+                ["reading_unknown"; 2],
             ),
             // A 403 can refuse just this request.
             (
-                || FetchError::ProviderStatus(403, "no".into()),
-                "reading_unknown",
+                failing(|| FetchError::ProviderStatus(403, "no".into())),
+                ["reading_unknown"; 2],
             ),
-            (|| FetchError::ProviderStatus(401, "no".into()), "used"),
-            (|| FetchError::Unauthorized("HTTP 401: no".into()), "used"),
-            // There is no sign-in at all.
-            (|| FetchError::NoSession("none".into()), "used"),
+            (
+                failing(|| FetchError::ProviderStatus(401, "no".into())),
+                ["used"; 2],
+            ),
+            (
+                failing(|| FetchError::Unauthorized("HTTP 401: no".into())),
+                ["used"; 2],
+            ),
+            // The vault says so itself. It names no version with a refusal, and a
+            // renewal that got lost leaves the record listed as active.
+            (withheld(VaultGetError::AuthRequired), ["used"; 2]),
+            (withheld(VaultGetError::Transient), ["reading_unknown"; 2]),
+            // There is no sign-in at all. A listed one can't be missing, though.
+            (
+                failing(|| FetchError::NoSession("none".into())),
+                ["used", "reading_unknown"],
+            ),
         ];
-        for (fails, expected) in cases {
-            let mut other = with_room();
-            other.fails = Some(fails);
+        for (case, (other, expected)) in cases.into_iter().enumerate() {
             let accounts = [(A, at_limit(provider, "ra")), (B, other)];
-            let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
-            assert_eq!(fixture.word().await, expected, "{provider} {}", fails());
+            let listed = Ok(listing(&[(A, 1, A), (B, 1, B)]));
+            let fixtures = [
+                Fixture::new(provider, "when_work_stops", &accounts).await,
+                Fixture::with_vault(provider, "when_work_stops", &accounts, listed).await,
+            ];
+            for (fixture, expected) in fixtures.iter().zip(expected) {
+                let connected = fixture.vault.is_some();
+                assert_eq!(
+                    fixture.word().await,
+                    expected,
+                    "{provider}, case {case}, with a vault: {connected}"
+                );
+            }
         }
+    }
+}
+
+/// A second sign-in of an account that was just read says nothing more when the
+/// vault can't hand it out for a moment, also after its token was renewed. When
+/// somebody else signed in there meanwhile, that account may have room.
+#[tokio::test(start_paused = true)]
+async fn a_withheld_second_sign_in_of_a_read_account_holds_nothing_back() {
+    for (version, account, expected) in [
+        (1, A, "used"),
+        (2, A, "used"),
+        (2, "somebody else", "reading_unknown"),
+    ] {
+        let second = Account {
+            owner: Some(A),
+            ..at_limit("claude", "rb")
+        };
+        let fixture = Fixture::with_vault(
+            "claude",
+            "when_work_stops",
+            &[(A, at_limit("claude", "ra")), (B, second)],
+            Ok(listing(&[(A, 1, A), (B, 1, A)])),
+        )
+        .await;
+        fixture.set(B, withheld(VaultGetError::Transient));
+        fixture.list(&[(A, 1, A), (B, version, account)]);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(fixture.word().await, expected, "{version}, {account}");
+    }
+}
+
+/// The refusal was about the sign-in before.
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_that_was_renewed_after_its_refusal_is_read_again() {
+    for provider in PROVIDERS {
+        let fixture = Fixture::with_vault(
+            provider,
+            "when_work_stops",
+            &[
+                (A, at_limit(provider, "ra")),
+                (B, withheld(VaultGetError::AuthRequired)),
+            ],
+            Ok(listing(&[(A, 1, A), (B, 1, B)])),
+        )
+        .await;
+        fixture.set(B, with_room());
+        fixture.stand.record_version.store(2, Ordering::SeqCst);
+        fixture.list(&[(A, 1, A), (B, 2, B)]);
+        assert_eq!(fixture.word().await, "account_has_room", "{provider}");
+        assert!(fixture.sent().is_empty());
     }
 }
 

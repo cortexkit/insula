@@ -72,6 +72,16 @@ enum PollResult {
     Failed,
 }
 
+/// What is known about the vault record of a poll whose own result doesn't name
+/// one: the vault refused to hand it out, or the poll never finished.
+pub(crate) struct Unnamed {
+    /// The version that the vault served, else the one that it listed when the
+    /// poll began.
+    pub(crate) version: Option<u64>,
+    /// The record is still the sign-in that the last reading came from.
+    pub(crate) same_sign_in: bool,
+}
+
 /// The question in progress for one provider, or insula's own work on it.
 struct Running {
     /// Absent for insula's own work.
@@ -151,11 +161,12 @@ impl Desk {
         prev: &ProviderSlot,
         outcome: &FetchOutcome,
         at: Moment,
+        unnamed: Unnamed,
     ) {
         if !PROVIDERS.contains(&key.provider.as_str()) {
             return;
         }
-        let mut observed = prev.observation.clone();
+        let mut observed = prev.observation.clone().filter(|_| unnamed.same_sign_in);
         let mut record_version = None;
         let result = match outcome {
             FetchOutcome::Cancelled => return,
@@ -177,6 +188,12 @@ impl Desk {
                 }
             }
         };
+        // A reading counts only with the record that it names. A failure says no
+        // more than that this sign-in couldn't be read, or has ended, so the record
+        // that was asked for is enough.
+        if !matches!(result, PollResult::Read(_)) {
+            record_version = record_version.or(unnamed.version);
+        }
         let (account_id, person_id) =
             observed.map_or((None, None), |seen| (seen.account_id, seen.person_id));
         let poll = OwnPoll {
@@ -327,6 +344,9 @@ struct WorkInventory {
 }
 
 impl WorkInventory {
+    /// Whether `poll` met the sign-in that the vault lists now, and not one that
+    /// was replaced or renewed since. "No sign-in" for a listed record is a
+    /// contradiction, so it's no reason to leave the account out.
     fn accepts(&self, key: &SlotKey, poll: &OwnPoll) -> bool {
         let Some(id) = key.handle.vault_credential_id() else {
             return true;
