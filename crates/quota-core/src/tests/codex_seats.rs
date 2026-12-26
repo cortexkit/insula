@@ -993,6 +993,28 @@ async fn a_repeat_right_after_a_start_gets_its_answer_or_is_kept() {
     assert_eq!(seats.journal.records().unwrap(), before);
 }
 
+/// A newer record of a workspace can be a renewed token or another person's sign-in.
+/// Only when the vault names the people can the two be told apart.
+#[tokio::test]
+async fn a_reading_outlives_a_newer_record_only_if_its_person_is_known() {
+    for (person, same) in [(Some(FIRST), true), (None, false)] {
+        let loader = listed(vec![seat_row(ORIGINAL, person, "active")]);
+        let registry = seat_registry(SeatProvider::new(Arc::clone(&loader)));
+        tick(&registry).await;
+        let key = SlotKey::new("codex", CredentialHandle::scoped(ORIGINAL, "oauth"));
+        let mut read = registry.store.lock().unwrap().get(&key).unwrap().clone();
+        read.observation.as_mut().unwrap().record_version = Some(1);
+        assert!(registry.listing_shows_the_same_sign_in(&key, &read));
+
+        let mut renewed = seat_row(ORIGINAL, person, "active");
+        renewed.record_version = 2;
+        let rows = vec![renewed];
+        loader.install_snapshot(ScopedSnapshot { grants: 1, rows }, Instant::now());
+        let shown = registry.listing_shows_the_same_sign_in(&key, &read);
+        assert_eq!(shown, same, "{person:?}");
+    }
+}
+
 /// The workspace was split when the request was sent, and is one row now. Its
 /// account is still here, so the answer must let the caller send the request again.
 #[tokio::test]

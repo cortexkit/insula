@@ -2331,8 +2331,14 @@ impl Registry {
         let Some(account) = listed_account_id(&key.provider, &row) else {
             return false;
         };
+        let person = self.codex_seat_person(key, &account);
+        // Several people can share a ChatGPT workspace. While the vault doesn't name
+        // them all, a renewed token can't be told from another person's sign-in.
+        if key.provider == codex::PROVIDER_NAME && person.is_none() {
+            return false;
+        }
         prev.account_id() == Some(account.as_str())
-            && read.and_then(|read| read.person_id.clone()) == self.codex_seat_person(key, &account)
+            && read.and_then(|read| read.person_id.clone()) == person
     }
 
     /// Publish the failure of each sign-in that the vault lists as ended.

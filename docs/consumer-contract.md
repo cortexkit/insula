@@ -816,7 +816,9 @@ scheduler's deadline, and one for which the vault didn't hand out the sign-in be
 it was busy, silent, locked or away. A vault slot then keeps its prior window, and its
 account if it has one, if the vault's last good listing shows the same sign-in: its
 record has no newer version than the one the slot last observed, or it still names the
-same account (and, for a split Codex workspace, the same person). An older version is
+same account and, for Codex, the same person. A Codex workspace whose people the vault
+doesn't all name is never the same under a newer version: that could be another
+person's sign-in. An older version is
 normal, because the vault doesn't list again when it refreshes a token, and a newer one
 can come from such a refresh. While the vault can't be listed, the listing before that
 counts. The slot serves that window with `stale.class: "upstream_failed"`, and the
