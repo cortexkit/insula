@@ -325,9 +325,10 @@ of outcome, including a retry of another pending id. A fresh id is also refused
 while a pending reservation is inside the bound. If the pending reservation is
 older, the fresh press resumes it under its original provider id rather than
 starting another spend. A resumed request sends the reset that the original one
-named. Both ids then replay the same stored outcome and time. After an HTTP refusal,
-which used nothing, a fresh press starts its own request for the credit that ends
-first by then.
+named. Both request ids then replay the same stored outcome and time. After a refusal with an
+HTTP 4xx status, which used nothing, a fresh press past the 30 minutes starts its own
+request for the credit that ends first by then. 408, 409 and 425 are the exception:
+they can also answer a request that is being carried out, so the next press resumes it.
 A retry does not become a new intent when the bound expires.
 
 **Stop offering the repeat after 24 hours.** The journal keeps a person's
@@ -406,8 +407,8 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `unknown_account` | every sign-in of that provider is known and none is this account's, or `person_id` names no current seat of it. The request can be dropped |
 | `person_required` | the Codex account has rows for two or more people and the request has no `person_id` |
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
-| `provider_refused` | the provider refused the redemption or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
-| `provider_unavailable` | timeout, transport failure, 429, 5xx, or unavailable journal/credential/organization; also while the account can't be read, or while it isn't known yet whose every sign-in of the provider is (after a start, or while the vault doesn't answer). Retry the same id |
+| `provider_refused` | the provider refused the redemption, for ChatGPT with any 4xx status including 429, or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
+| `provider_unavailable` | timeout, transport failure, 5xx, for Claude 429, or unavailable journal/credential/organization; also while the account can't be read, while it isn't known yet whose every sign-in of the provider is (after insula has started, or while the vault doesn't answer), when the sign-in that was asked was just replaced and another one has the account, or when a request without `person_id` was first sent for one person of a workspace that is one row now. Retry the same id |
 
 An unsuccessful provider attempt leaves the record pending rather than guessing
 whether a credit was spent. For example:
@@ -1623,7 +1624,8 @@ Without AI Model Routing such an account can stay like that until OpenAI refuses
 request. For Claude it's a window at 100%: the five hours, the week, or a model's
 week that the waiting work counts against. Only Claude's exact figure counts for that.
 Claude rounds its whole percent up, so a whole 100 without the exact figure can stand
-for 99.1, and the account counts as one with room.
+for 99.1, and the account counts as one with room. That holds also when another of its
+windows is at an exact 100%: nobody knows then which limits a reset would have to end.
 
 **Which reset fits.** It must bring back every limit that is reached. For ChatGPT a
 credit fits when the week is reached, and never for the five hours alone. For
