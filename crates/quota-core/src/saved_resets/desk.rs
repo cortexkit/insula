@@ -59,6 +59,7 @@ struct OwnPoll {
     at: Moment,
     account_id: Option<String>,
     person_id: Option<String>,
+    record_version: Option<u64>,
     result: PollResult,
 }
 
@@ -155,6 +156,7 @@ impl Desk {
             return;
         }
         let mut observed = prev.observation.clone();
+        let mut record_version = None;
         let result = match outcome {
             FetchOutcome::Cancelled => return,
             FetchOutcome::TimedOut | FetchOutcome::Panicked => PollResult::Failed,
@@ -162,6 +164,10 @@ impl Desk {
                 if attempt.observed.is_some() {
                     observed.clone_from(&attempt.observed);
                 }
+                record_version = attempt
+                    .observed
+                    .as_ref()
+                    .and_then(|seen| seen.record_version);
                 match (&attempt.usage, &attempt.limit_reading) {
                     (Ok(_), Some(reading)) => PollResult::Read(Arc::new(reading.clone())),
                     (Ok(_), None) => PollResult::Failed,
@@ -178,6 +184,7 @@ impl Desk {
             at,
             account_id,
             person_id,
+            record_version,
             result,
         };
         lock(&self.polls).insert(key.clone(), poll);
@@ -313,6 +320,31 @@ struct Wanted<'a> {
 /// What `decide_and_send` leaves to do: read this account again.
 type Reread = Option<String>;
 
+#[derive(Default)]
+struct WorkInventory {
+    generation: Option<u64>,
+    versions: HashMap<String, u64>,
+}
+
+impl WorkInventory {
+    fn accepts(&self, key: &SlotKey, poll: &OwnPoll) -> bool {
+        let Some(id) = key.handle.vault_credential_id() else {
+            return true;
+        };
+        self.generation.is_none()
+            || self.versions.get(id).is_some_and(|version| {
+                !matches!(poll.result, PollResult::NoAccount)
+                    && poll.record_version.is_some_and(|served| served >= *version)
+            })
+    }
+}
+
+#[derive(Default)]
+struct SendConditions {
+    without_routing: bool,
+    inventory: Option<u64>,
+}
+
 impl Registry {
     /// Routing has called insula, so only its question counts from now on: it
     /// knows whether work waits.
@@ -399,8 +431,16 @@ impl Registry {
         if self.saved_reset_rule(provider).choice != SavedResetUse::WhenWorkStops {
             return refuse(Refusal::new(Reason::SwitchedOff));
         }
-        self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
-            .await;
+        let Some((seats, inventory_generation)) = self
+            .read_for_work(
+                provider,
+                wanted.question.map(|q| &q.credential_refs),
+                started,
+            )
+            .await
+        else {
+            return refuse(Refusal::new(Reason::ReadingUnknown));
+        };
         if started
             .age(Moment::now())
             .is_none_or(|age| age >= SEND_WITHIN)
@@ -409,7 +449,6 @@ impl Registry {
         }
         // The polls themselves took part of the time.
         let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started.steady);
-        let seats = self.seats(provider, wanted.question.map(|q| &q.credential_refs));
         let Some(journal) = self.reset_journal(provider) else {
             return refuse(Refusal::new(Reason::Failed));
         };
@@ -447,7 +486,10 @@ impl Registry {
                 seat,
                 what,
                 SavedResetUse::WhenWorkStops,
-                without_routing,
+                SendConditions {
+                    without_routing,
+                    inventory: inventory_generation,
+                },
                 started,
             )
             .await;
@@ -524,6 +566,47 @@ impl Registry {
         decide::decide_for_work(&terms, &lanes, models.unwrap_or(&none), None)
     }
 
+    fn work_inventory(&self) -> Option<WorkInventory> {
+        if self.credential_source.is_none() {
+            return Some(WorkInventory::default());
+        }
+        let listing = self.vault_handle_loader.as_ref()?.capture_listing();
+        let generation = listing.current_listing_generation()?;
+        let snapshot = listing.snapshot()?;
+        Some(WorkInventory {
+            generation: Some(generation),
+            versions: snapshot
+                .rows
+                .into_iter()
+                .map(|row| (row.credential_id, row.record_version))
+                .collect(),
+        })
+    }
+
+    async fn read_for_work(
+        &self,
+        provider: &str,
+        listed: Option<&BTreeSet<String>>,
+        started: Moment,
+    ) -> Option<(Vec<Seat>, Option<u64>)> {
+        loop {
+            let inventory = self.work_inventory()?;
+            let patience = POLL_PATIENCE
+                .checked_sub(scheduler_now().saturating_duration_since(started.steady))?;
+            self.poll(provider, FRESH_FOR, patience, |_| true, Some(&inventory))
+                .await;
+            if inventory.generation.is_none_or(|generation| {
+                self.vault_handle_loader
+                    .as_ref()
+                    .and_then(|loader| loader.current_listing_generation())
+                    == Some(generation)
+            }) {
+                let seats = self.seats_for_inventory(provider, listed, Some(&inventory));
+                return Some((seats, inventory.generation));
+            }
+        }
+    }
+
     /// Hand a decided use to the provider. It runs in a task of its own, so
     /// that a request that's on its way is always recorded.
     ///
@@ -534,7 +617,7 @@ impl Registry {
         seat: &Seat,
         what: OrderedUse,
         needs: SavedResetUse,
-        without_routing: bool,
+        conditions: SendConditions,
         started: Moment,
     ) -> OrderResult {
         let (Some(config), Some(fetcher), Some(account_id), Some(key)) = (
@@ -546,6 +629,7 @@ impl Registry {
             return OrderResult::Failed;
         };
         let routing_called = Arc::clone(&self.saved_resets.routing_called);
+        let vault = self.vault_handle_loader.clone();
         let name = provider.to_owned();
         let gate: Gate = Arc::new(move || {
             config.check_user_file();
@@ -558,7 +642,13 @@ impl Registry {
             let age = started.age(Moment::now());
             allowed
                 && age.is_some_and(|age| age <= SEND_WITHIN)
-                && !(without_routing && routing_called.load(Ordering::SeqCst))
+                && !(conditions.without_routing && routing_called.load(Ordering::SeqCst))
+                && conditions.inventory.is_none_or(|generation| {
+                    vault
+                        .as_ref()
+                        .and_then(|loader| loader.current_listing_generation())
+                        == Some(generation)
+                })
         });
         let order = SavedResetOrder {
             handle: seat.handle.clone(),
@@ -611,6 +701,17 @@ impl Registry {
         patience: Duration,
         wanted: impl Fn(&ProviderSlot) -> bool,
     ) {
+        self.poll(provider, max_age, patience, wanted, None).await;
+    }
+
+    async fn poll(
+        &self,
+        provider: &str,
+        max_age: Duration,
+        patience: Duration,
+        wanted: impl Fn(&ProviderSlot) -> bool,
+        inventory: Option<&WorkInventory>,
+    ) {
         let Some(provider_index) = self.providers.iter().position(|p| p.name == provider) else {
             return;
         };
@@ -625,6 +726,7 @@ impl Registry {
                 .filter(|(key, slot)| {
                     let recent = polls.get(key).is_some_and(|poll| {
                         poll.incarnation == slot.incarnation
+                            && inventory.is_none_or(|inventory| inventory.accepts(key, poll))
                             && poll.at.age(now).is_some_and(|age| age <= max_age)
                             && !max_age.is_zero()
                     });
@@ -669,9 +771,24 @@ impl Registry {
     /// Every sign-in of `provider` that insula knows. `listed` are the vault ids
     /// that the waiting work may use; without it, all of them.
     fn seats(&self, provider: &str, listed: Option<&BTreeSet<String>>) -> Vec<Seat> {
+        self.seats_for_inventory(provider, listed, None)
+    }
+
+    fn seats_for_inventory(
+        &self,
+        provider: &str,
+        listed: Option<&BTreeSet<String>>,
+        inventory: Option<&WorkInventory>,
+    ) -> Vec<Seat> {
         let (slots, enumerated) = {
             let store = lock(&self.store);
-            (store.snapshot(), store.enumeration_succeeded(provider))
+            (
+                store.snapshot(),
+                store.enumeration_succeeded(provider)
+                    && inventory
+                        .and_then(|inventory| inventory.generation)
+                        .is_none_or(|generation| generation == store.vault_listing_generation),
+            )
         };
         let polls = lock(&self.saved_resets.polls).clone();
         let latched = lock(&self.latched_vault_ids).clone();
@@ -682,6 +799,7 @@ impl Registry {
                 let poll = polls
                     .get(&key)
                     .filter(|poll| poll.incarnation == slot.incarnation)
+                    .filter(|poll| inventory.is_none_or(|inventory| inventory.accepts(&key, poll)))
                     .cloned();
                 if matches!(
                     poll.as_ref().map(|p| &p.result),
@@ -883,16 +1001,23 @@ impl Registry {
             let Some((mut index, mut needs, mut may_use_reset)) = held else {
                 continue;
             };
+            let mut inventory = None;
             if needs == SavedResetUse::WhenWorkStops {
                 // If the first request never arrived, this one uses the reset.
                 // So it needs every account read as fresh as a new use does.
-                self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
-                    .await;
+                let Some((updated_seats, generation)) =
+                    self.read_for_work(provider, None, started).await
+                else {
+                    continue;
+                };
                 let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started.steady);
-                seats = self.seats(provider, None);
+                seats = updated_seats;
                 let fresh = self.may_send_again(provider, &seats, &request, max_age, max_age);
                 let Some(fresh) = fresh else { continue };
                 (index, needs, may_use_reset) = fresh;
+                if needs == SavedResetUse::WhenWorkStops {
+                    inventory = generation;
+                }
             }
             let seat = &seats[index];
             let reading = seat.reading()?;
@@ -906,7 +1031,19 @@ impl Registry {
                 request_id: request.request_id.clone(),
                 may_use_reset,
             };
-            let result = self.send(provider, seat, what, needs, false, started).await;
+            let result = self
+                .send(
+                    provider,
+                    seat,
+                    what,
+                    needs,
+                    SendConditions {
+                        inventory,
+                        ..SendConditions::default()
+                    },
+                    started,
+                )
+                .await;
             self.log_use(
                 provider,
                 seat,
@@ -1042,7 +1179,7 @@ impl Registry {
                 seat,
                 what,
                 SavedResetUse::BeforeExpiry,
-                false,
+                SendConditions::default(),
                 started,
             )
             .await;

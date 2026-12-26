@@ -784,6 +784,12 @@ fn read_local_config(home: &std::path::Path) -> Result<Option<String>, FetchErro
     }
 }
 
+fn require_codex_home(home: Option<PathBuf>) -> Result<PathBuf, FetchError> {
+    home.ok_or_else(|| {
+        FetchError::LocalSourceUnavailable("cannot resolve CODEX_HOME or $HOME/.codex".to_string())
+    })
+}
+
 /// Resolve the API base, honoring a `chatgpt_base_url` override in config.toml.
 fn resolve_base_url(config_toml: Option<&str>) -> String {
     let base = config_toml
@@ -1756,11 +1762,7 @@ impl UsageProvider for CodexProvider {
             } else {
                 let codex_home = self.resolved_codex_home();
                 let resolved = tokio::task::spawn_blocking(move || {
-                    let home = codex_home.ok_or_else(|| {
-                        FetchError::NoSession(
-                            "cannot resolve CODEX_HOME or $HOME/.codex".to_string(),
-                        )
-                    })?;
+                    let home = require_codex_home(codex_home)?;
                     let auth_path = home.join("auth.json");
                     let data = crate::env::read_credential_file(&auth_path, "codex auth.json")?;
                     let credentials = parse_credentials(&data)?;
@@ -2916,6 +2918,14 @@ mod tests {
         let home = scratch.path();
         let handles = provider_for_lane_test(home, 0).handles().unwrap();
         assert_eq!(handles, vec![CredentialHandle::implicit()]);
+    }
+
+    #[test]
+    fn an_unresolved_codex_home_is_not_a_missing_login() {
+        assert_eq!(
+            require_codex_home(None).unwrap_err().error_class(),
+            "local_source_unavailable"
+        );
     }
 
     fn jwt_with_payload(payload: serde_json::Value) -> String {

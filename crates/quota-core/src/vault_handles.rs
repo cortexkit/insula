@@ -436,6 +436,12 @@ impl VaultHandleLoader {
             .listing_generation
     }
 
+    pub(crate) fn current_listing_generation(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.snapshot.is_some() && state.enumeration_failure.is_none())
+            .then_some(state.listing_generation)
+    }
+
     /// Declare that a real credential source is wired to this loader, so an
     /// empty mapping must not be read as "no vault credentials" until the vault
     /// has answered once.
@@ -546,8 +552,10 @@ impl VaultHandleLoader {
         } else {
             mapping_warning
         };
+        if state.snapshot.as_ref() != Some(&snapshot) {
+            state.listing_generation += 1;
+        }
         state.snapshot = Some(snapshot);
-        state.listing_generation += 1;
         state.mapped = mapped;
         state.installed_at = Some(now);
         state.enumeration_failure = None;

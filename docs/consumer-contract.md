@@ -451,8 +451,10 @@ its parameters are read. It isn't offered to phones or apps.
 
 Unknown members are ignored. A malformed request gets `invalid_request`.
 
-insula polls each account whose own poll is older than 60 seconds, waits 15 seconds
-at most, and decides by
+insula polls each account whose own poll is older than 60 seconds or used a
+credential version older than the one the vault now lists. It waits 15 seconds
+at most. A failed vault listing or unreadable local source leaves the account set or reading
+unknown for this decision. Insula decides by
 [its own rule](#saved-resets-one-rule-for-chatgpt-and-claude). The answer comes
 within 45 seconds:
 
