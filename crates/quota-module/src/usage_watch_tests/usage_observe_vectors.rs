@@ -1,7 +1,5 @@
 use super::*;
 use quota_core::provider::{CredentialHandle, FetchAttempt, HandlesError, UsageProvider};
-use sha2::Digest as _;
-use std::path::PathBuf;
 
 const AT: i64 = 1793600000000;
 struct VectorPoll(&'static str, &'static str);
@@ -86,41 +84,14 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
         wire.finish().await;
     }
     files.push(("README.md".into(), README.as_bytes().to_vec()));
-    let sums = files
-        .iter()
-        .map(|(name, bytes)| format!("{:x}  {name}\n", sha2::Sha256::digest(bytes)))
-        .collect::<String>();
-    files.push(("SHA256SUMS".into(), sums.into_bytes()));
-    files
+    with_checksums(files)
 }
 
 #[tokio::test]
 async fn committed_usage_observe_vectors_match() {
-    let directory =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/usage-observe-v1");
-    let files = generated_files().await;
-    if std::env::var_os("INSULA_WRITE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        std::fs::create_dir_all(&directory).unwrap();
-        for (name, bytes) in &files {
-            std::fs::write(directory.join(name), bytes).unwrap();
-        }
-    }
-    let mut differences = Vec::new();
-    for (name, bytes) in &files {
-        if std::fs::read(directory.join(name)).ok().as_ref() != Some(bytes) {
-            differences.push(name.clone());
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(&directory) {
-        for entry in entries {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            if !files.iter().any(|(expected, _)| *expected == name) {
-                differences.push(name);
-            }
-        }
-    }
-    assert!(
-        differences.is_empty(),
-        "usage observation vectors differ: {differences:?}"
+    assert_committed_vectors(
+        "usage-observe-v1",
+        generated_files().await,
+        "committed_usage_observe_vectors_match",
     );
 }

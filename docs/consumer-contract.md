@@ -3935,13 +3935,17 @@ The broker carries **no JSON body**. Insula uses `Stream::publish` and waits for
 a JetStream `PublishReceipt` in its own drain task. A notice contains:
 
 - message id: lowercase-hex SHA-256 of the canonical identity object
-  `{provider, account, person, epoch, seq}`, omitting `account` and `person` when absent. Keys are
+  `{provider, account, person, epoch, seq}`, omitting `account` and `person` when the row has
+  none. The object has the `account` even when the header is left out. Keys are
   sorted, strings use JSON escaping, and the unsigned integer sequence is exact
   (including values above 2^53);
 - digest: SHA-256 of the exact compact JSON body bytes;
 - small headers: `kind=quota_sampled`, `provider`, optional `account`, optional
   `person` (the row's `personId`), `epoch`,
   and decimal `seq`. The SDK supplies `Nats-Msg-Id` and `Ck-Content-Digest`.
+  The `account` header is left out when the value is an email address, as for
+  Antigravity, so no address reaches the broker. A notice without it doesn't say
+  that the row has no account: read `account` from the body.
 
 Fetch the body on insula's management route:
 
@@ -3958,11 +3962,18 @@ compact JSON serialization of `result.body` (the exact body substring in the
 response); do not pretty-print or reorder its fields before hashing.
 
 `body` is the same account entry `Registry::get_usage` serves, with the same
-optional-field/absence semantics: `provider`, `apiProvider`, `account`, `personId`, `source`,
-`fetchedAt`, `stale`, `usage`, the `spend` pools, `savedResets`, `errorClass`, and
-`error`, **minus `accountInfo`**, plus `epoch` and `seq`. No email, organization
-display name, token, or credential id is added to the body or hints. This keeps
-the existing `usage.get` wire spelling (`spend`, not a second `pools` field).
+optional-field/absence semantics: `provider`, `apiProvider`, `account`, `personId`,
+`credentialRef`, `source`, `fetchedAt`, `stale`, `usage`, the `spend` pools,
+`savedResets`, `errorClass`, and `error`, **minus `accountInfo`**, plus `epoch` and
+`seq`. This keeps the existing `usage.get` wire spelling (`spend`, not a second
+`pools` field).
+
+The body can identify someone just as `usage.get` can: `account` can be an email
+address, and `credentialRef` can end in a label that was chosen when the credential
+was stored. It is there because an entry without `account` needs it to tell two keys
+of one provider apart ([8.1](#81-fields-on-the-account-not-the-window)). Hide both
+wherever you hide identifying details. The body has no organization display name and
+no token, and the headers have no credential id.
 
 Bodies live only in process memory: the newest 16 per quota account key, with
 a global cap of 1024 bodies. `event_not_found` means unknown, evicted, or from

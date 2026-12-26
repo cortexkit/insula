@@ -224,7 +224,7 @@ async fn served(registry: Arc<Registry>) -> Vec<u8> {
     let serve = Arc::new(ServeCounters::default());
     let (tx, mut rx) = mpsc::channel(1);
     let get = request(5, 7, 91, USAGE_GET_OP, false);
-    handle_usage_request(get, &tx, &registry, &serve)
+    handle_usage_request(RouteRequest::read(get), &tx, &registry, &serve)
         .await
         .unwrap();
     rx.recv().await.unwrap().body
@@ -360,7 +360,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     let (tx, mut rx) = mpsc::channel(1);
     let registry = Arc::new(Registry::new(vec![]));
     let refused = request(5, 7, 91, REQUEST_SAVED_RESET_OP, false);
-    handle_usage_request(refused, &tx, &registry, &serve)
+    handle_usage_request(RouteRequest::read(refused), &tx, &registry, &serve)
         .await
         .unwrap();
     let refused = rx.recv().await.unwrap().body;
@@ -383,41 +383,14 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     ));
     files.push(("README.md".into(), README.as_bytes().to_vec()));
 
-    let mut sums = String::new();
-    for (name, bytes) in &files {
-        use sha2::Digest as _;
-        sums.push_str(&format!("{:x}  {name}\n", sha2::Sha256::digest(bytes)));
-    }
-    files.push(("SHA256SUMS".into(), sums.into_bytes()));
-    files
+    with_checksums(files)
 }
 
 #[tokio::test]
 async fn committed_saved_reset_v1_vectors_match() {
-    let directory =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/saved-reset-v1");
-    let files = generated_files().await;
-    if std::env::var_os("INSULA_WRITE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        std::fs::create_dir_all(&directory).unwrap();
-        for (name, bytes) in &files {
-            std::fs::write(directory.join(name), bytes).unwrap();
-        }
-    }
-    let mut differences: Vec<String> = files
-        .iter()
-        .filter(|(name, bytes)| std::fs::read(directory.join(name)).ok().as_ref() != Some(bytes))
-        .map(|(name, _)| name.clone())
-        .collect();
-    // A file that the code doesn't make would ship unchecked.
-    for entry in std::fs::read_dir(&directory).into_iter().flatten() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        if !files.iter().any(|(expected, _)| *expected == name) {
-            differences.push(name);
-        }
-    }
-    assert!(
-        differences.is_empty(),
-        "committed saved-reset v1 vectors differ: {}. Regenerate with INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_saved_reset_v1_vectors_match",
-        differences.join(", ")
+    assert_committed_vectors(
+        "saved-reset-v1",
+        generated_files().await,
+        "committed_saved_reset_v1_vectors_match",
     );
 }

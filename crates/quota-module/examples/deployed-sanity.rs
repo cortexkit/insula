@@ -23,7 +23,7 @@ use std::time::Duration;
 // example must decode with the exact same type definition the module serves, and
 // a separate dependency line here could drift to a different version of the
 // shared crate while still compiling.
-use quota_core::{model::ProviderUsage, wire_sanity};
+use quota_core::{config::QuotaConfig, model::ProviderUsage, wire_sanity, Registry};
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -71,6 +71,7 @@ async fn main() {
     // with what resolved identity this tick, so pinning names would fail on an
     // ordinary degraded lane. What must hold is that the key EXISTS, is an array,
     // and names only registered providers -- a rename or a dropped key reddens.
+    // A name without an entry is right: it says that the provider has no account.
     //
     // Three failure modes, each driven against the live module rather than argued:
     //   key absent / renamed   -> the .get() arm below, "must carry completeProviders"
@@ -91,21 +92,16 @@ async fn main() {
     let entries: Vec<ProviderUsage> = serde_json::from_value(body["result"].clone())
         .expect("usage.get result must decode as ProviderUsage[]");
 
-    // Cross-checked against the SERVED set rather than a hardcoded list, because a
-    // hardcoded list is a second copy of the registry that drifts on the next
-    // provider added. A name here that no entry carries means the completeness
-    // claim references a provider this response never mentioned -- which is the
-    // shape that would authorise pruning accounts under a name nobody served.
-    let served: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .map(|entry| entry.provider.as_str())
-        .collect();
-    for name in &complete {
-        assert!(
-            served.contains(name.as_str()),
-            "completeProviders names {name:?}, which no entry in this same response carries"
-        );
-    }
+    // The registry this checker was built with, not a hardcoded list, which would
+    // drift on the next provider added. It only names its providers here; nothing
+    // is fetched.
+    let registry = Registry::with_defaults(QuotaConfig::default(), None);
+    let registered = registry.provider_names();
+    let mut name_findings = unregistered(
+        "completeProviders",
+        complete.iter().map(String::as_str),
+        &registered,
+    );
 
     // Decoding through the wire type rather than reading JSON keys by hand is
     // deliberate: a field renamed in the shared crate has to fail here, instead
@@ -121,14 +117,12 @@ async fn main() {
     // The drop ring's records join to these entries by `(provider, account)`, and
     // that join is the whole point of the account field: detection runs per
     // CREDENTIAL, so one reset seen through two credentials writes two records, and
-    // collapsing them is the only way to count events. An id naming no account this
-    // provider publishes would be a stale or crossed identity -- the failure a
-    // non-empty-string check passes straight through.
+    // collapsing them is the only way to count events.
     //
     // Deliberately AFTER the drops page is read and shape-checked, so the ordering
     // property holds: a broken drops operation still fails before usage.get is
     // consulted at all.
-    check_drop_account_join(&drops, &entries);
+    name_findings.extend(check_drop_account_join(&drops, &entries, &registered));
 
     if entries.is_empty() {
         match filter.as_deref() {
@@ -138,7 +132,7 @@ async fn main() {
         // Health is a separate axis and is still worth reporting: an empty array
         // is exactly when a consumer consults it, so suppressing it here would
         // hide the answer at the moment it is asked for.
-        for finding in &health_findings {
+        for finding in health_findings.iter().chain(&name_findings) {
             println!("  {finding}");
         }
         std::process::exit(2);
@@ -179,6 +173,7 @@ async fn main() {
         .iter()
         .chain(health_findings.iter())
         .chain(signal_findings.iter())
+        .chain(name_findings.iter())
         .collect();
     if !findings.is_empty() {
         println!("findings: {}", findings.len());
@@ -387,59 +382,82 @@ async fn check_health_identity(stream: &mut tokio::net::TcpStream) -> Vec<String
     Vec::new()
 }
 
-/// Check the shape a consumer polls for events, on the deployed module.
+/// Names in `field` that no registered provider has, one finding each.
 ///
-/// Deliberately not "did it return 200". The three fields a consumer needs are
-/// exactly the three that make an empty page readable, and an empty ring -- the
-/// ordinary state on a quiet host -- is when they are easiest to get wrong,
-/// because every assertion about the records themselves passes vacuously.
-/// Every attributed drop record must name an account `usage.get` publishes for the
-/// same provider.
+/// The registry is this checker's own build. A deployed module of another version
+/// can know a provider that this one doesn't, so the finding says so.
+fn unregistered<'a>(
+    field: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    registered: &[&str],
+) -> Vec<String> {
+    let unknown: std::collections::BTreeSet<&str> = names
+        .into_iter()
+        .filter(|name| !registered.contains(name))
+        .collect();
+    unknown
+        .into_iter()
+        .map(|name| {
+            format!(
+                "{field} names {name:?}, which this checker's build doesn't register: a wrong \
+                 name, or a deployed module of another version"
+            )
+        })
+        .collect()
+}
+
+/// Join the drop records to the accounts `usage.get` publishes now, and report
+/// the records of a provider that isn't registered.
 ///
-/// Silent on records with no account: a cookie lane resolves no identity,
-/// and those records genuinely cannot be attributed or collapsed. Silent too when
-/// the provider publishes no accounts at all right now -- the ring outlives the
-/// slots that wrote it, so a credential removed since a drop was recorded leaves a
-/// record nothing can join, which is a property of a ring rather than a defect.
-///
-/// What it does catch: an id that names SOMETHING, for a provider that is
-/// currently publishing accounts, and is not one of them.
-fn check_drop_account_join(page: &serde_json::Value, entries: &[ProviderUsage]) {
+/// A record whose account isn't published is counted, not reported: the ring
+/// outlives the slots that wrote it, so removing an account leaves its records
+/// behind. Records without an account are counted apart: a cookie lane resolves no
+/// identity, and those cannot be attributed or collapsed.
+fn check_drop_account_join(
+    page: &serde_json::Value,
+    entries: &[ProviderUsage],
+    registered: &[&str],
+) -> Vec<String> {
     let Some(drops) = page["drops"].as_array() else {
-        return;
+        return Vec::new();
     };
     let mut joined = 0usize;
+    let mut gone = 0usize;
     let mut unattributed = 0usize;
     for drop in drops {
         let Some(account) = drop["account"].as_str() else {
             unattributed += 1;
             continue;
         };
-        let provider = drop["provider"].as_str().unwrap_or_default();
-        let known: Vec<&str> = entries
-            .iter()
-            .filter(|entry| entry.provider == provider)
-            .filter_map(|entry| entry.account.as_deref())
-            .collect();
-        if known.is_empty() {
-            continue;
+        let published = entries.iter().any(|entry| {
+            drop["provider"] == entry.provider && entry.account.as_deref() == Some(account)
+        });
+        if published {
+            joined += 1;
+        } else {
+            gone += 1;
         }
-        assert!(
-            known.contains(&account),
-            "drop record names account {account} for {provider}, but usage.get \
-             publishes {known:?} -- a drop that joins to no entry cannot be counted"
-        );
-        joined += 1;
     }
     // The denominators, so a clean line is readable: zero joined because nothing
     // was attributable reads very differently from zero joined because the check
     // never ran.
     println!(
         "  usage.drops join: {joined} record(s) joined to an entry, \
+         {gone} of an account not published now, \
          {unattributed} unattributable (no identity on that lane)"
     );
+    let providers = drops
+        .iter()
+        .map(|drop| drop["provider"].as_str().unwrap_or_default());
+    unregistered("usage.drops", providers, registered)
 }
 
+/// Check the shape a consumer polls for events, on the deployed module.
+///
+/// Deliberately not "did it return 200". The three fields a consumer needs are
+/// exactly the three that make an empty page readable, and an empty ring -- the
+/// ordinary state on a quiet host -- is when they are easiest to get wrong,
+/// because every assertion about the records themselves passes vacuously.
 fn check_drop_page(page: &serde_json::Value) {
     let epoch = page["epoch"].as_str().unwrap_or_else(|| {
         panic!("usage.drops must state an epoch, or a held cursor cannot be validated: {page}")
@@ -509,11 +527,6 @@ fn check_drop_page(page: &serde_json::Value) {
         // cookie lane resolves no identity, and those records genuinely
         // cannot be collapsed -- so the check is on the value when present, not on
         // presence.
-        //
-        // The join is asserted rather than the shape: an id here that names no
-        // account `usage.get` publishes for the same provider would be a stale or
-        // crossed identity, which is the failure this field can have that a
-        // non-empty-string check would pass straight through.
         if let Some(account) = drop.get("account") {
             let account = account.as_str().unwrap_or_else(|| {
                 panic!("account must be a string when present, never null: {drop}")
@@ -523,7 +536,7 @@ fn check_drop_page(page: &serde_json::Value) {
                 "an empty account is worse than an absent one -- it claims an \
                  attribution that cannot be joined: {drop}"
             );
-            // The JOIN against `usage.get` is checked separately, after those
+            // The JOIN against `usage.get` is counted separately, after those
             // entries exist: this page is read FIRST on purpose, so that a broken
             // drops operation cannot hide behind clean usage reporting.
         }
@@ -554,4 +567,54 @@ fn check_drop_page(page: &serde_json::Value) {
         "  usage.drops: epoch {epoch}, next {next}, {} record(s) retained",
         drops.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const REGISTERED: &[&str] = &["codex", "factory"];
+
+    #[test]
+    fn a_complete_provider_may_have_no_entry_but_must_be_registered() {
+        let check =
+            |names: &[&str]| unregistered("completeProviders", names.iter().copied(), REGISTERED);
+        // `factory` answered that it has no account; `codex` has entries.
+        assert_eq!(check(&["codex", "factory"]), Vec::<String>::new());
+        let findings = check(&["codex", "factroy"]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].contains("\"factroy\""), "{findings:?}");
+        // The names a real build registers, and nothing is fetched for them.
+        let registry = Registry::with_defaults(QuotaConfig::default(), None);
+        assert!(registry.provider_names().contains(&"factory"));
+    }
+
+    fn page(provider: &str, account: &str) -> serde_json::Value {
+        json!({"epoch":"synthetic", "oldestRetained":1, "next":2, "drops":[
+            {"seq":1, "at":"2026-01-01T00:00:00Z", "provider":provider,
+                "account":account, "observedContinuously":true}]})
+    }
+
+    #[test]
+    fn a_drop_may_outlive_its_account_but_not_name_an_unknown_provider() {
+        let survivor: ProviderUsage =
+            serde_json::from_value(json!({"provider":"codex", "account":"kept"})).unwrap();
+        let check = |provider: &str, account: &str| {
+            let page = page(provider, account);
+            check_drop_page(&page);
+            check_drop_account_join(&page, std::slice::from_ref(&survivor), REGISTERED)
+        };
+        assert_eq!(check("codex", "kept"), Vec::<String>::new());
+        assert_eq!(check("codex", "removed"), Vec::<String>::new());
+        let findings = check("codxe", "kept");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].contains("\"codxe\""), "{findings:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "an empty account is worse than an absent one")]
+    fn a_drop_with_an_empty_account_is_still_refused() {
+        check_drop_page(&page("codex", " "));
+    }
 }

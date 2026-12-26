@@ -9,7 +9,7 @@ use cortexkit_bus_testkit::{
     BusOptions, BusServer, PreloadedAccount,
 };
 use cortexkit_bus_trait::ContentDigest;
-use quota_core::model::ProviderUsage;
+use quota_core::{model::ProviderUsage, UsageSnapshot};
 use quota_module::bus::{QuotaSamples, EVENT_NAME};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -21,6 +21,13 @@ fn entry(at: &str) -> ProviderUsage {
         "accountInfo":{"email":"private@example.com", "orgName":"private org"}}),
     )
     .unwrap()
+}
+
+fn taken(entries: Vec<ProviderUsage>) -> UsageSnapshot {
+    UsageSnapshot {
+        entries,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
@@ -109,7 +116,9 @@ async fn private_bus_quota_notice_and_events_get_body_round_trip() {
             .await
             .unwrap();
         let samples = QuotaSamples::new("run-epoch".into());
-        samples.observe(vec![entry("2026-01-01T00:00:00Z")]).await;
+        samples
+            .observe(taken(vec![entry("2026-01-01T00:00:00Z")]))
+            .await;
         assert!(samples.publish_pending(&connection, &names).await.unwrap());
         let notice = stream.get_raw_message(1).await.unwrap();
         assert_eq!(notice.subject.as_str(), subject);
@@ -140,13 +149,17 @@ async fn private_bus_quota_notice_and_events_get_body_round_trip() {
         assert!(!serde_json::to_string(body)
             .unwrap()
             .contains("private@example.com"));
-        samples.observe(vec![entry("2026-01-01T00:00:00Z")]).await;
+        samples
+            .observe(taken(vec![entry("2026-01-01T00:00:00Z")]))
+            .await;
         assert!(
             !samples.publish_pending(&connection, &names).await.unwrap(),
             "unchanged turn must not publish"
         );
         assert!(stream.get_raw_message(2).await.is_err());
-        samples.observe(vec![entry("2026-01-01T00:01:00Z")]).await;
+        samples
+            .observe(taken(vec![entry("2026-01-01T00:01:00Z")]))
+            .await;
         assert!(samples.publish_pending(&connection, &names).await.unwrap());
         let second = stream.get_raw_message(2).await.unwrap();
         let headers = second.headers;

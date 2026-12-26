@@ -404,7 +404,7 @@ async fn saved_reset_marks_slot_due_and_refresh_emits_watch_change() {
     bind(&mut wire, 1, callosum(), Some("fed-phone:synthetic-fp")).await;
     wire.serve
         .samples
-        .observe(registry.get_usage(None).await)
+        .observe(registry.usage_snapshot(None).await)
         .await;
     wire.subscribe(5, 1, 703).await;
     wire.recv().await;
@@ -434,7 +434,7 @@ async fn saved_reset_marks_slot_due_and_refresh_emits_watch_change() {
     registry.refresh_tick(&CancellationToken::new()).await;
     wire.serve
         .samples
-        .observe(registry.get_usage(None).await)
+        .observe(registry.usage_snapshot(None).await)
         .await;
     let changed = notice(wire.recv().await, 5, 1, 703);
     assert_eq!(changed["provider"], "codex");

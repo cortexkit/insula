@@ -655,16 +655,44 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
             ));
         }
 
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        for entry in siblings {
-            if let Some(account) = entry.account.as_deref() {
-                *seen.entry(account).or_default() += 1;
+        // Two people in one ChatGPT workspace are two rows with one `account`,
+        // so a Codex row is one of its kind by account and person. A person on
+        // any other provider's row must not hide a duplicate account.
+        fn person<'a>(provider: &str, entry: &'a ProviderUsage) -> Option<&'a str> {
+            if provider == crate::codex::PROVIDER_NAME {
+                entry.person_id.as_deref()
+            } else {
+                None
             }
         }
-        for (account, count) in seen {
-            if count > 1 {
+        let mut seen: BTreeMap<&str, BTreeMap<Option<&str>, usize>> = BTreeMap::new();
+        for entry in siblings {
+            if let Some(account) = entry.account.as_deref() {
+                *seen
+                    .entry(account)
+                    .or_default()
+                    .entry(person(provider, entry))
+                    .or_default() += 1;
+            }
+        }
+        for (account, people) in seen {
+            for (person, count) in &people {
+                if *count > 1 {
+                    let whose = if person.is_some() {
+                        "person of the account"
+                    } else {
+                        "account"
+                    };
+                    report.findings.push(format!(
+                        "{provider}/{account}: {count} entries for one {whose}"
+                    ));
+                }
+            }
+            // The row without a person is the whole workspace merged, so beside a
+            // person's row it counts that person's allowance twice.
+            if people.len() > 1 && people.keys().any(Option::is_none) {
                 report.findings.push(format!(
-                    "{provider}/{account}: {count} entries for one account"
+                    "{provider}/{account}: entries with and without a personId for one account"
                 ));
             }
         }
@@ -2357,6 +2385,46 @@ mod tests {
                 .any(|f| f.contains("2 entries for one account")),
             "{:?}",
             report.findings
+        );
+    }
+
+    /// Two people in one ChatGPT workspace are two rows with one account, as the
+    /// published vector shows. The same person twice, a person beside the merged
+    /// row, and a person on another provider's duplicate are still faults.
+    #[test]
+    fn a_codex_workspace_may_have_one_entry_per_person_and_no_more() {
+        let envelope: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/quota-wire-v4/usage-get-seats.json"
+        ))
+        .unwrap();
+        let seats: Vec<ProviderUsage> = serde_json::from_value(envelope["result"].clone()).unwrap();
+        let findings =
+            |entries: &[ProviderUsage]| check_entries(entries, at("2026-07-14T12:00:00Z")).findings;
+        assert_eq!(seats.len(), 2);
+        assert_eq!(findings(&seats), Vec::<String>::new());
+
+        let twice = findings(&[seats[0].clone(), seats[0].clone()]);
+        assert_eq!(twice.len(), 1, "{twice:?}");
+        assert!(twice[0].contains("2 entries for one person"), "{twice:?}");
+
+        let mut merged = seats[1].clone();
+        merged.person_id = None;
+        let mixed = findings(&[seats[0].clone(), merged]);
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert!(
+            mixed[0].contains("with and without a personId"),
+            "{mixed:?}"
+        );
+
+        let elsewhere = seats.into_iter().map(|mut entry| {
+            entry.provider = "claude".into();
+            entry
+        });
+        let elsewhere = findings(&elsewhere.collect::<Vec<_>>());
+        assert_eq!(elsewhere.len(), 1, "{elsewhere:?}");
+        assert!(
+            elsewhere[0].contains("2 entries for one account"),
+            "{elsewhere:?}"
         );
     }
 

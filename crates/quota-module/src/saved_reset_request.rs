@@ -41,7 +41,7 @@ impl RoutingRoutes {
 
 /// Answer the question. The caller is checked before its parameters are read.
 pub(super) async fn answer(
-    body: &serde_json::Value,
+    request: &UsageRequest,
     routing: bool,
     writer: &mpsc::Sender<Frame>,
     registry: &Arc<Registry>,
@@ -55,7 +55,11 @@ pub(super) async fn answer(
         );
         return send_route_error(writer, serve, reply, "forbidden", &message).await;
     }
-    let question = match Question::from_params(&body["params"]) {
+    let params: serde_json::Value = match request.params() {
+        Ok(params) => params,
+        Err(error) => return send_undecodable(writer, serve, reply, error).await,
+    };
+    let question = match Question::from_params(&params) {
         Ok(question) => question,
         Err(message) => {
             return send_route_error(writer, serve, reply, "invalid_request", &message).await

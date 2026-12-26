@@ -108,8 +108,8 @@ async fn after_turn_observer_receives_the_serving_snapshot() {
     let cancel = CancellationToken::new();
     let observed = Mutex::new(Vec::new());
     registry
-        .refresh_loop_observed(cancel.clone(), |entries| {
-            *observed.lock().unwrap() = entries;
+        .refresh_loop_observed(cancel.clone(), |snapshot| {
+            *observed.lock().unwrap() = snapshot.entries;
             cancel.cancel();
             std::future::ready(())
         })

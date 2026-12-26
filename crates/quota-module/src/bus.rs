@@ -15,7 +15,7 @@ use base64::Engine;
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
 use cortexkit_bus_trait::{ContentDigest, Headers, Stream};
-use quota_core::model::ProviderUsage;
+use quota_core::UsageSnapshot;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -44,6 +44,8 @@ struct Sample {
 
 #[derive(Default)]
 struct Pending {
+    /// The number of the newest snapshot that `offer` accepted.
+    newest: u64,
     queue: VecDeque<Sample>,
     current: BTreeMap<Key, Value>,
     seen: HashMap<Key, Value>,
@@ -96,14 +98,16 @@ impl QuotaSamples {
         }
     }
 
-    /// Called once after a refresher turn, with the same filtered entries that
-    /// usage.get serves. Only local enqueue work is allowed at this boundary.
-    pub async fn observe(&self, entries: Vec<ProviderUsage>) {
-        self.offer(entries);
+    /// Called after a refresher turn and after a forwarded call reading, with
+    /// the same filtered entries that usage.get serves. Only local enqueue work
+    /// is allowed at this boundary.
+    pub async fn observe(&self, snapshot: UsageSnapshot) {
+        self.offer(snapshot);
     }
 
-    fn offer(&self, entries: Vec<ProviderUsage>) {
-        let current = entries
+    fn offer(&self, snapshot: UsageSnapshot) {
+        let current = snapshot
+            .entries
             .into_iter()
             .filter_map(|entry| {
                 let mut value = serde_json::to_value(entry).ok()?;
@@ -117,6 +121,13 @@ impl QuotaSamples {
             })
             .collect::<BTreeMap<_, _>>();
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        // The refresher and each forwarded reading take and offer a snapshot on
+        // their own task. One that was overtaken here would publish an older
+        // reading under a newer sequence, or report a new account as removed.
+        if snapshot.number < pending.newest {
+            return;
+        }
+        pending.newest = snapshot.number;
         let absent = pending
             .queue
             .iter()
@@ -183,7 +194,9 @@ impl QuotaSamples {
             ("epoch".into(), self.epoch.clone()),
             ("seq".into(), seq.to_string()),
         ]);
-        if let Some(account) = &key.1 {
+        // The bus delivers headers to every subscriber, so an account id that is
+        // an email address stays in the body, which a reader has to fetch.
+        if let Some(account) = key.1.as_ref().filter(|account| !account.contains('@')) {
             headers.insert("account".into(), account.clone());
         }
         if let Some(person) = &key.2 {
@@ -649,12 +662,12 @@ mod tests {
             .refresh_tick(&tokio_util::sync::CancellationToken::new())
             .await;
         let samples = super::QuotaSamples::new(registry.drop_page(None).await.epoch);
-        samples.observe(registry.get_usage(None).await).await;
+        samples.observe(registry.usage_snapshot(None).await).await;
         assert!(samples.pop().is_some());
         let result = registry.observe_calls(quota_core::call_observations::ObservationWriter::Broca, vec![serde_json::json!({"provider":"claude", "credentialId":"oauth:claude:synthetic", "observedAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 1000,
             "headers":{"anthropic-ratelimit-unified-5h-utilization":"0.95"}})]);
         assert_eq!(result.accepted, 1);
-        samples.observe(registry.get_usage(None).await).await;
+        samples.observe(registry.usage_snapshot(None).await).await;
         let sample = samples
             .pop()
             .expect("call reading must queue a quota sample");
@@ -663,6 +676,15 @@ mod tests {
         assert!(samples.pop().is_none());
     }
     use super::*;
+    use quota_core::model::ProviderUsage;
+
+    /// Entries as a snapshot, for a test in which the order of arrival is right.
+    fn taken(entries: Vec<ProviderUsage>) -> UsageSnapshot {
+        UsageSnapshot {
+            entries,
+            ..Default::default()
+        }
+    }
 
     fn entry(account: Option<&str>, at: &str) -> ProviderUsage {
         let mut value = json!({"provider":"deepseek", "source":"api", "fetchedAt":at,
@@ -678,7 +700,7 @@ mod tests {
     async fn account_metadata_never_enters_a_sample() {
         let samples = QuotaSamples::new("epoch".into());
         samples
-            .observe(vec![entry(Some("a"), "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(Some("a"), "2026-01-01T00:00:00Z")]))
             .await;
         let s = samples.pop().unwrap();
         assert!(
@@ -688,6 +710,69 @@ mod tests {
         let encoded = serde_json::to_string(&s.body).unwrap();
         assert!(!encoded.contains("private@example.com"));
         assert!(!s.headers.values().any(|v| v.contains("private")));
+    }
+
+    /// The body is the row of `usage.get` without `accountInfo`. An account that
+    /// is an email address is named there and to local watches, never in the
+    /// headers.
+    #[tokio::test]
+    async fn a_sample_has_exactly_the_agreed_body_and_headers() {
+        let row = |account: &str| {
+            json!({
+                "provider":"antigravity", "apiProvider":"google", "account":account,
+                "personId":"person-1", "credentialRef":"antigravity:google:label",
+                "source":"vault", "fetchedAt":"2026-01-01T00:00:00Z",
+                "stale":{"since":"2026-01-01T00:05:00Z","class":"upstream_failed"},
+                "usage":{"primary":{"usedPercent":25.0}},
+                "spend":[{"id":"credits","label":"Credits","funding":"purchased","basis":"reported"}],
+                "savedResets":{"availableCount":1,"credits":[]},
+                "errorClass":"upstream_failed", "error":"synthetic failure",
+            })
+        };
+        for (account, named_in_headers) in [("account-1", true), ("person@example.com", false)] {
+            let mut served = row(account);
+            served["accountInfo"] = json!({"email":"private@example.com","orgName":"private org"});
+            let samples = QuotaSamples::new("epoch".into());
+            let watch = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+                5,
+                7,
+                91,
+                Vec::new(),
+            )
+            .unwrap();
+            samples.watches.subscribe(&watch).unwrap();
+            samples.watches.try_next().unwrap();
+            samples
+                .observe(taken(vec![serde_json::from_value(served).unwrap()]))
+                .await;
+
+            let sample = samples.pop().unwrap();
+            let mut body = row(account);
+            body["epoch"] = json!("epoch");
+            body["seq"] = json!(1);
+            assert_eq!(sample.body, body);
+            let mut headers = vec![
+                ("kind", "quota_sampled"),
+                ("provider", "antigravity"),
+                ("person", "person-1"),
+                ("epoch", "epoch"),
+                ("seq", "1"),
+            ];
+            if named_in_headers {
+                headers.push(("account", account));
+            }
+            let headers: Headers = headers
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            assert_eq!(sample.headers, headers);
+
+            let notice = samples.watches.try_next().unwrap();
+            let notice: Value = serde_json::from_slice(&notice.body).unwrap();
+            assert_eq!(notice["account"], account);
+        }
     }
 
     /// Two seats of one workspace are two samples, each carrying a `person`
@@ -701,7 +786,7 @@ mod tests {
             entry
         };
         samples
-            .observe(vec![seat(Some("person-1")), seat(Some("person-2"))])
+            .observe(taken(vec![seat(Some("person-1")), seat(Some("person-2"))]))
             .await;
         let first = samples.pop().unwrap();
         let second = samples.pop().unwrap();
@@ -719,9 +804,12 @@ mod tests {
 
         let merged_samples = QuotaSamples::new("epoch".into());
         let plain = QuotaSamples::new("epoch".into());
-        merged_samples.observe(vec![seat(None)]).await;
+        merged_samples.observe(taken(vec![seat(None)])).await;
         plain
-            .observe(vec![entry(Some("workspace-1"), "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(
+                Some("workspace-1"),
+                "2026-01-01T00:00:00Z",
+            )]))
             .await;
         let merged = merged_samples.pop().unwrap();
         let plain = plain.pop().unwrap();
@@ -736,22 +824,24 @@ mod tests {
     async fn unchanged_turn_emits_nothing_and_changed_reading_advances_per_key() {
         let samples = QuotaSamples::new("epoch".into());
         let first = entry(Some("a"), "2026-01-01T00:00:00Z");
-        samples.observe(vec![first.clone(), first.clone()]).await;
+        samples
+            .observe(taken(vec![first.clone(), first.clone()]))
+            .await;
         assert_eq!(samples.pop().unwrap().body["seq"], 1);
         assert!(samples.pop().is_none(), "one sample per key per turn");
-        samples.observe(vec![first.clone()]).await;
+        samples.observe(taken(vec![first.clone()])).await;
         assert!(
             samples.pop().is_none(),
             "an unchanged turn must publish nothing"
         );
         samples
-            .observe(vec![first, entry(Some("b"), "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![first, entry(Some("b"), "2026-01-01T00:00:00Z")]))
             .await;
         let b = samples.pop().unwrap();
         assert_eq!(b.key.1.as_deref(), Some("b"));
         assert_eq!(b.body["seq"], 1);
         samples
-            .observe(vec![entry(Some("a"), "2026-01-01T00:01:00Z")])
+            .observe(taken(vec![entry(Some("a"), "2026-01-01T00:01:00Z")]))
             .await;
         assert_eq!(samples.pop().unwrap().body["seq"], 2);
     }
@@ -762,7 +852,7 @@ mod tests {
         let retained = entry(Some("retained"), "2026-01-01T00:00:00Z");
         let removed = entry(Some("removed"), "2026-01-01T00:00:00Z");
         samples
-            .observe(vec![retained.clone(), removed.clone()])
+            .observe(taken(vec![retained.clone(), removed.clone()]))
             .await;
         assert!(samples.pop().is_some());
         assert!(samples.pop().is_some());
@@ -782,7 +872,7 @@ mod tests {
             1
         );
 
-        samples.observe(vec![retained.clone()]).await;
+        samples.observe(taken(vec![retained.clone()])).await;
 
         let removal = samples.watches.try_next().expect(
             "removing an account must invalidate watches even when survivors are unchanged",
@@ -794,10 +884,10 @@ mod tests {
         assert!(removal.get("usage").is_none());
         assert!(samples.pop().is_none());
 
-        samples.observe(vec![retained.clone()]).await;
+        samples.observe(taken(vec![retained.clone()])).await;
         assert!(samples.watches.try_next().is_none());
 
-        samples.observe(vec![retained, removed]).await;
+        samples.observe(taken(vec![retained, removed])).await;
         let returned = samples.watches.try_next().unwrap();
         let returned: Value = serde_json::from_slice(&returned.body).unwrap();
         assert_eq!(returned["seq"], 3);
@@ -808,23 +898,76 @@ mod tests {
         assert_eq!(sample.body["seq"], 2);
     }
 
+    /// A turn that is overtaken between its snapshot and its offer must not put
+    /// the older reading back, neither in the queue nor for a reconnect.
+    #[tokio::test]
+    async fn a_reading_that_was_overtaken_is_not_published_as_the_newer_one() {
+        let registry = quota_core::Registry::new(vec![Box::new(ClaudePoll)]);
+        registry.refresh_tick(&CancellationToken::new()).await;
+        let samples = QuotaSamples::new("epoch".into());
+        let overtaken = registry.usage_snapshot(None).await;
+        let result = registry.observe_calls(
+            quota_core::call_observations::ObservationWriter::Broca,
+            vec![
+                json!({"provider":"claude", "credentialId":"oauth:claude:synthetic",
+                "observedAtMs":now_ms() + 1000,
+                "headers":{"anthropic-ratelimit-unified-5h-utilization":"0.95"}}),
+            ],
+        );
+        assert_eq!(result.accepted, 1);
+        samples.observe(registry.usage_snapshot(None).await).await;
+        samples.observe(overtaken).await;
+
+        let used = |sample: Sample| sample.body["usage"]["primary"]["usedPercent"].clone();
+        assert_eq!(used(samples.pop().unwrap()), 95.0);
+        assert!(
+            samples.pop().is_none(),
+            "the overtaken reading must not follow the newer one"
+        );
+        samples.replay_current();
+        assert_eq!(used(samples.pop().unwrap()), 95.0);
+    }
+
+    /// An overtaken snapshot without a new account must not withdraw it.
+    #[tokio::test]
+    async fn an_overtaken_snapshot_does_not_report_a_new_account_as_removed() {
+        let at = "2026-01-01T00:00:00Z";
+        let snapshot = |number, accounts: &[&str]| UsageSnapshot {
+            entries: accounts.iter().map(|id| entry(Some(id), at)).collect(),
+            number,
+            ..Default::default()
+        };
+        let samples = QuotaSamples::new("epoch".into());
+        samples.observe(snapshot(1, &["old"])).await;
+        samples.observe(snapshot(3, &["old", "new"])).await;
+        samples.observe(snapshot(2, &["old"])).await;
+        let queued = [samples.pop().unwrap(), samples.pop().unwrap()];
+        assert_eq!(queued.map(|s| s.body["account"].clone()), ["old", "new"]);
+        assert_eq!(samples.metrics()["quotaSamplesDropped"], 0);
+
+        samples.observe(snapshot(4, &["old"])).await;
+        samples.replay_current();
+        assert_eq!(samples.pop().unwrap().body["account"], "old");
+        assert!(samples.pop().is_none(), "a real removal still counts");
+    }
+
     #[tokio::test]
     async fn unlabelled_rows_are_keys_and_absent_rows_are_withheld() {
         let samples = QuotaSamples::new("epoch".into());
         samples
-            .observe(vec![entry(None, "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(None, "2026-01-01T00:00:00Z")]))
             .await;
         let first = samples.pop().unwrap();
         assert_eq!(first.key, ("deepseek".into(), None, None));
         assert!(!first.headers.contains_key("account"));
         samples
-            .observe(vec![entry(None, "2026-01-01T00:01:00Z")])
+            .observe(taken(vec![entry(None, "2026-01-01T00:01:00Z")]))
             .await;
         assert_eq!(samples.pop().unwrap().body["seq"], 2);
         samples
-            .observe(vec![entry(None, "2026-01-01T00:02:00Z")])
+            .observe(taken(vec![entry(None, "2026-01-01T00:02:00Z")]))
             .await;
-        samples.observe(vec![]).await;
+        samples.observe(taken(vec![])).await;
         assert!(samples.pop().is_none());
         samples.replay_current();
         assert!(samples.pop().is_none());
@@ -835,7 +978,10 @@ mod tests {
         let samples = QuotaSamples::with_capacity("epoch".into(), 2);
         for minute in 0..3 {
             samples
-                .observe(vec![entry(None, &format!("2026-01-01T00:0{minute}:00Z"))])
+                .observe(taken(vec![entry(
+                    None,
+                    &format!("2026-01-01T00:0{minute}:00Z"),
+                )]))
                 .await;
         }
         assert_eq!(samples.metrics()["quotaSamplesDropped"], 1);
@@ -848,9 +994,9 @@ mod tests {
     async fn refresher_never_waits_for_a_full_publish_queue() {
         let samples = QuotaSamples::with_capacity("epoch".into(), 1);
         samples
-            .observe(vec![entry(None, "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(None, "2026-01-01T00:00:00Z")]))
             .await;
-        let turn = samples.observe(vec![entry(None, "2026-01-01T00:01:00Z")]);
+        let turn = samples.observe(taken(vec![entry(None, "2026-01-01T00:01:00Z")]));
         tokio::time::timeout(Duration::from_millis(100), turn)
             .await
             .expect("refresher must not await publish queue capacity");
@@ -861,7 +1007,7 @@ mod tests {
     async fn cached_body_digest_matches_notice() {
         let samples = QuotaSamples::new("epoch".into());
         samples
-            .observe(vec![entry(Some("a"), "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(Some("a"), "2026-01-01T00:00:00Z")]))
             .await;
         let s = samples.pop().unwrap();
         samples.retain_body(&s);
@@ -886,7 +1032,7 @@ mod tests {
     async fn bodies_have_account_and_global_bounds_and_reconnect_replays_current() {
         let samples = QuotaSamples::new("epoch".into());
         samples
-            .observe(vec![entry(None, "2026-01-01T00:00:00Z")])
+            .observe(taken(vec![entry(None, "2026-01-01T00:00:00Z")]))
             .await;
         let first = samples.pop().unwrap();
         samples.retain_body(&first);
@@ -901,10 +1047,10 @@ mod tests {
         assert_eq!(samples.pending.lock().unwrap().bodies.len(), 16);
         for account in 0..BODY_CAP {
             samples
-                .observe(vec![entry(
+                .observe(taken(vec![entry(
                     Some(&format!("a{account}")),
                     "2026-01-01T00:00:00Z",
-                )])
+                )]))
                 .await;
             samples.retain_body(&samples.pop().unwrap());
         }
