@@ -860,13 +860,32 @@ fn next_slot_after_attempt_inner(
         // timestamp with nothing saying why.
         //
         // Not disclosed when a model reply reported newer usage while this poll
-        // ran: then the reading served is the newest there is.
+        // ran: then the reading served is the newest there is. A reply states only
+        // the two usage windows, so everything else comes from the poll. The next
+        // one can be 15 minutes away while replies arrive.
         let overtaken = prev.status == SlotStatus::Fresh
             && prev
                 .last_call_observation_at
                 .is_some_and(|at| at >= attempt_start);
         if overtaken {
+            let mut entry = prev.entry.clone();
+            if let (Some(entry), Ok(polled)) = (entry.as_mut(), attempt.usage) {
+                if let Some(usage) = entry.usage.as_mut() {
+                    *usage = crate::model::Usage {
+                        primary: usage.primary.take(),
+                        secondary: usage.secondary.take(),
+                        ..polled
+                    };
+                }
+                entry.account_info = attempt.account_info;
+                entry.saved_resets = attempt.saved_resets;
+                entry.spend = attempt.pools;
+            }
             return ProviderSlot {
+                entry,
+                // Either one can take it back: the reply because the account is
+                // full, the poll because its saved reset is gone.
+                relax_eligible: prev.relax_eligible && attempt.relax_eligible,
                 observation,
                 last_success_at: Some(completed),
                 last_attempt_at: Some(attempt_start),
@@ -1508,6 +1527,71 @@ mod tests {
         // A model reply's reading is taken for the same reason.
         let ahead = Utc::now() + chrono::Duration::hours(2);
         assert!(value_time_supersedes(Some(Utc::now()), Some(ahead), true));
+    }
+
+    /// A reply overtook the poll. Its windows and its time stay, and everything
+    /// that a reply can't state is the poll's.
+    #[test]
+    fn a_poll_overtaken_by_a_reply_still_brings_what_the_reply_lacks() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let read = |percent: f64, count: u32, at| {
+            let usage = serde_json::json!({
+                "primary": {"usedPercent": percent}, "secondary": {"usedPercent": percent},
+                "tertiary": {"usedPercent": percent},
+                "extraRateWindows": [{"id": "model", "title": "Model",
+                    "window": {"usedPercent": percent}}]});
+            let usage = serde_json::from_value(usage).unwrap();
+            let observed = Some(AccountObservation::new(Some("A".into()), Some(1)));
+            let resets = SavedResets {
+                available_count: count,
+                ..SavedResets::default()
+            };
+            let info = AccountInfo {
+                email: Some(format!("{count}@example.com")),
+                ..AccountInfo::default()
+            };
+            let mut attempt = FetchAttempt::success(observed, "vault", usage)
+                .with_value_observed_at(at)
+                .with_saved_resets(Some(resets))
+                .with_account_info(Some(info))
+                .with_relax_eligible(count == 2);
+            let pool = serde_json::json!([{"id": count.to_string(), "label": "Credits",
+                "funding": "purchased", "basis": "reported"}]);
+            attempt.pools = serde_json::from_value(pool).unwrap();
+            attempt
+        };
+        let polled_at = Utc::now() - chrono::Duration::seconds(60);
+        let replied_at = polled_at + chrono::Duration::seconds(50);
+        let cold = ProviderSlot::due_now(start, incarnation());
+        let mut held =
+            next_slot_after_attempt(&cold, "codex", read(40.0, 2, polled_at), start, start);
+        // The reply came while the next poll ran.
+        let usage = held.entry.as_mut().unwrap().usage.as_mut().unwrap();
+        usage.primary.as_mut().unwrap().used_percent = 60.0;
+        held.last_success_wall = Some(replied_at);
+        held.last_call_observation_at = Some(end);
+
+        let usage_read_at = replied_at - chrono::Duration::seconds(1);
+        let poll = read(45.0, 1, usage_read_at);
+        let next = next_slot_after_attempt(&held, "codex", poll, start, end);
+        assert_eq!(next.status, SlotStatus::Fresh);
+        assert_eq!(next.last_success_wall, Some(replied_at));
+        assert!(held.relax_eligible);
+        assert!(!next.relax_eligible, "the poll found no reset to count on");
+        let entry = next.entry.unwrap();
+        assert_eq!(entry.saved_resets.unwrap().available_count, 1);
+        assert_eq!(entry.spend.unwrap()[0].id, "1");
+        assert_eq!(
+            entry.account_info.unwrap().email.as_deref(),
+            Some("1@example.com")
+        );
+        let usage = entry.usage.unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 60.0);
+        assert_eq!(usage.secondary.unwrap().used_percent, 40.0);
+        assert_eq!(usage.tertiary.unwrap().used_percent, 45.0);
+        let extra = usage.extra_rate_windows.unwrap().remove(0);
+        assert_eq!(extra.window.unwrap().used_percent, 45.0);
     }
 
     /// The discard path names its reason, because no error will.

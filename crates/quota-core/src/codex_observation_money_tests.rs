@@ -187,7 +187,7 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     assert_eq!(reports.load(Ordering::SeqCst), 0);
 }
 
-/// Lists no saved resets, and once `hold` is set waits for `release` first.
+/// Lists no saved reset, and once `hold` is set waits for `release` and lists one.
 #[derive(Default)]
 struct SlowCredits {
     hold: std::sync::atomic::AtomicBool,
@@ -198,12 +198,15 @@ struct SlowCredits {
 #[async_trait]
 impl ResetTransport for SlowCredits {
     async fn fetch_credits(&self, _: &ResetRequest) -> Result<CreditsHttpResponse, FetchError> {
+        let mut body = r#"{"credits":[],"available_count":0}"#;
         if self.hold.load(Ordering::SeqCst) {
             self.asked.notify_one();
             self.release.notified().await;
+            body = r#"{"credits":[{"id":"new","status":"available",
+                "expires_at":"2099-01-01T00:00:00Z"}],"available_count":1}"#;
         }
         Ok(CreditsHttpResponse {
-            body: br#"{"credits":[],"available_count":0}"#.to_vec(),
+            body: body.as_bytes().to_vec(),
             date_header: None,
         })
     }
@@ -272,6 +275,11 @@ async fn a_poll_that_waits_for_credits_does_not_undo_a_newer_reply() {
 
     let entry = registry.get_usage(None).await.remove(0);
     assert!(entry.stale.is_none(), "the newest reading isn't stale");
+    let resets = entry.saved_resets.as_ref().unwrap();
+    assert_eq!(
+        resets.available_count, 1,
+        "the poll's saved resets are lost"
+    );
     let week = entry.usage.unwrap().primary.unwrap();
     assert_eq!(week.used_percent, 60.0, "the older reading came back");
     assert_eq!(
