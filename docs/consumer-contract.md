@@ -1642,8 +1642,10 @@ person's own press isn't held back by the 10 minutes.
 **An answer that never arrives.** insula sends the same request again under the
 same id, after 1, 2, 4, 8, 16 and then every 30 minutes, also after a restart. It
 does so only if the reset is gone from the list, so that a repeat is harmless, or
-if insula would decide the same use again now. Meanwhile it starts no other use for
-that provider for 30 minutes.
+if insula would decide the same use again now. For that it doesn't wait for AI Model
+Routing to ask again, nor for the ten minutes after a start: the accounts, the
+setting and the bounds decide, and the reset can be used while no work waits.
+Meanwhile it starts no other use for that provider for 30 minutes.
 
 insula always names the reset that it uses (`credit_id`, `grant_id`). After a use it
 reads the account again at once. The person gets a notice from the module that keeps
@@ -3026,7 +3028,7 @@ and local mock servers, not a live account.
 
 | Field | Meaning |
 |---|---|
-| `account` | the account id this module **verified** for the fetch; absent when unverified or when the provider exposes no identity. For `antigravity` it is the email address in lower case, whatever the lane; `accountInfo.email` keeps the lane's own spelling |
+| `account` | the account id this module **verified** for the fetch; absent when unverified or when the provider exposes no identity. For `antigravity` it is the email address, whatever the lane: exactly as the vault's listing spells it, or in lower case when the vault doesn't list it. If the vault lists one address in several spellings, the record whose id sorts first decides. `accountInfo.email` keeps the lane's own spelling |
 | `accountInfo` | optional `email`, `orgName`, `planType`, and for Claude `subscriptionRenewsAt` / `subscriptionEndsAt`; descriptive only |
 | `source` | the lane that produced the reading ([8.2](#82-source-says-how-a-reading-was-obtained)) |
 | `credentialRef` | the vault record id the reading was fetched with (`apikey:opencode-go`, `oauth:anthropic:<label>`); absent for every non-vault lane |

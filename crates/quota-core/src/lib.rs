@@ -1208,6 +1208,28 @@ impl Registry {
             .codex_seat_person(credential_id, account)
     }
 
+    /// The name under which `provider`'s account goes out.
+    ///
+    /// Antigravity's accounts are told apart by the address in lower case. Other
+    /// modules find an account by comparing its name with the vault's listing byte
+    /// for byte, so an address that the vault lists goes out in the vault's
+    /// spelling, whichever lane read it. It's looked up when the name goes out and
+    /// not when a lane is read: the lanes are read at different times, and a name
+    /// from before a change of the listing would show the account twice.
+    fn published_account(&self, provider: &str, account: &str) -> String {
+        if provider == antigravity::PROVIDER_NAME {
+            let listed = self.vault_handle_loader.as_ref().and_then(|loader| {
+                loader.listed_account(provider, |listed| {
+                    antigravity::account_key(listed).as_deref() == Some(account)
+                })
+            });
+            if let Some(listed) = listed {
+                return listed;
+            }
+        }
+        account.to_string()
+    }
+
     /// Serve usage exclusively from active slot snapshots, discarding the
     /// completeness claim.
     ///
@@ -1732,7 +1754,7 @@ impl Registry {
                         fill_subscription_dates(&mut entry, lanes);
                     }
                     let (account_id, person_id) = seat;
-                    entry.account = Some(account_id);
+                    entry.account = Some(self.published_account(name, &account_id));
                     entry.person_id = person_id;
                     entry.api_provider = api_provider_for_slot(key);
                     entry.credential_ref = credential_ref(key);
@@ -2432,9 +2454,12 @@ impl Registry {
                 let person = next
                     .account_id()
                     .and_then(|account| self.codex_seat_person(key, account));
+                let account = next
+                    .account_id()
+                    .map(|account| self.published_account(&key.provider, account));
                 store.record_seat_quota_drop(
                     &key.provider,
-                    next.account_id(),
+                    account.as_deref(),
                     person.as_deref(),
                     drop.observed_continuously,
                 )
