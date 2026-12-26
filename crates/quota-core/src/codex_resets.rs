@@ -554,7 +554,7 @@ pub struct RedemptionRecord {
 }
 
 mod automatic;
-pub(crate) use automatic::SendError;
+pub(crate) use automatic::{SendError, Unfinished};
 
 const CODEX_PROVIDER: &str = "codex";
 const CLAUDE_PROVIDER: &str = crate::anthropic::PROVIDER_NAME;

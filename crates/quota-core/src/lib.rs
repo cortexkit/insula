@@ -2053,7 +2053,7 @@ impl Registry {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
             async move {
-                let attempt_start = scheduler_now();
+                let started = saved_resets::desk::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
                 let mut task = tokio::spawn(async move { provider.fetch_handle(&handle).await });
@@ -2074,12 +2074,13 @@ impl Registry {
                         }
                     },
                 };
-                (unit, attempt_start, scheduler_now(), outcome)
+                (unit, started, scheduler_now(), outcome)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, attempt_start, completed_at, outcome)) = fetches.next().await {
+        while let Some((unit, started, completed_at, outcome)) = fetches.next().await {
+            let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
             let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
@@ -2094,7 +2095,7 @@ impl Registry {
                 continue;
             };
             self.saved_resets
-                .note_poll(&unit.key, &prev, &outcome, attempt_start);
+                .note_poll(&unit.key, &prev, &outcome, started);
             let next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,
