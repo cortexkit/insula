@@ -601,23 +601,7 @@ impl ZaiProvider {
             .bearer(&api_key)
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
-            .map_err(|error| match error {
-                FetchError::ProviderStatus(status, _) => {
-                    FetchError::ProviderStatus(status, String::new())
-                }
-                other => other,
-            })
-            .and_then(|response| {
-                normalize_usage(&response.body).map_err(|error| match error {
-                    FetchError::Upstream(_) => {
-                        FetchError::Upstream("Z.AI quota endpoint refused the request".to_string())
-                    }
-                    FetchError::Decode(_) => {
-                        FetchError::Decode("Z.AI quota reply was not usable".to_string())
-                    }
-                    other => other,
-                })
-            });
+            .and_then(|response| normalize_usage_for_key(&response.body, &api_key));
         match result {
             Ok(usage) => FetchAttempt::success(None, "vault", usage),
             Err(error) => {
@@ -631,6 +615,17 @@ impl ZaiProvider {
             }
         }
     }
+}
+
+fn normalize_usage_for_key(body: &[u8], api_key: &str) -> Result<Usage, FetchError> {
+    // An API refusal can arrive as HTTP success, with arbitrary text in `msg`.
+    // Protect the sent key there just as for non-2xx responses.
+    normalize_usage(body).map_err(|error| match error {
+        FetchError::Upstream(message) => FetchError::Upstream(
+            crate::http::scrubbed_refusal_excerpt(message.as_bytes(), [api_key]),
+        ),
+        other => other,
+    })
 }
 
 impl Default for ZaiProvider {
@@ -679,6 +674,15 @@ impl UsageProvider for ZaiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quota_refusal_inside_http_success_keeps_the_reason_without_the_key() {
+        let body = br#"{"success":false,"code":500,"msg":"plan unavailable for fixture-key"}"#;
+        let error = normalize_usage_for_key(body, "fixture-key").unwrap_err();
+        assert!(
+            matches!(error, FetchError::Upstream(message) if message == "zai API error: code=500, msg=plan unavailable for [redacted]")
+        );
+    }
 
     #[tokio::test]
     async fn stored_zai_plan_keys_use_their_own_region_and_the_global_key_wins() {

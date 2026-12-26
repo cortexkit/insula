@@ -858,10 +858,7 @@ impl KimiForCodingProvider {
         let (usage, refusals) = normalize_with_pool_refusals(body, Utc::now())?;
         if self.update_pool_refusals(handle_id, &refusals) {
             for field in refusals {
-                eprintln!(
-                    "{} warning: kimi-for-coding optional pool unreadable: {field}; pool skipped",
-                    crate::LOG_TAG
-                );
+                eprintln!("{} warning: kimi-for-coding optional pool unreadable ({handle_id}): {field}; pool skipped", crate::LOG_TAG);
             }
         }
         Ok(usage)
@@ -990,22 +987,8 @@ impl KimiForCodingProvider {
         let result = usage_request(&self.usage_url, &bearer)
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
-            .map_err(|error| match error {
-                FetchError::ProviderStatus(status, _) => {
-                    FetchError::ProviderStatus(status, String::new())
-                }
-                other => other,
-            })
             .map(|response| response.body)
-            .and_then(|body| {
-                self.normalize_for_handle(handle.stable_id(), &body)
-                    .map_err(|error| match error {
-                        FetchError::Decode(_) => {
-                            FetchError::Decode("Kimi quota reply was not usable".to_string())
-                        }
-                        other => other,
-                    })
-            });
+            .and_then(|body| self.normalize_for_handle(handle.stable_id(), &body));
         if let Err(error) = &result {
             crate::credential_source::report_vault_auth_failure(
                 self.credential_source.as_ref(),

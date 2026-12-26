@@ -408,7 +408,7 @@ impl VercelProvider {
     /// Log the Token Pass fields this reading could not use, when they differ
     /// from the last reading's. Returns the line logged.
     ///
-    /// The line names fields and never quotes a reply value or a record suffix.
+    /// The line names fields and never quotes a value from the reply.
     fn note_unreadable(&self, handle_id: &str, fields: Vec<&'static str>) -> Option<String> {
         let mut last = self
             .unreadable
@@ -421,13 +421,8 @@ impl VercelProvider {
         if last.get(handle_id) == Some(&fields) {
             return None;
         }
-        let label = handle_id
-            .splitn(3, ':')
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(":");
         let line = format!(
-            "{LOG_TAG} warning: vercel Token Pass partly unreadable ({label}): {}",
+            "{LOG_TAG} warning: vercel Token Pass partly unreadable ({handle_id}): {}",
             fields.join(", ")
         );
         eprintln!("{line}");
@@ -500,12 +495,6 @@ impl VercelProvider {
             .timeout(REQUEST_TIMEOUT)
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
-            .map_err(|error| match error {
-                FetchError::ProviderStatus(status, _) => {
-                    FetchError::ProviderStatus(status, String::new())
-                }
-                other => other,
-            })
             .and_then(|response| normalize_credits(&response.body));
         if let Err(error) = &result {
             crate::credential_source::report_vault_auth_failure(
@@ -827,7 +816,6 @@ mod tests {
             );
             let attempt = provider.fetch_handle(&vault_handle()).await;
             let error = attempt.usage.unwrap_err();
-            assert!(!error.to_string().contains("private-response"));
             assert_eq!(error.error_class(), class, "HTTP {status}: {error:?}");
             // 429 and 5xx keep the last reading served while they last.
             assert_eq!(

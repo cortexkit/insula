@@ -461,20 +461,7 @@ impl NeuralWattProvider {
             .timeout(Duration::from_secs(15))
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
-            .map_err(|error| match error {
-                FetchError::ProviderStatus(status, _) => {
-                    FetchError::ProviderStatus(status, String::new())
-                }
-                other => other,
-            })
-            .and_then(|response| {
-                normalize_response(&response.body).map_err(|error| match error {
-                    FetchError::Decode(_) => {
-                        FetchError::Decode("NeuralWatt quota reply was not usable".to_string())
-                    }
-                    other => other,
-                })
-            });
+            .and_then(|response| normalize_response(&response.body));
         match result {
             Ok(mut entry) => {
                 entry.source = Some("vault".to_string());

@@ -732,7 +732,23 @@ impl MinimaxProvider {
             }
             Err(error) => return Err(error),
         };
-        Ok((normalize_usage(&body)?, base))
+        // MiniMax can refuse a key in a successful HTTP response. Its status
+        // message bypasses the HTTP refusal scrubber, so scrub it after the
+        // parser has classified it and preserve the rest of the diagnosis.
+        let usage = normalize_usage(&body).map_err(|error| {
+            if lane != Lane::Vault {
+                return error;
+            }
+            let scrub = |message: String| {
+                crate::http::scrubbed_refusal_excerpt(message.as_bytes(), [api_key])
+            };
+            match error {
+                FetchError::Unauthorized(message) => FetchError::Unauthorized(scrub(message)),
+                FetchError::Upstream(message) => FetchError::Upstream(scrub(message)),
+                other => other,
+            }
+        })?;
+        Ok((usage, base))
     }
 
     async fn fetch_vault(
@@ -742,6 +758,7 @@ impl MinimaxProvider {
         try_china: bool,
     ) -> FetchAttempt {
         let started = Instant::now();
+        let handle_id = handle.stable_id();
         let Some(credential_source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(
                 crate::credential_source::VaultGetError::Permanent,
@@ -756,7 +773,9 @@ impl MinimaxProvider {
         {
             Ok(credential) => credential,
             Err(error) => {
-                eprintln!("{LOG_TAG} warning: minimax vault credential.get failed: {error:?}");
+                eprintln!(
+                    "{LOG_TAG} warning: minimax vault credential.get failed ({handle_id}): {error:?}"
+                );
                 return FetchAttempt::unverified_vault_failure(error);
             }
         };
@@ -781,26 +800,6 @@ impl MinimaxProvider {
                     record_version,
                     &error,
                 );
-                let error = if try_china {
-                    error
-                } else {
-                    // Report what the refusal means without quoting the reply.
-                    match error {
-                        FetchError::ProviderStatus(status, _) => {
-                            FetchError::ProviderStatus(status, String::new())
-                        }
-                        FetchError::Unauthorized(_) => FetchError::Unauthorized(
-                            "MiniMax did not accept the Token Plan key".to_string(),
-                        ),
-                        FetchError::Upstream(_) => {
-                            FetchError::Upstream("MiniMax did not return quota".to_string())
-                        }
-                        FetchError::Decode(_) => {
-                            FetchError::Decode("MiniMax quota reply was not usable".to_string())
-                        }
-                        other => other,
-                    }
-                };
                 return FetchAttempt::failure(None, Some("vault".to_string()), error);
             }
         };
@@ -1790,6 +1789,23 @@ mod vault_lane_tests {
         assert_eq!(
             provider.handles().unwrap(),
             [CredentialHandle::scoped(existing, "apikey")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plan_refusal_inside_http_success_keeps_the_reason_without_the_key() {
+        let body = br#"{"base_resp":{"status_code":1001,"status_msg":"plan unavailable for fixture-key"}}"#;
+        let (base, _) = crate::loopback::serve_once(200, body.to_vec()).await;
+        let (source, _) = source(Ok(credential(b"fixture-key", 4)));
+        let provider = provider_at(Some(source), &base, UNREACHABLE);
+        let attempt = provider
+            .fetch_handle_from(
+                &CredentialHandle::scoped("apikey:minimax-code", "apikey"),
+                env_of(&[]),
+            )
+            .await;
+        assert!(
+            matches!(attempt.usage, Err(FetchError::Upstream(message)) if message == "plan unavailable for [redacted]")
         );
     }
 
