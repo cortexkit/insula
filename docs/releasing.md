@@ -18,6 +18,9 @@ ZIPs with SHA256 sidecars, and `release-manifest.json`. The release index at
    Review the prose before tagging; commit titles are not release notes.
 3. Check `release-manifest.json` names the minimum public core this release
    supports. The command tests that exact version, not today's latest core.
+   Its `restore` member says what a restore from a backup does with insula's data:
+   nothing. Readings are fetched again, the settings come back with the service's
+   own, and the record of used saved resets belongs to the computer that used them.
 4. Land all preparation. From clean `master`, equal to freshly fetched
    `origin/master`, run:
 
