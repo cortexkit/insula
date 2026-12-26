@@ -576,8 +576,12 @@ fn disambiguate_empty_response(attempt: FetchAttempt, expired: bool) -> FetchAtt
     FetchAttempt::failure(
         attempt.observed,
         attempt.source,
-        FetchError::CredentialUnusable(
+        FetchError::known(
             "Sign in to xAI again in OpenCode. The sign-in stored there has expired.".to_string(),
+            crate::causes::KnownCause::LocalLoginEnded(
+                crate::causes::Program::OpenCode,
+                crate::causes::LoginLegacy::Unusable,
+            ),
         ),
     )
 }
@@ -1359,7 +1363,9 @@ mod tests {
         );
         let out = disambiguate_empty_response(attempt, true);
         assert!(
-            matches!(out.usage, Err(FetchError::CredentialUnusable(_))),
+            out.usage
+                .as_ref()
+                .is_err_and(|error| error.is_legacy(crate::causes::Legacy::Unusable)),
             "an empty body from an expired credential must be attributed to the \
              credential, not to the transport: {:?}",
             out.usage

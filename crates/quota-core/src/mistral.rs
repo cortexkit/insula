@@ -146,9 +146,10 @@ impl MistralProvider {
                 "Mistral rejected the API key (HTTP 401)".into(),
             )),
             // Readers hide an account without a quota, and here somebody has to act.
-            403 => Err(FetchError::CredentialUnusable(
+            403 => Err(FetchError::known(
                 "Give the key the right see_org_inference_usage. Mistral refused it (HTTP 403)."
                     .into(),
+                crate::causes::KnownCause::KeyLacksRight,
             )),
             status => Err(FetchError::Upstream(format!(
                 "Mistral returned HTTP {status}"

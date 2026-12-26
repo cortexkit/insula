@@ -161,6 +161,9 @@ impl MockAnthropic {
                     if let Some(gate) = gate {
                         drop(gate.lock().await);
                     }
+                    if status == 0 {
+                        return;
+                    }
                     let _ = socket
                         .write_all(
                             format!(
@@ -190,6 +193,11 @@ impl MockAnthropic {
     /// Answer the next redemption requests with `status` and `body`.
     pub fn set_reply(&self, status: u16, body: &str) {
         *self.reply.lock().unwrap() = (status, body.to_string());
+    }
+
+    /// Read and record the consume request, then close without replying.
+    pub fn drop_redeem_replies(&self) {
+        self.set_reply(0, "");
     }
 
     /// Answer the next profile requests with `status` and `organization` as the

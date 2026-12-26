@@ -179,16 +179,22 @@ fn each_redemption_result_maps_to_its_published_outcome() {
     );
     assert!(matches!(
         reply(json!({"result": "something_new"})),
-        Err(E::ProviderRefused(_))
+        Err(E::UndecidedRefusal(_))
     ));
-    assert!(matches!(map_reply(b"not json"), Err(E::ProviderRefused(_))));
+    assert!(matches!(
+        map_reply(b"not json"),
+        Err(E::UndecidedRefusal(_))
+    ));
 
-    for retryable in [
-        FetchError::ProviderStatus(429, "slow down".into()),
+    assert!(matches!(
+        map_failure(FetchError::ProviderStatus(429, "slow down".into())),
+        E::UnavailableRefusal(_)
+    ));
+    for undecided in [
         FetchError::ProviderStatus(503, "down".into()),
-        FetchError::Upstream("connection reset".into()),
+        FetchError::Unreachable("connection reset".into()),
     ] {
-        assert!(matches!(map_failure(retryable), E::ProviderUnavailable(_)));
+        assert!(matches!(map_failure(undecided), E::ResetAnswerMissing(_)));
     }
     for refused in [401, 403, 400] {
         assert!(matches!(
@@ -366,7 +372,7 @@ async fn a_press_uses_the_sign_in_whose_reading_is_shown() {
                     Some("session"),
                 )
             };
-            let (outcome, at) = press().await.unwrap();
+            let (outcome, at, _) = press().await.unwrap();
             assert_eq!(outcome, ConsumeOutcome::Reset, "{newer} is shown");
             assert_eq!(server.redeems().len(), 1);
             assert!(server.redeems()[0].contains("\"grant_id\":\"grant-shown\""));
@@ -374,7 +380,7 @@ async fn a_press_uses_the_sign_in_whose_reading_is_shown() {
             // The same request again is answered by the journal, although the
             // other sign-in is the one shown now.
             set_newer(older);
-            assert_eq!(press().await.unwrap(), (outcome, at));
+            assert_eq!(press().await.unwrap(), (outcome, at, false));
             assert_eq!(server.redeems().len(), 1);
         }
     }
@@ -554,7 +560,7 @@ async fn the_spend_bound_blocks_a_second_claude_redeem_for_the_same_account() {
     fixture.spend("phone-request-0001", "session").await;
     let second = fixture.spend("phone-request-0002", "weekly").await;
     assert!(
-        matches!(second.result, Err(SavedResetError::RecentlyReset(_))),
+        matches!(second.result, Err(SavedResetError::RecentlySpent(_))),
         "{:?}",
         second.result
     );
@@ -619,7 +625,7 @@ async fn a_rate_limited_or_failing_redeem_is_retryable_with_the_same_grant() {
     let limited = fixture.spend("phone-request-0001", "session").await;
     assert!(matches!(
         limited.result,
-        Err(SavedResetError::ProviderUnavailable(_))
+        Err(SavedResetError::UnavailableRefusal(_))
     ));
     // A poll between the attempts now offers a different grant first; the
     // retry of the same request id must still name the grant it sent.
@@ -631,7 +637,7 @@ async fn a_rate_limited_or_failing_redeem_is_retryable_with_the_same_grant() {
     let failing = fixture.spend("phone-request-0001", "session").await;
     assert!(matches!(
         failing.result,
-        Err(SavedResetError::ProviderUnavailable(_))
+        Err(SavedResetError::ResetAnswerMissing(_))
     ));
     fixture.server.set_reply(200, r#"{"result":"reset"}"#);
     assert_eq!(
@@ -661,7 +667,7 @@ async fn restarted_after_a_lost_reply(
     assert!(lost.consume_attempted);
     assert!(matches!(
         lost.result,
-        Err(SavedResetError::ProviderUnavailable(_))
+        Err(SavedResetError::ResetAnswerMissing(_))
     ));
     let journal: Value = serde_json::from_slice(&std::fs::read(&fixture.journal).unwrap()).unwrap();
     assert_eq!(journal[0]["provider"], "claude");
@@ -857,7 +863,7 @@ fn journal_records_are_scoped_by_provider_and_old_journals_still_read() {
         journal
             .reserve_manual("shared", "codex-request", now())
             .unwrap(),
-        crate::codex_resets::ManualReservation::RecentlyReset(_)
+        crate::codex_resets::ManualReservation::RecentlySpent(_)
     ));
     let state = journal.inspect_account("other", now()).unwrap();
     assert!(state

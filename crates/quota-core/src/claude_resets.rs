@@ -157,6 +157,12 @@ pub(crate) struct HeldResets {
 }
 
 impl HeldResets {
+    pub(crate) fn proves_no_reset_left(&self, now: DateTime<Utc>) -> bool {
+        !self.unread.unnamed
+            && self.unread.ids.is_empty()
+            && self.grants.iter().all(|grant| !grant.available(now))
+    }
+
     /// These grants of `account_id` for the shared rule. `count` is how many
     /// resets the account has, as published.
     pub(crate) fn inventory(
@@ -520,7 +526,7 @@ pub(crate) fn failure_word(error: &SavedResetError) -> &'static str {
     match error {
         SavedResetError::ProviderCooldown(_) => "cooldown",
         SavedResetError::ProviderDeclined { .. } => "declined",
-        SavedResetError::ProviderRefused(_) => "refused",
+        SavedResetError::ProviderRefused(_) | SavedResetError::UndecidedRefusal(_) => "refused",
         _ => "unavailable",
     }
 }
@@ -567,7 +573,7 @@ fn bounded_word(word: &str) -> String {
 /// reply this module cannot read is a refusal quoting its excerpt.
 pub(crate) fn map_reply(body: &[u8]) -> Result<ConsumeOutcome, SavedResetError> {
     let Ok(reply) = serde_json::from_slice::<RedeemReply>(body) else {
-        return Err(SavedResetError::ProviderRefused(
+        return Err(SavedResetError::UndecidedRefusal(
             crate::http::refusal_excerpt(body),
         ));
     };
@@ -586,7 +592,7 @@ pub(crate) fn map_reply(body: &[u8]) -> Result<ConsumeOutcome, SavedResetError> 
             result: result.to_string(),
             reason: reply.reason.as_deref().map(bounded_word),
         }),
-        _ => Err(SavedResetError::ProviderRefused(
+        _ => Err(SavedResetError::UndecidedRefusal(
             crate::http::refusal_excerpt(body),
         )),
     }
@@ -598,13 +604,18 @@ pub(crate) fn map_reply(body: &[u8]) -> Result<ConsumeOutcome, SavedResetError> 
 pub(crate) fn map_failure(error: FetchError) -> SavedResetError {
     match error {
         FetchError::ProviderStatus(429, excerpt) => {
-            SavedResetError::ProviderUnavailable(format!("HTTP 429: {excerpt}"))
+            SavedResetError::UnavailableRefusal(format!("HTTP 429: {excerpt}"))
         }
-        FetchError::ProviderStatus(status, excerpt) if status < 500 => {
+        FetchError::ProviderStatus(status, excerpt)
+            if (400..500).contains(&status) && !matches!(status, 408 | 409 | 425) =>
+        {
             SavedResetError::ProviderRefused(excerpt)
         }
+        FetchError::ProviderStatus(status, excerpt) if status < 500 => {
+            SavedResetError::UndecidedRefusal(excerpt)
+        }
         FetchError::Unauthorized(excerpt) => SavedResetError::ProviderRefused(excerpt),
-        error => SavedResetError::ProviderUnavailable(error.to_string()),
+        error => SavedResetError::ResetAnswerMissing(error.to_string()),
     }
 }
 

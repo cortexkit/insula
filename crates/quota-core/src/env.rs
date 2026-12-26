@@ -106,18 +106,25 @@ pub(crate) fn first_env_from(
 pub fn read_credential_file(
     path: &std::path::Path,
     description: &str,
+    program: crate::causes::Program,
 ) -> Result<Vec<u8>, crate::provider::FetchError> {
-    use crate::{local_file::ReadError, provider::FetchError};
+    use crate::{
+        causes::{FileLegacy, KnownCause},
+        local_file::ReadError,
+        provider::FetchError,
+    };
     crate::local_file::read(path).map_err(|error| match error {
         ReadError::Missing(error) => {
             FetchError::NoSession(format!("reading {description}: {error}"))
         }
-        ReadError::Io(error) => {
-            FetchError::CredentialUnusable(format!("reading {description}: {error}"))
-        }
-        ReadError::Refused(reason) => {
-            FetchError::LocalSourceUnavailable(format!("reading {description}: {reason}"))
-        }
+        ReadError::Io(error) => FetchError::known(
+            format!("reading {description}: {error}"),
+            KnownCause::LocalFileUnreadable(program, FileLegacy::Unusable),
+        ),
+        ReadError::Refused(reason) => FetchError::known(
+            format!("reading {description}: {reason}"),
+            KnownCause::unreadable_file(program),
+        ),
     })
 }
 
@@ -214,17 +221,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let absent = read_credential_file(&dir.join("nothing-here.json"), "test creds")
-            .expect_err("a missing file must fail");
+        let absent = read_credential_file(
+            &dir.join("nothing-here.json"),
+            "test creds",
+            crate::causes::Program::Codex,
+        )
+        .expect_err("a missing file must fail");
         assert_eq!(absent.error_class(), "credential_absent");
 
-        let refused = read_credential_file(&dir, "test creds")
+        let refused = read_credential_file(&dir, "test creds", crate::causes::Program::Codex)
             .expect_err("reading a directory as a file must fail");
         assert_eq!(refused.error_class(), "local_source_unavailable");
 
         // An embedded NUL yields an ordinary I/O error on Unix and Windows.
-        let unusable = read_credential_file(&dir.join("invalid\0name.json"), "test creds")
-            .expect_err("invalid path must fail");
+        let unusable = read_credential_file(
+            &dir.join("invalid\0name.json"),
+            "test creds",
+            crate::causes::Program::Codex,
+        )
+        .expect_err("invalid path must fail");
         assert_eq!(unusable.error_class(), "credential_unusable");
 
         // Not vacuous: both still describe the failure, so this cannot pass by
@@ -372,8 +387,12 @@ mod tests {
     #[test]
     fn a_failed_credential_read_names_the_file_and_not_its_path() {
         let path = std::path::Path::new("nonexistent-home-dir/alice/.gemini/oauth_creds.json");
-        let error = read_credential_file(path, "gemini oauth_creds.json")
-            .expect_err("a path that cannot exist must fail to read");
+        let error = read_credential_file(
+            path,
+            "gemini oauth_creds.json",
+            crate::causes::Program::Codex,
+        )
+        .expect_err("a path that cannot exist must fail to read");
 
         let published = error.to_string();
         assert!(

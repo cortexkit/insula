@@ -1,0 +1,1 @@
+{"code":"invalid_request","detail":{"causes":[{"code":"kind_needed","group":"input","started":"no"}]},"message":"kind is required for claude and must be one of session, weekly, full, model_weekly"}

@@ -686,7 +686,7 @@ async fn saved_reset_all_provider_outcomes_and_refusals_are_mapped() {
         } else {
             assert!(matches!(
                 result.result,
-                Err(SavedResetError::ProviderUnavailable(_))
+                Err(SavedResetError::ResetAnswerMissing(_))
             ));
         }
         assert!(result.consume_attempted);
@@ -705,7 +705,7 @@ async fn a_malformed_consume_success_never_publishes_the_request_bearer() {
     assert_eq!(server.count(), 1);
     assert_eq!(
         result.result,
-        Err(SavedResetError::ProviderRefused(
+        Err(SavedResetError::UndecidedRefusal(
             "provider echoed [redacted]".into()
         ))
     );
@@ -752,7 +752,7 @@ async fn saved_reset_timeout_keeps_pending_id_for_retry() {
         .await;
     assert!(matches!(
         result.result,
-        Err(SavedResetError::ProviderUnavailable(_))
+        Err(SavedResetError::ResetAnswerMissing(_))
     ));
     assert!(result.consume_attempted);
     let record = journal.records().unwrap().remove(0);
@@ -803,7 +803,7 @@ async fn external_audit_a_stale_pending_retry_respects_a_newer_redemptions_spend
             Duration::from_secs(2),
         )
         .await;
-    assert_eq!(retry.result, Err(SavedResetError::RecentlyReset(now)));
+    assert_eq!(retry.result, Err(SavedResetError::RecentlySpent(now)));
     assert!(!retry.consume_attempted);
 
     // An armed tick for the same account, which is not at its wall and has

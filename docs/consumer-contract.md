@@ -84,6 +84,75 @@ comes from the published `cortexkit-provider-usage` crate.
 
 ## 3. Response shapes
 
+### Structured causes
+
+`causes` is an optional list of facts on a `usage.get` row and the corresponding
+`events_get` quota sample body. It is absent from healthy rows. A failed row or a
+stale row with retained figures carries the cause of the last failed poll when
+known. Another sign-in’s cause does not follow a row that was selected instead.
+The list supplements `errorClass`, `error` and `stale`; their existing meanings
+and the ck-bus event key and headers are unchanged.
+
+A saved-reset refusal may carry `detail.causes` alongside the existing detail.
+An answer reporting no reset to use can carry `result.causes` beside `outcome`.
+The outer codes and outcome words do not change. `started: "no"` means nothing
+was sent or the provider confirmed nothing was used; `"unknown"` means the request
+may have used a reset. `"yes"` on `reset_not_recorded` means the provider confirmed
+the use even though it could not be recorded. An absent cause is not proof that
+nothing was sent.
+
+Consumers should decode the shared [`cortexkit-causes`](https://crates.io/crates/cortexkit-causes)
+format, ignore unknown causes and use the shared renderer for the person’s
+language. `provider` and `program` values contain an id, not a display name.
+A time value is Unix milliseconds. Technical response text and credentials are
+not values; only a saved-reset refusal may quote a sanitized provider reason.
+Health does not send causes yet. `ck-insula --causes` prints the full catalog
+without reading settings or contacting the vault.
+
+| Code | Group | Values |
+|---|---|---|
+| `account_gone` | `not_found` | — |
+| `address_not_allowed` | `settings` | `provider` |
+| `answer_not_understood` | `update` | `provider` |
+| `internal_fault` | `defect` | — |
+| `key_lacks_right` | `permission` | `provider` |
+| `key_refused` | `sign_in` | `provider` |
+| `key_unreadable` | `sign_in` | `provider` |
+| `kind_needed` | `input` | — |
+| `local_file_unreadable` | `disk` | `program` |
+| `local_login_ended` | `sign_in` | `provider`, `program` |
+| `needs_owner` | `permission` | `provider` |
+| `no_limits` | `other` | `provider` |
+| `no_recent_reading` | `wait` | `program` |
+| `no_reset_left` | `limit` | `provider` |
+| `not_from_here` | `permission` | — |
+| `not_set_up` | `not_found` | `provider` |
+| `payment_method_missing` | `provider` | `provider` |
+| `person_needed` | `input` | — |
+| `program_not_running` | `wait` | `program` |
+| `provider_asks_to_wait` | `wait` | `provider`, `until` (optional) |
+| `provider_has_a_fault` | `provider` | `provider` |
+| `provider_unreachable` | `connection` | `provider` |
+| `readings_stopped` | `defect` | `since` |
+| `refused` | `provider` | `provider` |
+| `reset_answer_missing` | `connection` | `provider` |
+| `reset_not_recorded` | `disk` | `provider` |
+| `reset_refused` | `provider` | `provider`, `said` (optional) |
+| `reset_used_recently` | `wait` | `provider`, `until` (optional) |
+| `resets_held_back` | `settings` | — |
+| `settings_incomplete` | `settings` | `provider`, `setting` (optional) |
+| `sign_in_ended` | `sign_in` | `provider` |
+| `vault_locked` | `vault_locked` | — |
+| `vault_no_access` | `permission` | — |
+| `vault_refused` | `sign_in` | `provider` |
+| `vault_silent` | `wait` | — |
+| `web_login_ended` | `sign_in` | `provider` |
+| `workspace_closed` | `sign_in` | `provider` |
+
+**Proven by:** `cause_catalog_matches_the_committed_list_and_contract` and
+`committed_quota_wire_v7_vectors_match`.
+
+
 | Shape | Meaning | Consumer action |
 |---|---|---|
 | entries, some usable | normal, including mid-sweep | use them; never infer anything from the count |

@@ -227,6 +227,18 @@ jobs:
           program-name: ck-insula
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
+      - name: Generate and verify the packaged cause list
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dir="target/$RUST_TARGET/release"
+          bin="$dir/ck-insula"
+          [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
+          "$bin" --causes > "$dir/causes-insula.json"
+          cmp "$dir/causes-insula.json" crates/quota-module/causes-insula.json
+
       # The Mac program ships inside an app, so that macOS names it "Usage Limits" and
       # not "ck-insula" wherever it asks a person something. Absent secrets fail the
       # next step instead of skipping it: an app without Apple's ticket hangs for
@@ -302,9 +314,12 @@ jobs:
         env:
           ARCHIVE: ${{ steps.app.outputs.archive }}
           CHECKSUM: ${{ steps.app.outputs.checksum }}
+          RUST_TARGET: ${{ matrix.target }}
         run: |
           mv "$ARCHIVE" "$CHECKSUM" .
           shasum -a 256 -c "${{ matrix.asset }}.zip.sha256"
+          zip -j "${{ matrix.asset }}.zip" "target/$RUST_TARGET/release/causes-insula.json"
+          shasum -a 256 "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256"
 
       # Keep the executable at the archive root for the installer, with the
       # notices beside it. The macOS app has its own steps above.
@@ -315,9 +330,9 @@ jobs:
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe THIRD-PARTY-NOTICES.md
+            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe THIRD-PARTY-NOTICES.md causes-insula.json
           else
-            zip -j "../../../${{ matrix.asset }}.zip" ck-insula THIRD-PARTY-NOTICES.md
+            zip -j "../../../${{ matrix.asset }}.zip" ck-insula THIRD-PARTY-NOTICES.md causes-insula.json
           fi
 
       - name: Check third-party notices in the release ZIP

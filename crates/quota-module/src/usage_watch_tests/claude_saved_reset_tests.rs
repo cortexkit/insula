@@ -108,8 +108,12 @@ pub(super) fn grants() -> Value {
 }
 
 pub(super) async fn claude_fixture() -> ClaudeFixture {
+    claude_fixture_with_grants(grants()).await
+}
+
+pub(super) async fn claude_fixture_with_grants(inventory: Value) -> ClaudeFixture {
     let journal = JournalDir::new();
-    let server = MockAnthropic::start(mock::usage_body(grants())).await;
+    let server = MockAnthropic::start(mock::usage_body(inventory)).await;
     let provider = AnthropicProvider::redemption_fixture(
         Arc::new(MockSource::default()),
         &server.base,
@@ -317,7 +321,16 @@ async fn claude_redemption_answers_map_to_published_outcomes() {
             .to_string();
         assert_eq!(got, code, "{status} {reply}: {reply_body}");
         if !detail.is_null() {
-            assert_eq!(reply_body["detail"], detail, "{reply}");
+            let mut legacy_detail = reply_body["detail"].clone();
+            legacy_detail.as_object_mut().unwrap().remove("causes");
+            assert_eq!(legacy_detail, detail, "{reply}");
+        }
+        match (status, code) {
+            (503, _) => assert_eq!(reply_body["detail"]["causes"][0]["started"], "unknown"),
+            (429, _) | (_, "provider_refused" | "recently_reset") => {
+                assert_eq!(reply_body["detail"]["causes"][0]["started"], "no");
+            }
+            _ => assert!(reply_body["result"]["causes"].is_null()),
         }
         assert_eq!(fixture.server.redeems().len(), 1);
         wire.stop().await;

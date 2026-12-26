@@ -190,9 +190,10 @@ fn discover_usage_from(
     // reading, so this counts only when there is none.
     let mut unread: Option<FetchError> = None;
     let inspect_failed = |error: io::Error| {
-        FetchError::LocalSourceUnavailable(format!(
-            "cannot inspect JetBrains installation: {error}"
-        ))
+        FetchError::known(
+            format!("cannot inspect JetBrains installation: {error}"),
+            crate::causes::KnownCause::NoRecentReading(crate::causes::Program::JetBrains),
+        )
     };
     let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     for base in bases {
@@ -232,15 +233,19 @@ fn discover_usage_from(
                 Ok(meta) => meta,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    return Err(FetchError::LocalSourceUnavailable(format!(
-                        "cannot inspect JetBrains quota XML: {error}"
-                    )));
+                    return Err(FetchError::known(
+                        format!("cannot inspect JetBrains quota XML: {error}"),
+                        crate::causes::KnownCause::NoRecentReading(
+                            crate::causes::Program::JetBrains,
+                        ),
+                    ));
                 }
             };
             let mtime = meta.modified().map_err(|error| {
-                FetchError::LocalSourceUnavailable(format!(
-                    "cannot date JetBrains quota XML: {error}"
-                ))
+                FetchError::known(
+                    format!("cannot date JetBrains quota XML: {error}"),
+                    crate::causes::KnownCause::NoRecentReading(crate::causes::Program::JetBrains),
+                )
             })?;
             if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
                 best = Some((mtime, candidate));
@@ -252,7 +257,10 @@ fn discover_usage_from(
         None => Ok(None),
     };
     let log_unavailable = |error: io::Error| {
-        FetchError::LocalSourceUnavailable(format!("cannot read JetBrains log: {error}"))
+        FetchError::known(
+            format!("cannot read JetBrains log: {error}"),
+            crate::causes::KnownCause::NoRecentReading(crate::causes::Program::JetBrains),
+        )
     };
     if let Some((mtime, path)) = best {
         let ide = path
@@ -266,8 +274,12 @@ fn discover_usage_from(
             Ok(_) => unread,
             Err(error) => Some(log_unavailable(error)),
         };
-        let xml = crate::env::read_credential_file(&path, "JetBrains quota XML")
-            .and_then(|bytes| normalize(&bytes));
+        let xml = crate::env::read_credential_file(
+            &path,
+            "JetBrains quota XML",
+            crate::causes::Program::JetBrains,
+        )
+        .and_then(|bytes| normalize(&bytes));
         let normalized = match (xml, unread) {
             (Err(FetchError::NoSession(_) | FetchError::Decode(_)), Some(error)) => {
                 return Err(error);

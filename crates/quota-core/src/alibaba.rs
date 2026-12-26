@@ -607,7 +607,14 @@ fn should_retry_alternate_region(err: &FetchError) -> bool {
     match err {
         FetchError::Unauthorized(_) | FetchError::ProviderStatus(403 | 404, _) => true,
         FetchError::ProviderStatus(..) => false,
-        FetchError::Upstream(msg) => msg.contains("HTTP 404") || msg.contains("HTTP 403"),
+        FetchError::Upstream(msg) | FetchError::Unreachable(msg) => {
+            msg.contains("HTTP 404") || msg.contains("HTTP 403")
+        }
+        FetchError::Known(known) => match known.cause.legacy() {
+            crate::causes::Legacy::Unauthorized => true,
+            crate::causes::Legacy::Upstream => known.detail.contains("HTTP 404") || known.detail.contains("HTTP 403"),
+            crate::causes::Legacy::Unusable | crate::causes::Legacy::LocalUnavailable => false,
+        },
         FetchError::Decode(msg) => msg == MISSING_QUOTA || msg == NO_WINDOWS,
         // CodexBar asks no second region here, because its user chooses the region and
         // is told to try the other one. insula has no such choice, so it asks itself.

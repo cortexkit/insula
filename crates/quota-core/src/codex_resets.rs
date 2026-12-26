@@ -720,6 +720,7 @@ pub enum ManualReservation {
     },
     Resolved(ConsumeOutcome, DateTime<Utc>),
     RecentlyReset(DateTime<Utc>),
+    RecentlySpent(DateTime<Utc>),
     NothingToReset,
 }
 
@@ -740,8 +741,18 @@ pub enum SavedResetError {
     /// request didn't say which person's saved reset to spend.
     PersonRequired,
     RecentlyReset(DateTime<Utc>),
+    RecentlySpent(DateTime<Utc>),
     ProviderRefused(String),
+    /// An answer arrived, but it does not establish whether the spend happened.
+    /// Retains the old refusal excerpt and outer code.
+    UndecidedRefusal(String),
     ProviderUnavailable(String),
+    /// The consume request ended without a usable decision.
+    ResetAnswerMissing(String),
+    /// The provider stated the spend, but it couldn't be recorded locally.
+    ResetNotRecorded(String),
+    /// The provider definitively refused, under the existing unavailable code.
+    UnavailableRefusal(String),
     LocalSourceUnavailable,
     /// The request named something this provider cannot spend, such as a
     /// missing or unknown saved-reset kind.
@@ -762,6 +773,9 @@ pub struct SavedResetResult {
     /// Success carries the outcome and its original decision time.
     pub result: Result<(ConsumeOutcome, DateTime<Utc>), SavedResetError>,
     pub consume_attempted: bool,
+    /// A complete inventory proved there is no usable reset, rather than only
+    /// that this request couldn't select one.
+    pub no_reset_left: bool,
 }
 
 impl SavedResetResult {
@@ -769,6 +783,7 @@ impl SavedResetResult {
         Self {
             result: Err(error),
             consume_attempted: false,
+            no_reset_left: false,
         }
     }
 }
@@ -1155,6 +1170,17 @@ impl RedemptionJournal {
                 }
             }
             if let Some(at) = recent_spend_bound_at(&records, provider, account_id, now)? {
+                if records.iter().any(|record| {
+                    record.spend_bound_covers(provider, account_id)
+                        && record.status == JournalStatus::Resolved
+                        && matches!(
+                            record.outcome,
+                            Some(ConsumeOutcome::Reset | ConsumeOutcome::AlreadyRedeemed)
+                        )
+                        && parse_record_latest_time(record).is_ok_and(|spent| spent == at)
+                }) {
+                    return Ok(ManualReservation::RecentlySpent(at));
+                }
                 return Ok(ManualReservation::RecentlyReset(at));
             }
             let pending = matching.or_else(|| {
@@ -2699,10 +2725,12 @@ impl ResetCoordinator {
                     .await
                     {
                         Ok(Ok(body)) => normalize_consume_response(&body).map_err(|_| {
-                            SavedResetError::ProviderRefused(crate::http::scrubbed_refusal_excerpt(
-                                &body,
-                                [request.bearer.as_str()],
-                            ))
+                            SavedResetError::UndecidedRefusal(
+                                crate::http::scrubbed_refusal_excerpt(
+                                    &body,
+                                    [request.bearer.as_str()],
+                                ),
+                            )
                         }),
                         Ok(Err(error)) => {
                             request.report_auth_failure(&error);
@@ -2712,18 +2740,24 @@ impl ResetCoordinator {
                                     Some(provider_request_id.clone());
                             }
                             match error {
-                                FetchError::ProviderStatus(status, excerpt) if status < 500 => {
+                                FetchError::ProviderStatus(status, excerpt)
+                                    if (400..500).contains(&status)
+                                        && !matches!(status, 408 | 409 | 425) =>
+                                {
                                     Err(SavedResetError::ProviderRefused(excerpt))
+                                }
+                                FetchError::ProviderStatus(status, excerpt) if status < 500 => {
+                                    Err(SavedResetError::UndecidedRefusal(excerpt))
                                 }
                                 FetchError::Unauthorized(excerpt) => {
                                     Err(SavedResetError::ProviderRefused(excerpt))
                                 }
                                 error => {
-                                    Err(SavedResetError::ProviderUnavailable(error.to_string()))
+                                    Err(SavedResetError::ResetAnswerMissing(error.to_string()))
                                 }
                             }
                         }
-                        Err(_) => Err(SavedResetError::ProviderUnavailable(
+                        Err(_) => Err(SavedResetError::ResetAnswerMissing(
                             "consume timed out".into(),
                         )),
                     }
@@ -2843,15 +2877,20 @@ impl ResetCoordinator {
                 return SavedResetResult {
                     result: Ok((outcome, resolved_at)),
                     consume_attempted: false,
+                    no_reset_left: false,
                 }
             }
             Ok(ManualReservation::RecentlyReset(at)) => {
                 return SavedResetResult::before_post(SavedResetError::RecentlyReset(at))
             }
+            Ok(ManualReservation::RecentlySpent(at)) => {
+                return SavedResetResult::before_post(SavedResetError::RecentlySpent(at))
+            }
             Ok(ManualReservation::NothingToReset) => {
                 return SavedResetResult {
                     result: Ok((ConsumeOutcome::NothingToReset, now)),
                     consume_attempted: false,
+                    no_reset_left: false,
                 }
             }
             Err(error) => return SavedResetResult::before_post(unavailable(error)),
@@ -2874,13 +2913,23 @@ impl ResetCoordinator {
             }
         }
         let result = result.and_then(|outcome| {
+            let record_failure = |error: JournalError| {
+                if matches!(
+                    outcome,
+                    ConsumeOutcome::Reset | ConsumeOutcome::AlreadyRedeemed
+                ) {
+                    SavedResetError::ResetNotRecorded(error.to_string())
+                } else {
+                    unavailable(error)
+                }
+            };
             let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
             // Concurrent retries use the same upstream id. The first resolution
             // wins locally too, so a late already_redeemed cannot replace reset.
             if let Some(record) =
                 self.journal
                     .records()
-                    .map_err(unavailable)?
+                    .map_err(record_failure)?
                     .iter()
                     .find(|record| {
                         record.is_for(provider, account_id)
@@ -2888,17 +2937,18 @@ impl ResetCoordinator {
                             && record.status == JournalStatus::Resolved
                     })
             {
-                return record.outcome().map_err(unavailable);
+                return record.outcome().map_err(record_failure);
             }
             let resolved_at = self
                 .journal
                 .resolve_for(provider, account_id, &provider_request_id, outcome)
-                .map_err(unavailable)?;
+                .map_err(record_failure)?;
             Ok((outcome, resolved_at))
         });
         SavedResetResult {
             result,
             consume_attempted: true,
+            no_reset_left: false,
         }
     }
 

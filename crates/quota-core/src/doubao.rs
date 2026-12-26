@@ -433,10 +433,13 @@ fn configured_credentials(
     Err(match missing_half {
         // One name of several is enough to act on, and the list is too long to
         // be shown whole.
-        Some(names) => FetchError::CredentialUnusable(format!(
-            "Set {} as well. Only half of the key pair is there.",
-            names[0]
-        )),
+        Some(names) => FetchError::known(
+            format!(
+                "Set {} as well. Only half of the key pair is there.",
+                names[0]
+            ),
+            crate::causes::KnownCause::SettingsIncomplete(Some(names[0])),
+        ),
         None => FetchError::NoSession(format!(
             "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
              Volcengine signing pair from {ACCESS_KEY_ID_ENV:?} and \
@@ -873,7 +876,7 @@ impl DoubaoProvider {
                     return self.hold_ark_answer(api_key, asked_at, usage);
                 }
                 Err(err) => {
-                    if let FetchError::Upstream(ref msg) = err {
+                    if let FetchError::Upstream(ref msg) | FetchError::Unreachable(ref msg) = err {
                         if msg.starts_with("HTTP 404") || msg.starts_with("HTTP 403") {
                             last_error = Some(err);
                             continue;

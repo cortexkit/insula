@@ -1102,7 +1102,7 @@ async fn a_manual_and_an_automatic_use_block_each_other_for_30_minutes() {
     assert_eq!(used_first.sent(), vec![automatic]);
     assert!(matches!(
         used_first.press("phone-request-0001", "session").await,
-        Err(SavedResetError::RecentlyReset(_))
+        Err(SavedResetError::RecentlySpent(_))
     ));
     assert_eq!(used_first.sent().len(), 1);
 }

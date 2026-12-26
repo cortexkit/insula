@@ -322,6 +322,8 @@ struct RunningFetch {
 pub(crate) struct VaultRead {
     /// The version of the record that the vault last served.
     pub(crate) served_version: Option<u64>,
+    /// The vault's last verdict, even when an adapter rewords its technical error.
+    pub(crate) failure: Option<VaultGetError>,
     /// The last read got no answer about the credential, because the vault
     /// itself couldn't be read.
     pub(crate) unread: bool,
@@ -371,6 +373,7 @@ pub(crate) fn note_vault_read(
             let before = running.read.get();
             running.read.set(VaultRead {
                 served_version: result.ok().flatten().or(before.served_version),
+                failure: result.err().copied(),
                 unread: matches!(
                     result,
                     Err(VaultGetError::Unreachable | VaultGetError::Unavailable)

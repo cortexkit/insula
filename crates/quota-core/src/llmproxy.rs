@@ -165,7 +165,10 @@ impl UsageProvider for LlmProxyProvider {
             // The key and the base URL are both present; the URL just does not
             // resolve to a usable endpoint, which is a misconfiguration.
             let url = quota_stats_url(&base).ok_or_else(|| {
-                FetchError::CredentialUnusable("LLM_PROXY_BASE_URL is empty".to_string())
+                FetchError::known(
+                    "LLM_PROXY_BASE_URL is empty".to_string(),
+                    crate::causes::KnownCause::SettingsIncomplete(Some("LLM_PROXY_BASE_URL")),
+                )
             })?;
 
             let body = JsonRequest::get(url)

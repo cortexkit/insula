@@ -493,10 +493,8 @@ impl NeuralWattProvider {
 
             let base_url = if let Some(raw) = env::first_env_from(BASE_URL_ENV, lookup) {
                 validate_and_normalize_url(&raw).ok_or_else(|| {
-                    FetchError::CredentialUnusable(
-                        "Neuralwatt endpoint override NEURALWATT_API_URL must use HTTPS or a bare host."
-                            .to_string(),
-                    )
+                    FetchError::known("Neuralwatt endpoint override NEURALWATT_API_URL must use HTTPS or a bare host."
+                            .to_string(), crate::causes::KnownCause::AddressNotAllowed)
                 })?
             } else {
                 url::Url::parse(DEFAULT_BASE).unwrap()
@@ -929,7 +927,11 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(&attempt.usage, Err(FetchError::CredentialUnusable(message)) if message.contains("NEURALWATT_API_URL")),
+            attempt
+                .usage
+                .as_ref()
+                .is_err_and(|error| error.is_legacy(crate::causes::Legacy::Unusable)
+                    && error.to_string().contains("NEURALWATT_API_URL")),
             "{:?}",
             attempt.usage
         );

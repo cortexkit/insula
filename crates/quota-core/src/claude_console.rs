@@ -216,8 +216,9 @@ fn api_organizations(body: &[u8]) -> Result<Vec<Organization>, FetchError> {
 }
 
 fn billing_denied() -> FetchError {
-    FetchError::CredentialUnusable(
+    FetchError::known(
         "Claude Console login lacks billing access; ask the organization owner for it".to_string(),
+        crate::causes::KnownCause::NeedsOwner,
     )
 }
 
@@ -251,8 +252,7 @@ impl ClaudeConsoleProvider {
             // Billing permission is not a session check. Re-capturing the same
             // login cannot grant it access to an organization's billing data.
             Err(FetchError::ProviderStatus(403, _)) if billing => Err(billing_denied()),
-            Err(FetchError::ProviderStatus(401 | 403, _)) => Err(FetchError::Unauthorized(
-                "Claude Console session expired; sign in again at https://platform.claude.com/login".to_string())),
+            Err(FetchError::ProviderStatus(401 | 403, _)) => Err(FetchError::known("Claude Console session expired; sign in again at https://platform.claude.com/login".to_string(), crate::causes::KnownCause::WebLoginEnded(crate::causes::LoginLegacy::Unauthorized))),
             Err(FetchError::ProviderStatus(status, _)) => Err(FetchError::Upstream(format!("Claude Console returned HTTP {status}"))),
             Err(error) => Err(error),
         }
@@ -275,8 +275,9 @@ impl UsageProvider for ClaudeConsoleProvider {
         let resolved = async {
             let (jar, _) = self.vault.jar_for(handle).await?;
             if !jar.has_cookie_named(|name| name == "sessionKey") {
-                return Err(FetchError::CredentialUnusable(
+                return Err(FetchError::known(
                     "Sign in at platform.claude.com and store that session again.".to_string(),
+                    crate::causes::KnownCause::KeyUnreadable,
                 ));
             }
             let body = self
@@ -298,7 +299,10 @@ impl UsageProvider for ClaudeConsoleProvider {
         for org in organizations {
             let url = format!("{}/{}/prepaid/credits", self.organizations_url, org.id);
             let result = self.request(&url, &jar.header(), true).await;
-            if matches!(result, Err(FetchError::CredentialUnusable(_))) {
+            if result
+                .as_ref()
+                .is_err_and(|error| error.is_legacy(crate::causes::Legacy::Unusable))
+            {
                 continue;
             }
             let observed = Some(AccountObservation::new(Some(org.id), None));

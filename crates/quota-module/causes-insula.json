@@ -1,0 +1,411 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "insula",
+  "causes": [
+    {
+      "code": "account_gone",
+      "group": "not_found",
+      "about": "The chosen account isn't there any more. The person chooses another one."
+    },
+    {
+      "code": "address_not_allowed",
+      "group": "settings",
+      "about": "The address in the settings can't be used, for example without https. The person corrects it.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "answer_not_understood",
+      "group": "update",
+      "about": "The provider answered in a form that this version doesn't know. A newer version may help.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "internal_fault",
+      "group": "defect",
+      "about": "Usage Limits failed inside while it read this account. It tries again by itself."
+    },
+    {
+      "code": "key_lacks_right",
+      "group": "permission",
+      "about": "The key works but isn't allowed to read limits. The person gives it that right at the provider or stores another key.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "key_refused",
+      "group": "sign_in",
+      "about": "The provider refuses the stored key. The person stores a new one.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "key_unreadable",
+      "group": "sign_in",
+      "about": "What is stored under this key's name isn't a key. The person stores the key again.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "kind_needed",
+      "group": "input",
+      "about": "The account has several kinds of saved resets, and the request didn't say which. The person chooses one."
+    },
+    {
+      "code": "local_file_unreadable",
+      "group": "disk",
+      "about": "The file in which another program keeps its sign-in can't be read. Signing in again there usually writes it anew.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "local_login_ended",
+      "group": "sign_in",
+      "about": "The sign-in that another program keeps on the computer has ended. The person signs in again in that program.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        },
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "needs_owner",
+      "group": "permission",
+      "about": "The account is a member of an organization and may not see its billing. An owner can allow it.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "no_limits",
+      "group": "other",
+      "about": "The provider answered and states no limits for this account, for example without a plan. Nothing to do.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "no_recent_reading",
+      "group": "wait",
+      "about": "The figures come from a program on the computer, and there are none, or only old ones. They return when the program is used again.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "no_reset_left",
+      "group": "limit",
+      "about": "The account has no saved reset that can be used. Nothing was used.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "not_from_here",
+      "group": "permission",
+      "about": "Only Alfonso, on the computer or on a phone, may use saved resets by hand."
+    },
+    {
+      "code": "not_set_up",
+      "group": "not_found",
+      "about": "No sign-in or key of this provider is stored. The person stores one if they want its limits.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "payment_method_missing",
+      "group": "provider",
+      "about": "The provider wants a payment method before it states limits. The person adds one at the provider.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "person_needed",
+      "group": "input",
+      "about": "Several people share this workspace, and the request didn't say whose reset to use. The person chooses one."
+    },
+    {
+      "code": "program_not_running",
+      "group": "wait",
+      "about": "The figures come from a program that isn't running. They return when it is started.",
+      "values": [
+        {
+          "name": "program",
+          "type": "thing",
+          "of": "program"
+        }
+      ]
+    },
+    {
+      "code": "provider_asks_to_wait",
+      "group": "wait",
+      "about": "The provider refuses more questions for a while. Usage Limits asks again by itself.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        },
+        {
+          "name": "until",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_has_a_fault",
+      "group": "provider",
+      "about": "The provider answered with a fault of its own. Usage Limits asks again by itself.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "provider_unreachable",
+      "group": "connection",
+      "about": "The provider didn't answer. Usage Limits asks again by itself.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "readings_stopped",
+      "group": "defect",
+      "about": "No limits have been read for a long time, although accounts are there. Restarting the module helps.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "refused",
+      "group": "provider",
+      "about": "The provider answers but refuses to show the limits of this account, without saying that the sign-in is wrong. Nothing is known that helps.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "reset_answer_missing",
+      "group": "connection",
+      "about": "The request to use a saved reset was sent, and no answer came that says what happened. It may have been used. The person looks at the account first.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "reset_not_recorded",
+      "group": "disk",
+      "about": "The provider used the saved reset, but Usage Limits couldn't write that down. The account has its new limits. A second request could use another reset.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "reset_refused",
+      "group": "provider",
+      "about": "The provider refused to use the saved reset. Nothing was used.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        },
+        {
+          "name": "said",
+          "type": "quote",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "reset_used_recently",
+      "group": "wait",
+      "about": "A saved reset of this account was used a short time ago, and a second one has to wait. Nothing was used now.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        },
+        {
+          "name": "until",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "resets_held_back",
+      "group": "settings",
+      "about": "A setting can't be read, so no saved reset is used by itself. The person corrects the setting."
+    },
+    {
+      "code": "settings_incomplete",
+      "group": "settings",
+      "about": "A setting that this provider needs is missing. The person adds it.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        },
+        {
+          "name": "setting",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "sign_in_ended",
+      "group": "sign_in",
+      "about": "The provider or the vault says that this sign-in has ended. The person signs in again.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "vault_locked",
+      "group": "vault_locked",
+      "about": "The Credential Vault is locked, so sign-ins and keys can't be read. The person unlocks it."
+    },
+    {
+      "code": "vault_no_access",
+      "group": "permission",
+      "about": "The Credential Vault gives Usage Limits no sign-in and no key. The person opens its permissions."
+    },
+    {
+      "code": "vault_refused",
+      "group": "sign_in",
+      "about": "The Credential Vault doesn't hand out this sign-in or key, and asking again won't change that. The person stores it again.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "vault_silent",
+      "group": "wait",
+      "about": "The Credential Vault doesn't answer. Usage Limits asks again by itself."
+    },
+    {
+      "code": "web_login_ended",
+      "group": "sign_in",
+      "about": "The stored web session (cookies) is no longer accepted. The person signs in on the website and stores the session again.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
+      "code": "workspace_closed",
+      "group": "sign_in",
+      "about": "The provider has closed this workspace. The person removes its sign-in.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    }
+  ]
+}
