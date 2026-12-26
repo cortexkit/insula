@@ -200,7 +200,9 @@ impl Desk {
     /// Hand an automatic use over for the notice. It never waits.
     pub(crate) fn announce(&self, used: AutomaticUse) {
         if let Some(uses) = &*lock(&self.uses) {
-            let _ = uses.send(used);
+            if let Err(undelivered) = uses.send(used) {
+                eprintln!("{LOG_TAG} delivery of a {} saved reset notice was not confirmed before shutdown", undelivered.0.provider);
+            }
         }
     }
 

@@ -1680,7 +1680,8 @@ insula names the reset that it uses (`credit_id`, `grant_id`). The only exceptio
 a [press for a ChatGPT reset](#usageuse_saved_reset-explicit-phone-redemption) while
 the account's list can't be read. After a use it
 reads the account again at once. The person gets a notice from the module that keeps
-notices, never with an email address.
+notices, never with an email address. On orderly shutdown, insula logs the provider
+for each notice whose delivery was not confirmed, without naming the account.
 
 The log has one line per new use, with what it was decided on, because the poll
 afterwards replaces that reading: the reset's kind and end, the windows with their
