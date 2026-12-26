@@ -2327,6 +2327,15 @@ impl CredentialSource for VaultClient {
             .map(|result| result.map(snapshot_from_wire))
     }
 
+    async fn refresh_scoped_after_sleep(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
+        self.watch
+            .lock()
+            .await
+            .refresh_after_sleep(self)
+            .await
+            .map(|result| result.map(snapshot_from_wire))
+    }
+
     async fn scoped_changed(&self) {
         self.state.watch_changed.notified().await;
     }

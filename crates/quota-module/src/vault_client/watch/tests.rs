@@ -26,6 +26,9 @@ struct Stub {
     commands: mpsc::Sender<(FrameType, Value)>,
     opens: Arc<AtomicU64>,
     reads: Arc<AtomicU64>,
+    /// How many of the next lists the vault refuses for the moment. The open
+    /// watch stays open and says nothing about it.
+    refusals: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
     _dir: LoopbackDir,
 }
@@ -63,6 +66,8 @@ impl Stub {
         let opens = Arc::new(AtomicU64::new(0));
         let reads = Arc::new(AtomicU64::new(0));
         let (opened, listed) = (Arc::clone(&opens), Arc::clone(&reads));
+        let refusals = Arc::new(AtomicU64::new(0));
+        let refuse = Arc::clone(&refusals);
         let task = tokio::spawn(async move {
             let mut socket = accept_authenticated(&listener, &key, &daemon_id).await;
             reply_route(&mut socket, 4, 5).await;
@@ -72,6 +77,8 @@ impl Stub {
             // Set when the stub "restarts" the vault onto a build that answers
             // `auth.watch_scoped`; see `Stub::restart_vault`.
             let mut upgraded = false;
+            // Connections that died without a sign: open, and nobody answers.
+            let mut silent = Vec::new();
             loop {
                 tokio::select! {
                     frame = read_frame(&mut socket) => {
@@ -101,7 +108,10 @@ impl Stub {
                             }
                             "credential.list_scoped" => {
                                 let read = listed.fetch_add(1, Ordering::Relaxed);
-                                if matches!(opening, Opening::NotReady(refused) if read < refused) {
+                                let refused = refuse
+                                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+                                    .is_ok();
+                                if refused || matches!(opening, Opening::NotReady(refused) if read < refused) {
                                     write_frame(&mut socket, &reply(&frame, FrameType::Response, not_ready())).await.unwrap();
                                     continue;
                                 }
@@ -141,8 +151,13 @@ impl Stub {
                             continue;
                         }
                         if ty == FrameType::Goodbye {
-                            socket.shutdown().await.unwrap();
-                            socket = accept_authenticated(&listener, &key, &daemon_id).await;
+                            if body["silent"].as_bool() == Some(true) {
+                                let next = accept_authenticated(&listener, &key, &daemon_id).await;
+                                silent.push(std::mem::replace(&mut socket, next));
+                            } else {
+                                socket.shutdown().await.unwrap();
+                                socket = accept_authenticated(&listener, &key, &daemon_id).await;
+                            }
                             reply_route(&mut socket, 4, 5).await;
                             held = None;
                             continue;
@@ -158,6 +173,7 @@ impl Stub {
             commands,
             opens,
             reads,
+            refusals,
             task,
             _dir: dir,
         }
@@ -285,6 +301,56 @@ async fn watch_holds_inventory_without_sixty_second_reads() {
     }
     assert_eq!(stub.reads.load(Ordering::Relaxed), 1);
     assert_eq!(stub.opens.load(Ordering::Relaxed), 1);
+}
+
+/// The list after a sleep goes through the watch. A passing refusal there closes
+/// nothing and brings no notice, so without the watch knowing about it nobody
+/// would ask again until somebody signs in or out.
+#[tokio::test]
+async fn a_list_that_fails_after_a_sleep_is_read_again_without_a_notice() {
+    let stub = Stub::new(Opening::Notice).await;
+    stub.turn().await.unwrap().unwrap();
+    assert_eq!(stub.client.vault_list_watch(), "watching");
+    // The question and its one repeat.
+    stub.refusals.store(2, Ordering::Relaxed);
+    let after_sleep = stub.client.refresh_scoped_after_sleep().await;
+    assert_eq!(after_sleep, Some(Err(VaultGetError::Transient)));
+    stub.minute().await;
+    let next = stub.turn().await;
+    assert!(
+        matches!(next, Some(Ok(_))),
+        "the failed list must not be the last word: {next:?}"
+    );
+    assert_eq!(stub.client.vault_list_watch(), "watching");
+}
+
+/// A sleep can end a connection without closing it. The question after it finds
+/// that out, and the list still comes in the same turn.
+#[tokio::test]
+async fn the_question_after_a_sleep_replaces_a_connection_that_died_silently() {
+    let mut stub = Stub::new(Opening::Notice).await;
+    Arc::get_mut(&mut stub.client.state)
+        .expect("nothing is connected yet")
+        .request_timeout = Duration::from_secs(1);
+    stub.turn().await.unwrap().unwrap();
+    stub.commands
+        .send((FrameType::Goodbye, serde_json::json!({"silent": true})))
+        .await
+        .unwrap();
+    // Once the stub has taken the command, it no longer reads the old connection.
+    while stub.commands.capacity() < stub.commands.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    let after_sleep = tokio::time::timeout(
+        Duration::from_secs(10),
+        stub.client.refresh_scoped_after_sleep(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(after_sleep, Some(Ok(_))), "{after_sleep:?}");
+    assert_eq!(stub.client.connections_established(), 2);
+    assert_eq!(stub.reads.load(Ordering::Relaxed), 2, "one list for each");
+    assert_eq!(stub.client.vault_list_watch(), "watching");
 }
 
 #[tokio::test]

@@ -2103,8 +2103,7 @@ impl Registry {
             self.vault_handle_loader.as_ref(),
         ) {
             let listing = if slept {
-                // List credentials after waking even if the vault sent no watch notice.
-                Some(source.list_scoped().await)
+                source.refresh_scoped_after_sleep().await
             } else {
                 source.refresh_scoped().await
             };
