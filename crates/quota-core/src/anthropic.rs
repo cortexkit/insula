@@ -2112,7 +2112,7 @@ impl AnthropicProvider {
             self.report_auth_failure(handle, record_version, error);
         }
         match result {
-            Ok((usage, overage, resets, shape, held)) => {
+            Ok((usage, rounded, overage, resets, shape, held)) => {
                 let count = resets
                     .as_ref()
                     .ok()
