@@ -41,14 +41,25 @@ def unpack_core(archive, destination):
         raise ValueError("core checksum sidecar must name the downloaded ZIP")
     if hashlib.sha256(archive.read_bytes()).hexdigest() != match[1].lower():
         raise ValueError("core ZIP checksum mismatch")
-    # Read only the root executable, never extract paths supplied by an archive.
+    # Read only the executable, never extract paths supplied by an archive. The
+    # macOS core is an app, the others have the executable at the root.
     name = "ck-subc.exe" if "-windows-" in archive.name else "ck-subc"
+    in_app = re.compile(r"[^/]+\.app/Contents/MacOS/" + re.escape(name))
     with zipfile.ZipFile(archive) as bundle:
-        if bundle.namelist().count(name) != 1:
-            raise ValueError(f"core ZIP must contain one root {name}")
+        found = [n for n in bundle.namelist() if n == name or in_app.fullmatch(n)]
+        if len(found) != 1:
+            raise ValueError(f"core ZIP must contain one {name}, at the root or in an app")
         binary = Path(destination) / name
-        binary.write_bytes(bundle.read(name))
+        binary.write_bytes(bundle.read(found[0]))
         binary.chmod(0o755)
+    if found[0] != name:
+        # Its entitlements hold only inside the signed app: macOS kills a bare
+        # copy at its start. The tests need the same code without them.
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--identifier", "ckdev-core", str(binary)],
+            check=True,
+            capture_output=True,
+        )
     return str(binary.resolve())
 
 

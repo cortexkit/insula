@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from contextlib import redirect_stdout
 from typing import Optional
@@ -58,6 +59,32 @@ class MetadataTests(unittest.TestCase):
             sidecar.write_text(f"{digest}  wrong.zip\n")
             with self.assertRaisesRegex(ValueError, "must name"):
                 release.unpack_core(archive, directory)
+
+    def test_the_macos_core_is_read_from_its_app_and_signed_for_tests(self):
+        member = "Subconscious.app/Contents/MacOS/ck-subc"
+        for members, taken in (
+            ([member], True),
+            (["../x.app/Contents/MacOS/ck-subc"], False),
+            ([member, "Other.app/Contents/MacOS/ck-subc"], False),
+        ):
+            with self.subTest(members=members), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+                directory = Path(temporary)
+                archive = directory / "ck-subc-darwin-arm64.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    for name in members:
+                        bundle.writestr(name, b"public core fixture")
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                Path(str(archive) + ".sha256").write_text(f"{digest}  {archive.name}\n")
+                with mock.patch.object(release.subprocess, "run") as sign:
+                    if taken:
+                        binary = Path(release.unpack_core(archive, directory))
+                        self.assertEqual(binary, (directory / "ck-subc").resolve())
+                        self.assertEqual(binary.read_bytes(), b"public core fixture")
+                        self.assertEqual(sign.call_args.args[0][0], "codesign")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "must contain one"):
+                            release.unpack_core(archive, directory)
+                        sign.assert_not_called()
 
     def test_lock_refresh_rejects_dependency_drift(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
