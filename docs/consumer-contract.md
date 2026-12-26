@@ -1321,7 +1321,10 @@ percentage is lower. This lane does not publish a non-text window or wallet pool
   The vault's `apikey:zai` and `apikey:zhipu-coding-plan` keys are read only at
   their respective international and mainland quota endpoints. If both families
   are listed, the international key takes precedence. URL and team overrides and
-  the separate personal balance request apply only to the environment key.
+  the separate personal balance request apply only to the environment key. So
+  `Z_AI_API_KEY` is read instead of any stored key when it is set together with
+  `Z_AI_BIGMODEL_ORGANIZATION`, `Z_AI_BIGMODEL_PROJECT`, `Z_AI_QUOTA_URL` or
+  `Z_AI_API_HOST`.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).

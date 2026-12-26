@@ -33,6 +33,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use crate::credential_source::{self, CredentialSource, VaultGetError};
 use crate::provider::{CredentialHandle, FetchAttempt, HandlesError};
 use crate::vault_handles::{handle_id_names_family, VaultHandleLoader};
+use crate::vercel::{default_env, EnvLookup};
 use crate::{
     env,
     http::{Header, JsonRequest},
@@ -44,6 +45,8 @@ pub const PROVIDER_NAME: &str = "zai";
 const API_KEY_ENV: &[&str] = &["Z_AI_API_KEY"];
 const BIGMODEL_ORGANIZATION_ENV: &str = "Z_AI_BIGMODEL_ORGANIZATION";
 const BIGMODEL_PROJECT_ENV: &str = "Z_AI_BIGMODEL_PROJECT";
+const QUOTA_URL_ENV: &str = "Z_AI_QUOTA_URL";
+const API_HOST_ENV: &str = "Z_AI_API_HOST";
 const DEFAULT_BASE: &str = "https://api.z.ai";
 const CHINA_QUOTA_BASE: &str = "https://open.bigmodel.cn";
 const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
@@ -360,10 +363,10 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
 }
 
 fn resolve_quota_url() -> String {
-    if let Some(quota_url) = env::first_env(&["Z_AI_QUOTA_URL"]) {
+    if let Some(quota_url) = env::first_env(&[QUOTA_URL_ENV]) {
         return quota_url;
     }
-    if let Some(api_host) = env::first_env(&["Z_AI_API_HOST"]) {
+    if let Some(api_host) = env::first_env(&[API_HOST_ENV]) {
         let trimmed = api_host.trim().trim_end_matches('/');
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             if let Ok(url) = reqwest::Url::parse(trimmed) {
@@ -549,6 +552,8 @@ pub struct ZaiProvider {
     handle_loader: Arc<VaultHandleLoader>,
     global_base: String,
     china_base: String,
+    /// Only for [`Self::own_key_is_meant`]; tests put their own in.
+    env: EnvLookup,
 }
 
 impl ZaiProvider {
@@ -564,9 +569,24 @@ impl ZaiProvider {
             http: crate::http::provider_client(),
             credential_source,
             handle_loader,
+            env: default_env(),
             global_base: DEFAULT_BASE.to_string(),
             china_base: CHINA_QUOTA_BASE.to_string(),
         }
+    }
+
+    /// Whether the variables hold a key together with a team or an address of the
+    /// person's own. A stored key can't be read with either of them, so it would
+    /// show somebody's personal plan, or an error, in place of what they chose.
+    fn own_key_is_meant(&self) -> bool {
+        let set = |names: &[&str]| names.iter().any(|name| (self.env)(name).is_some());
+        set(API_KEY_ENV)
+            && set(&[
+                BIGMODEL_ORGANIZATION_ENV,
+                BIGMODEL_PROJECT_ENV,
+                QUOTA_URL_ENV,
+                API_HOST_ENV,
+            ])
     }
 
     async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -641,13 +661,17 @@ impl UsageProvider for ZaiProvider {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        if self.credential_source.is_some() {
+        if self.credential_source.is_some() && !self.own_key_is_meant() {
             let handles = self.handle_loader.zai_handles()?;
             if !handles.is_empty() {
                 return Ok(handles);
             }
         }
         Ok(vec![CredentialHandle::implicit()])
+    }
+
+    fn own_key_replaces(&self, _family: &str) -> bool {
+        self.own_key_is_meant()
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -682,6 +706,37 @@ mod tests {
         assert!(
             matches!(error, FetchError::Upstream(message) if message == "zai API error: code=500, msg=plan unavailable for [redacted]")
         );
+    }
+
+    /// A team or an own address only goes with the key in the variable, so a stored
+    /// key must not take its place then. The key alone gives way, as elsewhere.
+    #[test]
+    fn the_key_in_the_variable_goes_first_with_a_team_or_an_own_address() {
+        use crate::credential_source::testkit::{credential, fixed_read};
+
+        const KEY: &str = "Z_AI_API_KEY";
+        let stored = "apikey:zai:fixture";
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(stored, "apikey")]);
+        let (source, _) = fixed_read(Ok(credential(b"stored-plan-key", 4)));
+        let mut provider = ZaiProvider::new_with_handle_loader(Some(source), loader);
+        let own = CredentialHandle::implicit();
+        let vault = CredentialHandle::scoped(stored, "apikey");
+        let cases: [(&'static [&'static str], &CredentialHandle); 6] = [
+            (&[KEY, "Z_AI_BIGMODEL_ORGANIZATION"], &own),
+            (&[KEY, "Z_AI_BIGMODEL_PROJECT"], &own),
+            (&[KEY, "Z_AI_QUOTA_URL"], &own),
+            (&[KEY, "Z_AI_API_HOST"], &own),
+            (&[KEY], &vault),
+            (&["Z_AI_BIGMODEL_ORGANIZATION", "Z_AI_QUOTA_URL"], &vault),
+        ];
+        for (set, read) in cases {
+            provider.env = Arc::new(move |name| set.contains(&name).then(|| "fixture".into()));
+            let handles = provider.handles().unwrap();
+            assert_eq!(handles, [read.clone()], "{set:?}");
+            // Two stored keys that can't be told apart don't matter to it either.
+            assert_eq!(provider.own_key_replaces("apikey:zai"), read == &own);
+        }
     }
 
     #[tokio::test]
