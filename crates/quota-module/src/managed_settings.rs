@@ -49,9 +49,16 @@ fn object(title: &str, description: &str, properties: Value) -> Value {
     })
 }
 
+/// A setting that only the settings file changes; the page doesn't show it.
+fn hidden(mut shape: Value) -> Value {
+    shape["x-ck-hidden"] = json!(true);
+    shape
+}
+
 /// `saved_resets` of one provider. It has no default: while it's absent, the
-/// provider's older settings keep their effect.
-fn saved_resets(provider: &str) -> Value {
+/// provider's older settings keep their effect. The page doesn't show those, so
+/// the text names them for a person who once set one.
+fn saved_resets(provider: &str, older: &str) -> Value {
     let choices: Vec<_> = SavedResetUse::ALL
         .iter()
         .map(|choice| json!({"const": choice.as_str(), "title": choice.title()}))
@@ -60,7 +67,7 @@ fn saved_resets(provider: &str) -> Value {
         json!({"type": "string", "oneOf": choices}),
         "Use saved resets",
         &format!(
-            "When Usage Limits uses one of {provider}'s saved resets by itself. Once this is set, the older settings below have no effect."
+            "When Usage Limits uses one of {provider}'s saved resets by itself. While nothing is chosen, it does so only if an older number is above 0: {older} in the settings file, insula.jsonc. Once something is chosen here, that number has no effect."
         ),
     )
 }
@@ -78,7 +85,7 @@ pub(super) fn schema_document() -> Value {
             &format!("{what} In seconds; {default} if it isn't set."),
         )
     };
-    let mut times = object(
+    let times = hidden(object(
         "Saved resets",
         "Times for the use of saved resets",
         json!({
@@ -89,24 +96,22 @@ pub(super) fn schema_document() -> Value {
             "min_wait_secs": time("Shortest wait worth a reset",
                 "No saved reset is used for a limit that comes back sooner than this.", MIN_WAIT_SECS),
         }),
-    );
-    // Only the settings file changes these; the page doesn't show them.
-    times["x-ck-hidden"] = json!(true);
+    ));
     let mut root = object(
         "Usage Limits",
         "Settings for provider usage and limits",
         json!({
             "codex": object("Codex", "Codex saved reset policy", json!({
-                "saved_resets": saved_resets("ChatGPT"),
-                "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
-                    "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit."),
-                "redeem_on_account_wall_min_reset_secs": leaf(seconds(), "Use a reset on a limited account",
-                    "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled."),
+                "saved_resets": saved_resets("ChatGPT", "codex.auto_use_resets"),
+                "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
+                    "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit.")),
+                "redeem_on_account_wall_min_reset_secs": hidden(leaf(seconds(), "Use a reset on a limited account",
+                    "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled.")),
             })),
             "claude": object("Claude", "Claude saved reset policy", json!({
-                "saved_resets": saved_resets("Claude"),
-                "auto_use_resets": leaf(seconds(), "Automatically use saved resets",
-                    "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets."),
+                "saved_resets": saved_resets("Claude", "claude.auto_use_resets"),
+                "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
+                    "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets.")),
             })),
             "saved_resets": times,
             "muse": object("Meta Muse", "Meta team selection", json!({

@@ -290,6 +290,30 @@ async fn declaration_has_a_closed_annotated_schema_and_module_user_file() {
     }
 }
 
+/// The page offers one choice per provider. The older numbers aren't on it, and the
+/// choice's text says where a person who once set one finds it.
+#[test]
+fn the_page_shows_one_saved_reset_choice_per_provider_and_no_number() {
+    let document = crate::managed_settings::schema_document();
+    for provider in ["codex", "claude"] {
+        let settings = document["properties"][provider]["properties"]
+            .as_object()
+            .unwrap();
+        let shown: Vec<&str> = settings
+            .iter()
+            .filter(|(_, setting)| setting["x-ck-hidden"] != true)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(shown, ["saved_resets"], "{provider}");
+        let text = settings["saved_resets"]["description"].as_str().unwrap();
+        for named in [format!("{provider}.auto_use_resets"), "insula.jsonc".into()] {
+            assert!(text.contains(&named), "{text}");
+        }
+    }
+    let compiled = Schema::new(document).expect("daemon settings schema must compile");
+    assert_eq!(compiled.defaults()["codex"]["auto_use_resets"], 0);
+}
+
 /// The docs site looks up each setting by its heading in the module's page.
 #[test]
 fn the_docs_page_has_a_heading_for_each_setting_and_no_other() {
