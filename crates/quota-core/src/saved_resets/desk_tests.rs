@@ -1132,6 +1132,76 @@ async fn a_repeat_that_could_use_the_reset_reads_the_other_accounts_first() {
     }
 }
 
+/// The answer about A's reset was lost, and a minute later a person uses one
+/// of B's. The repeat could use A's, so it waits like a new use.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_that_could_use_the_reset_keeps_ten_minutes_from_another_use() {
+    for provider in PROVIDERS {
+        let mut ending = with_room();
+        ending.resets = vec![held(provider, "ra", 1)];
+        let accounts = [(A, ending), (B, at_limit(provider, "rb"))];
+        let fixture = Fixture::new(provider, "before_expiry", &accounts).await;
+        fixture.reply(Reply::Lost);
+        fixture.next_turn().await;
+        assert_eq!(fixture.resets_sent(), ["ra"], "{provider}");
+        fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+        fixture.pass(2);
+
+        let shared = Shared(Arc::clone(&fixture.stand));
+        let handle = CredentialHandle::scoped(B, "oauth");
+        let press = shared.use_saved_reset(&handle, B, None, "press-0001", Some("weekly"));
+        assert!(press.await.result.is_ok());
+        for _ in 0..2 {
+            let before = fixture.journal();
+            fixture.next_turn().await;
+            assert_eq!(fixture.sent().len(), 2, "{provider}: only the press is new");
+            assert_eq!(fixture.journal(), before, "{provider}");
+            fixture.pass(8);
+        }
+        fixture.next_turn().await;
+        let sent = fixture.sent();
+        assert_eq!(sent.len(), 3, "{provider}");
+        assert_eq!(sent[2], sent[0], "{provider}: the same request");
+    }
+}
+
+/// The repeat is decided, and somebody else's request gets to the journal
+/// first, for the same account or for another one.
+#[tokio::test(start_paused = true)]
+async fn a_use_that_reaches_the_journal_first_holds_a_repeat_back() {
+    for provider in PROVIDERS {
+        for pressed in [A, B] {
+            let accounts = [(A, at_limit(provider, "ra"))];
+            let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+            fixture.reply(Reply::Lost);
+            assert_eq!(fixture.word().await, "in_doubt");
+            fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+            fixture.pass(2);
+
+            let mut records = fixture.journal();
+            let at = Utc::now().to_rfc3339();
+            records.push(
+                json!({"account_id": pressed, "redeem_request_id": "press-0001",
+                "created_at": at, "last_attempt_at": at, "attempt_count": 1,
+                "status": "pending", "outcome": null, "manual": true, "provider": provider}),
+            );
+            let (file, written) = (fixture.file.clone(), json!(records).to_string());
+            let press = move || std::fs::write(&file, written).unwrap();
+            *lock(&fixture.stand.before_sending) = Some(Box::new(press));
+            fixture.next_turn().await;
+            assert!(lock(&fixture.stand.before_sending).is_none());
+            assert_eq!(fixture.sent().len(), 1, "{provider} {pressed}");
+            assert_eq!(fixture.journal(), records, "{provider} {pressed}");
+
+            // Once the reset is gone from the list a repeat can't use anything,
+            // so nothing holds it back.
+            fixture.set(A, with_room());
+            fixture.next_turn().await;
+            assert_eq!(fixture.sent().len(), 2, "{provider} {pressed}");
+        }
+    }
+}
+
 /// The repeat was decided because work would stop, and the setting stops
 /// allowing that before it's sent.
 #[tokio::test(start_paused = true)]
