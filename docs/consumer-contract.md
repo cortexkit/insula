@@ -533,7 +533,8 @@ Reply: `{"result":{"accepted":1,"ignored":[]}}`. Ignored rows carry `reason` and
 | `vouch_mismatch` | missing/wrong Claustrum vouch, or any vouch from another writer |
 
 Claude parses `anthropic-ratelimit-unified-5h-*` and `7d-*`: finite utilization
-fractions become clamped percentages, and epoch-second resets become RFC 3339 Z.
+fractions become percentages of at most 100, one below zero is no reading, and
+epoch-second resets become RFC 3339 Z.
 Its headers state whole percents and its poll states tenths. A whole percent below
 100 that is less than one point from a held tenth keeps the held figure and
 advances only the reading's time.
@@ -1022,10 +1023,11 @@ exactly like a genuine reading. Two kinds of absence exist:
 
 - **not reported by the upstream**: the account has no such limit, or the
   provider does not expose it. Nothing is lost;
-- **reported but unusable**: a window whose percent cannot be represented is
-  dropped rather than published, because a non-finite number serializes as
-  `null` and would fail a typed decode of the whole array. This requires an
-  unguarded division upstream of the check and is not reachable today.
+- **reported but unusable**: a window whose percent is no reading is dropped
+  rather than published. That is a non-finite number, which serializes as
+  `null` and would fail a typed decode of the whole array, or one below zero.
+  Use beyond a limit is a reading: it is published as 100, and no
+  `rawUsedPercent` is added to state the excess.
 
 The same applies to a consumer's own decoder: one that discards a window it
 cannot parse turns *unreadable* into *absent* and reports a smaller number.
@@ -1257,6 +1259,11 @@ unchanged and do not carry `modelScope`.
   Any other reply, a trial, a reset already past, or a failed read publishes
   the monthly window exactly as before, and never changes the entry's error
   class.
+- **`zai`** publishes its longest token or credit limit as `primary`, the
+  shortest of several as `tertiary`, and its limit for tools such as web search
+  as `secondary`, or as `primary` when it is the only kind. Any further limit is
+  a named extra whose id is made of its kind and length in minutes, such as
+  `tokens-1440m` or `tools-1440m`.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
@@ -1271,8 +1278,9 @@ unchanged and do not carry `modelScope`.
   only an API key, Kimi can leave the monthly total out of its reply while it
   refuses calls because that limit is reached, so the five-hour and weekly
   windows can show room that is not usable. A `cookie:kimi.com` deposit can
-  supply the total; when that optional request fails, the total is missing again
-  and the entry carries no error. A month whose stated end has passed is not
+  supply the total; when that optional request fails, or several deposits leave
+  open which one belongs to the key, the total is missing again and the entry
+  carries no error. A month whose stated end has passed is not
   published either, from any of the three replies that can state one, so a full
   month that is over never reads as a stop. If it was the only window, the entry
   is `no_quota_reported`.
@@ -2512,7 +2520,9 @@ effect on the next fetch, not halfway through a sequence of budget requests.
 
 Each positive cap publishes a separate USD money pool with `basis: "derived"`,
 `funding: "unknown"`, `total` equal to `max_budget` and `remaining` equal to
-`max(0, max_budget − max(0, spend))`. Personal capacity uses `id: "personal"`.
+`max(0, max_budget − max(0, spend))`. A cap whose spend the proxy doesn't state
+keeps its `total`, has no `remaining` and says `basis: "unstated"`: the limit
+exists and what is left of it is unknown. Personal capacity uses `id: "personal"`.
 If no positive personal cap exists, a matching member's override, then the team's
 default member budget can supply `id: "member"` instead. Only that user's spend
 in that team may be compared with a member cap; user-wide spend is never used.
@@ -2997,7 +3007,7 @@ and local mock servers, not a live account.
 
 | Field | Meaning |
 |---|---|
-| `account` | the account id this module **verified** for the fetch; absent when unverified or when the provider exposes no identity |
+| `account` | the account id this module **verified** for the fetch; absent when unverified or when the provider exposes no identity. For `antigravity` it is the email address in lower case, whatever the lane; `accountInfo.email` keeps the lane's own spelling |
 | `accountInfo` | optional `email`, `orgName`, `planType`, and for Claude `subscriptionRenewsAt` / `subscriptionEndsAt`; descriptive only |
 | `source` | the lane that produced the reading ([8.2](#82-source-says-how-a-reading-was-obtained)) |
 | `credentialRef` | the vault record id the reading was fetched with (`apikey:opencode-go`, `oauth:anthropic:<label>`); absent for every non-vault lane |
@@ -3769,7 +3779,11 @@ match. Capture tools take the URL from this table:
   `sessionKey` cookie scoped to `/api` so it covers both URLs.
 - **kimi.com**: not a lane. `kimi-for-coding` reads usage with its API key and
   uses the session's `kimi-auth` cookie only for two optional subscription
-  extras.
+  extras. It uses the only session stored, or, of several, the one with the
+  key's own suffix (`cookie:kimi.com:work` for `apikey:kimi-for-coding:work`).
+  Otherwise the extras are left out. Neither credential says whose membership it
+  is, so a key and a single session of two different memberships can't be told
+  apart: the extras are then those of the other membership.
 - **muse**: enrichment only, never another handle or row. Deposit `llama_dev_sess`
   scoped to `/api` as `cookie:dev.meta.ai` or `cookie:dev.meta.ai:<account>`.
   Insula reads no browser. See the Muse idle-window rules below.

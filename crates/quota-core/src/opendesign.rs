@@ -122,14 +122,15 @@ fn window(windows: &[Value], seconds: u64, kind: &str) -> Result<Option<RateWind
                 .with_timezone(&chrono::Utc)
                 .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
         });
+    let (used_count, total_count) = crate::model::window_counts(used, limit);
     Ok(Some(RateWindow {
         window_kind: Some(kind.to_string()),
         used_percent,
         raw_used_percent: None,
         resets_at,
         window_minutes: Some((seconds / 60) as i64),
-        used_count: Some(used),
-        total_count: Some(limit),
+        used_count,
+        total_count,
         regeneration: None,
         breakdown: None,
         model_scope: Some(cortexkit_provider_usage::model_scope::ALL.to_string()),
@@ -422,14 +423,13 @@ mod tests {
             );
         }
         let body = usage(&[r#"{"durationSeconds":18000,"usedCredits":0.5,"limitCredits":"2.5"}"#]);
-        assert_eq!(
-            normalize(body.as_bytes(), "workspace-fixture")
-                .unwrap()
-                .primary
-                .unwrap()
-                .used_percent,
-            20.0
-        );
+        let primary = normalize(body.as_bytes(), "workspace-fixture")
+            .unwrap()
+            .primary
+            .unwrap();
+        assert_eq!(primary.used_percent, 20.0);
+        // A fractional count fails a consumer's decode of the whole response.
+        assert_eq!((primary.used_count, primary.total_count), (None, None));
     }
 
     #[test]

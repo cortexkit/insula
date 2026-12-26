@@ -517,12 +517,7 @@ mod tests {
         assert!(parsed.primary.is_none() && parsed.secondary.is_none());
         // 0.14 * 100 is 14.000000000000002 in floating point, live on 2026-10-21.
         // The header said 0.14, so the window must say exactly 14.
-        for (value, expected) in [
-            ("-0.3", 0.0),
-            ("1.5", 100.0),
-            ("0.14", 14.0),
-            ("0.29", 29.0),
-        ] {
+        for (value, expected) in [("1.5", 100.0), ("0.14", 14.0), ("0.29", 29.0)] {
             bad.insert(
                 "anthropic-ratelimit-unified-5h-utilization".into(),
                 value.into(),
@@ -532,11 +527,14 @@ mod tests {
                 expected
             );
         }
-        bad.insert(
-            "anthropic-ratelimit-unified-5h-utilization".into(),
-            "NaN".into(),
-        );
-        assert!(anthropic::call_windows(&bad).primary.is_none());
+        // A value below zero is no reading, and must not show an unused window.
+        for value in ["NaN", "-0.3"] {
+            bad.insert(
+                "anthropic-ratelimit-unified-5h-utilization".into(),
+                value.into(),
+            );
+            assert!(anthropic::call_windows(&bad).primary.is_none(), "{value}");
+        }
     }
 
     #[tokio::test]

@@ -106,6 +106,13 @@ fn codex_percent_validation_and_reset_units() {
             Some("2026-11-04T06:36:04Z")
         );
     }
+    // Servers send these for "no reset is set", not for a day in 1970.
+    for no_time in ["0", "-1", "", "1970-01-01T00:00:00Z"] {
+        h.insert("x-codex-primary-reset-at".into(), no_time.into());
+        let window = call_windows(&h, None).primary.unwrap();
+        assert_eq!(window.used_percent, 37.0);
+        assert_eq!(window.resets_at, None, "{no_time}");
+    }
     for invalid in [-1, 101] {
         let mut f = captured_frame();
         f["rate_limits"]["primary"]["used_percent"] = json!(invalid);

@@ -33,6 +33,7 @@ use crate::vault_handles::VaultHandleLoader;
 
 mod codex_seats;
 mod ended_sign_ins;
+mod percent_range;
 mod refused_deposits;
 mod replaced_records;
 

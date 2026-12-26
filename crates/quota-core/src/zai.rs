@@ -34,7 +34,7 @@ use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     env,
     http::{Header, JsonRequest},
-    model::{Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Usage},
+    model::{ExtraWindow, Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Usage},
     provider::{FetchError, UsageProvider},
 };
 
@@ -93,6 +93,58 @@ struct ValidLimit {
     used_percent: f64,
     window_minutes: Option<i64>,
     resets_at: Option<String>,
+}
+
+impl ValidLimit {
+    fn into_window(self) -> RateWindow {
+        RateWindow {
+            window_kind: None,
+            used_percent: self.used_percent,
+            raw_used_percent: None,
+            resets_at: self.resets_at,
+            window_minutes: self.window_minutes,
+            used_count: None,
+            total_count: None,
+            regeneration: None,
+            breakdown: None,
+            model_scope: self
+                .is_model_quota
+                .then(|| cortexkit_provider_usage::model_scope::ALL.to_string()),
+        }
+    }
+}
+
+/// The limits that no slot holds, as named extras.
+///
+/// An id is made of the limit's kind and length, so it stays the same whatever
+/// the order of the reply. Of two limits with one id the fuller one counts.
+fn extra_windows(mut limits: Vec<ValidLimit>) -> Option<Vec<ExtraWindow>> {
+    limits.sort_by(|a, b| b.used_percent.total_cmp(&a.used_percent));
+    let mut extras: Vec<ExtraWindow> = Vec::new();
+    for limit in limits {
+        let (kind, title) = if limit.is_model_quota {
+            ("tokens", "Token limit")
+        } else {
+            ("tools", "Tool limit")
+        };
+        let (id, title) = match limit.window_minutes {
+            Some(minutes) => (
+                format!("{kind}-{minutes}m"),
+                format!("{title} ({} hours)", minutes as f64 / 60.0),
+            ),
+            None => (kind.to_string(), title.to_string()),
+        };
+        if extras.iter().any(|extra| extra.id.as_ref() == Some(&id)) {
+            continue;
+        }
+        extras.push(ExtraWindow {
+            id: Some(id),
+            title: Some(title),
+            window: Some(limit.into_window()),
+        });
+    }
+    extras.sort_by(|a, b| a.id.cmp(&b.id));
+    (!extras.is_empty()).then_some(extras)
 }
 
 struct ZaiTeamContext {
@@ -224,6 +276,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
 
     let mut token_limits = Vec::new();
     let mut time_limit = None;
+    let mut further: Vec<ValidLimit> = Vec::new();
 
     for limit in data.limits {
         let is_token_limit = limit.limit_type == TOKENS_LIMIT || limit.limit_type == CREDIT_LIMIT;
@@ -263,7 +316,7 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         if is_token_limit {
             token_limits.push(valid);
         } else {
-            time_limit = Some(valid);
+            further.extend(time_limit.replace(valid));
         }
     }
 
@@ -277,65 +330,27 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
     } else if !token_limits.is_empty() {
         token_limit = Some(token_limits.remove(0));
     }
+    further.extend(token_limits);
 
     let primary = token_limit
         .clone()
         .or(time_limit.clone())
-        .map(|limit| RateWindow {
-            window_kind: None,
-            used_percent: limit.used_percent,
-            raw_used_percent: None,
-            resets_at: limit.resets_at,
-            window_minutes: limit.window_minutes,
-            used_count: None,
-            total_count: None,
-            regeneration: None,
-            breakdown: None,
-            model_scope: limit
-                .is_model_quota
-                .then(|| cortexkit_provider_usage::model_scope::ALL.to_string()),
-        });
+        .map(ValidLimit::into_window);
 
     let secondary = if token_limit.is_some() && time_limit.is_some() {
-        time_limit.map(|limit| RateWindow {
-            window_kind: None,
-            used_percent: limit.used_percent,
-            raw_used_percent: None,
-            resets_at: limit.resets_at,
-            window_minutes: limit.window_minutes,
-            used_count: None,
-            total_count: None,
-            regeneration: None,
-            breakdown: None,
-            model_scope: limit
-                .is_model_quota
-                .then(|| cortexkit_provider_usage::model_scope::ALL.to_string()),
-        })
+        time_limit.map(ValidLimit::into_window)
     } else {
         None
     };
 
-    let tertiary = session_token_limit.map(|limit| RateWindow {
-        window_kind: None,
-        used_percent: limit.used_percent,
-        raw_used_percent: None,
-        resets_at: limit.resets_at,
-        window_minutes: limit.window_minutes,
-        used_count: None,
-        total_count: None,
-        regeneration: None,
-        breakdown: None,
-        model_scope: limit
-            .is_model_quota
-            .then(|| cortexkit_provider_usage::model_scope::ALL.to_string()),
-    });
+    let tertiary = session_token_limit.map(ValidLimit::into_window);
 
     Ok(Usage {
         unmetered_pools: None,
         primary,
         secondary,
         tertiary,
-        extra_rate_windows: None,
+        extra_rate_windows: extra_windows(further),
     })
 }
 
@@ -920,6 +935,62 @@ mod tests {
         assert_eq!(tertiary.window_minutes, Some(300));
         assert_eq!(tertiary.resets_at.as_deref(), Some("2026-07-03T03:35:03Z"));
         assert!(usage.extra_rate_windows.is_none());
+    }
+
+    /// The three slots keep the longest and the shortest model limit and one tool
+    /// limit. Any further one is a named extra, whatever the reply's order.
+    #[test]
+    fn a_limit_beyond_the_slots_is_a_named_extra() {
+        let session = r#"{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":8}"#;
+        let day = r#"{"type":"TOKENS_LIMIT","unit":1,"number":1,"percentage":100}"#;
+        let same_day = r#"{"type":"CREDIT_LIMIT","unit":3,"number":24,"percentage":60}"#;
+        let week = r#"{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":7}"#;
+        let tools = r#"{"type":"TIME_LIMIT","unit":1,"number":30,"percentage":14}"#;
+        let more_tools = r#"{"type":"TIME_LIMIT","unit":1,"number":1,"percentage":90}"#;
+        for limits in [
+            [session, day, same_day, week, more_tools, tools],
+            [week, more_tools, same_day, day, tools, session],
+        ] {
+            let body = format!(
+                r#"{{"code":200,"success":true,"data":{{"limits":[{}]}}}}"#,
+                limits.join(",")
+            );
+            let usage = normalize_usage(body.as_bytes()).unwrap();
+            assert_eq!(usage.primary.unwrap().used_percent, 7.0);
+            assert_eq!(usage.secondary.unwrap().used_percent, 14.0);
+            assert_eq!(usage.tertiary.unwrap().used_percent, 8.0);
+            let extras: Vec<_> = usage
+                .extra_rate_windows
+                .unwrap()
+                .into_iter()
+                .map(|extra| {
+                    let window = extra.window.unwrap();
+                    (
+                        extra.id.unwrap(),
+                        extra.title.unwrap(),
+                        window.used_percent,
+                        window.model_scope,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                extras,
+                [
+                    (
+                        "tokens-1440m".to_string(),
+                        "Token limit (24 hours)".to_string(),
+                        100.0,
+                        Some("all".to_string())
+                    ),
+                    (
+                        "tools-1440m".to_string(),
+                        "Tool limit (24 hours)".to_string(),
+                        90.0,
+                        None
+                    ),
+                ]
+            );
+        }
     }
 
     /// A credit-limit plan headlines its credit quota, not its MCP limit (the

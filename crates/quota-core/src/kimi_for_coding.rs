@@ -50,7 +50,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -375,22 +378,10 @@ fn parse_reset(value: &str) -> Option<String> {
 }
 
 /// Build a `RateWindow` from a `KimiUsageDetail` (used/limit/remaining + reset).
-/// Returns `None` when the detail has no parseable limit or neither used nor
-/// remaining.
-#[allow(clippy::question_mark)]
+/// Returns `None` when the detail has no parseable limit or neither a usable
+/// used nor a usable remaining.
 fn window_from_detail(detail: &KimiUsageDetail, window_minutes: Option<i64>) -> Option<RateWindow> {
-    let limit = string_or_number(detail.limit.as_ref())?;
-    if limit <= 0 {
-        return None;
-    }
-    let used_percent = if let Some(used) = string_or_number(detail.used.as_ref()) {
-        round_2dp((used as f64 / limit as f64) * 100.0)
-    } else if let Some(remaining) = string_or_number(detail.remaining.as_ref()) {
-        let used = (limit - remaining).max(0);
-        round_2dp((used as f64 / limit as f64) * 100.0)
-    } else {
-        return None;
-    };
+    let used_percent = round_2dp(reliable_count_percent(detail)?);
     let resets_at = pick_reset_field(detail).and_then(parse_reset);
     Some(RateWindow {
         window_kind: None,
@@ -758,21 +749,48 @@ fn subscription_stats_request(url: &str, web_token: &str) -> JsonRequest {
         .header(Header::new("Referer", "https://www.kimi.com/code/console"))
 }
 
-/// Which `cookie:kimi.com` deposit in the installed snapshot to read, if any.
+/// Which `cookie:kimi.com` deposit belongs to a coding key.
+#[derive(Debug, PartialEq, Eq)]
+enum WebLogin<'a> {
+    None,
+    One(&'a str),
+    /// Several are stored and none has the key's own name.
+    Unclear,
+}
+
+/// The web login to read beside the key `key_id` (`None` for a key from the
+/// environment).
 ///
-/// An account-suffixed deposit wins over the bare one, the same precedence the
-/// cookie providers apply: the operator named an account.
-fn web_cookie_deposit(snapshot: &ScopedSnapshot) -> Option<&str> {
-    let mut bare = None;
-    for row in &snapshot.rows {
-        let id = row.credential_id.as_str();
-        if id == WEB_COOKIE_FAMILY {
-            bare = Some(id);
-        } else if crate::vault_handles::handle_id_names_family(id, WEB_COOKIE_FAMILY) {
-            return Some(id);
-        }
+/// Neither credential says whose membership it is, and another membership's
+/// monthly total would make this key look full or free. So a login counts only
+/// when it is the only one, or carries the same name as the key.
+fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, key_id: Option<&str>) -> WebLogin<'a> {
+    let logins: Vec<&str> = snapshot
+        .rows
+        .iter()
+        .map(|row| row.credential_id.as_str())
+        .filter(|id| crate::vault_handles::handle_id_names_family(id, WEB_COOKIE_FAMILY))
+        .collect();
+    match logins[..] {
+        [] => return WebLogin::None,
+        [only] => return WebLogin::One(only),
+        _ => {}
     }
-    bare
+    let key_name = key_id.and_then(|id| {
+        id.strip_prefix("apikey:")
+            .unwrap_or(id)
+            .strip_prefix(PROVIDER_NAME)?
+            .strip_prefix(':')
+    });
+    logins
+        .into_iter()
+        .find(|id| {
+            let name = id
+                .strip_prefix(WEB_COOKIE_FAMILY)
+                .and_then(|rest| rest.strip_prefix(':'));
+            name.is_some() && name == key_name
+        })
+        .map_or(WebLogin::Unclear, WebLogin::One)
 }
 
 /// The `kimi-auth` value in a deposited `Cookie:` header.
@@ -792,6 +810,8 @@ pub struct KimiForCodingProvider {
     usage_url: String,
     stats_url: String,
     pool_refusals: Mutex<HashMap<String, Vec<&'static str>>>,
+    /// Whether the log already says that the web login is unclear.
+    unclear_login_logged: AtomicBool,
 }
 
 impl KimiForCodingProvider {
@@ -810,6 +830,7 @@ impl KimiForCodingProvider {
             usage_url: USAGE_URL.to_string(),
             stats_url: SUBSCRIPTION_STATS_URL.to_string(),
             pool_refusals: Mutex::new(HashMap::new()),
+            unclear_login_logged: AtomicBool::new(false),
         }
     }
 
@@ -857,10 +878,23 @@ impl KimiForCodingProvider {
     /// when no deposit exists is what keeps the failure legible: the enrichment
     /// is skipped rather than attempted and swallowed, so a host without a Kimi
     /// web login does no console request at all.
-    async fn web_enrichment_token(&self) -> Option<String> {
+    async fn web_enrichment_token(&self, handle: &CredentialHandle) -> Option<String> {
         let source = self.credential_source.as_ref()?;
         let snapshot = self.handle_loader.snapshot()?;
-        let id = web_cookie_deposit(&snapshot)?;
+        let id = match web_cookie_deposit(&snapshot, handle.vault_credential_id()) {
+            WebLogin::One(id) => id,
+            WebLogin::None => return None,
+            WebLogin::Unclear => {
+                if !self.unclear_login_logged.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "{} warning: kimi-for-coding: several {WEB_COOKIE_FAMILY} logins are \
+                         stored and none has the coding key's name; their extra limits are left out",
+                        crate::LOG_TAG
+                    );
+                }
+                return None;
+            }
+        };
         let mut credential = source
             .get_scoped(id, crate::credential_source::VAULT_READ_MIN_TTL_MS)
             .await
@@ -879,11 +913,12 @@ impl KimiForCodingProvider {
     /// provider's whole capacity signal.
     async fn with_subscription_extras(
         &self,
+        handle: &CredentialHandle,
         mut usage: Usage,
         started: Instant,
     ) -> Result<Usage, FetchError> {
         let extras = optional_within_fetch(started, async {
-            let web_token = self.web_enrichment_token().await?;
+            let web_token = self.web_enrichment_token(handle).await?;
             let stats_body = subscription_stats_request(&self.stats_url, &web_token)
                 .send(&self.http)
                 .await
@@ -900,14 +935,13 @@ impl KimiForCodingProvider {
 
     async fn fetch_local_bearer(&self, bearer: &str) -> FetchAttempt {
         let started = Instant::now();
+        let handle = CredentialHandle::implicit();
         let result = usage_request(&self.usage_url, bearer)
             .send(&self.http)
             .await
-            .and_then(|body| {
-                self.normalize_for_handle(CredentialHandle::implicit().stable_id(), &body)
-            });
+            .and_then(|body| self.normalize_for_handle(handle.stable_id(), &body));
         let result = match result {
-            Ok(usage) => self.with_subscription_extras(usage, started).await,
+            Ok(usage) => self.with_subscription_extras(&handle, usage, started).await,
             Err(error) => Err(error),
         };
         match result {
@@ -964,7 +998,7 @@ impl KimiForCodingProvider {
             );
         }
         let result = match result {
-            Ok(usage) => self.with_subscription_extras(usage, started).await,
+            Ok(usage) => self.with_subscription_extras(handle, usage, started).await,
             Err(error) => Err(error),
         };
         match result {
@@ -1539,6 +1573,26 @@ mod tests {
         }
     }
 
+    /// The counters alone follow the same rule: a number below zero is no reading,
+    /// and use beyond the limit is a full window.
+    #[test]
+    fn a_counter_without_a_ratio_is_never_outside_the_range() {
+        let percent = |counts: &str| {
+            let body = format!(r#"{{"usage":{{"limit":100,{counts}}}}}"#);
+            normalize_usage(body.as_bytes()).map(|usage| usage.primary.unwrap().used_percent)
+        };
+        assert_eq!(percent(r#""used":-1,"remaining":20"#).unwrap(), 80.0);
+        assert_eq!(percent(r#""used":150"#).unwrap(), 100.0);
+        for unusable in [
+            r#""used":-1"#,
+            r#""remaining":101"#,
+            r#""remaining":-9223372036854775808"#,
+        ] {
+            let error = percent(unusable).unwrap_err();
+            assert_eq!(error.error_class(), "decode_failed", "{unusable}");
+        }
+    }
+
     #[test]
     fn equal_readings_keep_ratio_reset_metadata() {
         let body = mixed_weekly("2026-09-19T16:45:59Z", "2026-09-19T16:45:58Z", 0.19);
@@ -1971,21 +2025,20 @@ mod tests {
         (provider, source)
     }
 
-    /// A `cookie:kimi.com` deposit supplies the console token, read by id
+    /// The one `cookie:kimi.com` deposit supplies the console token, read by id
     /// without becoming a handle of this provider.
     #[tokio::test]
     async fn a_kimi_web_deposit_supplies_the_enrichment_token() {
         let (provider, source) = enrichment_provider(&[
             ("apikey:kimi-for-coding", "apikey"),
-            ("cookie:kimi.com", "cookie"),
-            ("cookie:kimi.com:ufuk", "cookie"),
+            ("cookie:kimi.com:work", "cookie"),
         ]);
+        let key = CredentialHandle::scoped("apikey:kimi-for-coding", "apikey");
         assert_eq!(
-            provider.web_enrichment_token().await.as_deref(),
+            provider.web_enrichment_token(&key).await.as_deref(),
             Some("web-token")
         );
-        // The suffixed deposit outranks the bare one, as for the cookie providers.
-        assert_eq!(*source.read.lock().unwrap(), vec!["cookie:kimi.com:ufuk"]);
+        assert_eq!(*source.read.lock().unwrap(), vec!["cookie:kimi.com:work"]);
         // Not a lane: the handles are the coding key's alone.
         let handles = provider.handles().unwrap();
         assert!(
@@ -2001,8 +2054,56 @@ mod tests {
     #[tokio::test]
     async fn without_a_kimi_web_deposit_the_enrichment_is_skipped() {
         let (provider, source) = enrichment_provider(&[("apikey:kimi-for-coding", "apikey")]);
-        assert_eq!(provider.web_enrichment_token().await, None);
+        let key = CredentialHandle::scoped("apikey:kimi-for-coding", "apikey");
+        assert_eq!(provider.web_enrichment_token(&key).await, None);
         assert!(source.read.lock().unwrap().is_empty());
+    }
+
+    /// Of several web logins only the one with the key's own name is read, in
+    /// either order. Without one, the key's usage is published without extras.
+    #[tokio::test]
+    async fn of_several_web_logins_only_the_one_named_like_the_key_adds_windows() {
+        const HOME: &str = "cookie:kimi.com:home";
+        const WORK: &str = "cookie:kimi.com:work";
+        let usage_body = br#"{"usage":{"limit":"100","used":"30"}}"#;
+        let stats_body =
+            br#"{"subscriptionBalance":{"amountUsedRatio":1},"ratelimitCode7d":{"ratio":0.1}}"#;
+        for key in ["apikey:kimi-for-coding:work", "kimi-for-coding:work"] {
+            for logins in [[HOME, WORK], [WORK, HOME]] {
+                let (mut provider, source) = enrichment_provider(&[
+                    (key, "apikey"),
+                    (logins[0], "cookie"),
+                    (logins[1], "cookie"),
+                ]);
+                let (usage_url, _) = serve_once(200, usage_body.to_vec()).await;
+                let (stats_url, _) = serve_once(200, stats_body.to_vec()).await;
+                provider.usage_url = usage_url;
+                provider.stats_url = stats_url;
+                let handle = CredentialHandle::scoped(key, "apikey");
+                let usage = provider.fetch_handle(&handle).await.usage.unwrap();
+                assert_eq!(extra_ids(&usage), ["kimi-monthly", "kimi-code-7d"]);
+                assert_eq!(*source.read.lock().unwrap(), [key, WORK]);
+            }
+        }
+        for (key, logins) in [
+            ("apikey:kimi-for-coding:other", [HOME, WORK]),
+            ("apikey:kimi-for-coding", [HOME, WORK]),
+            ("apikey:kimi-for-coding", ["cookie:kimi.com", WORK]),
+        ] {
+            let (mut provider, source) = enrichment_provider(&[
+                (key, "apikey"),
+                (logins[0], "cookie"),
+                (logins[1], "cookie"),
+            ]);
+            let (usage_url, _) = serve_once(200, usage_body.to_vec()).await;
+            provider.usage_url = usage_url;
+            provider.stats_url = "http://127.0.0.1:9/unused".to_string();
+            let handle = CredentialHandle::scoped(key, "apikey");
+            let usage = provider.fetch_handle(&handle).await.usage.unwrap();
+            assert_eq!(usage.primary.as_ref().unwrap().used_percent, 30.0);
+            assert_eq!(usage.extra_rate_windows, None, "{key}");
+            assert_eq!(*source.read.lock().unwrap(), [key]);
+        }
     }
 
     /// Only a non-empty `kimi-auth` pair is a token.
@@ -2094,7 +2195,10 @@ mod tests {
         provider.stats_url = format!("http://{}/stats", silent.local_addr().unwrap());
         let usage = serde_json::from_str(r#"{"primary":{"usedPercent":25}}"#).unwrap();
         let started = Instant::now() - Duration::from_secs(32);
-        let usage = provider.with_subscription_extras(usage, started).await;
+        let key = CredentialHandle::scoped("apikey:kimi-for-coding", "apikey");
+        let usage = provider
+            .with_subscription_extras(&key, usage, started)
+            .await;
         assert_eq!(usage.unwrap().primary.unwrap().used_percent, 25.0);
         assert!(started.elapsed() < crate::refresh::FETCH_DEADLINE);
     }

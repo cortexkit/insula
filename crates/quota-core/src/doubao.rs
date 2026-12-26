@@ -305,8 +305,6 @@ fn agent_plan_window(
     let used = quota.used.filter(|used| *used >= 0.0).ok_or_else(|| {
         FetchError::Decode(format!("Agent Plan {window_kind} quota has no usable Used"))
     })?;
-    // The wire's counts are whole numbers; a fractional one is left out.
-    let count = |value: f64| (value.fract() == 0.0).then_some(value);
     Ok(Some(RateWindow {
         window_kind: Some(window_kind.to_string()),
         used_percent: (used / total * 100.0).clamp(0.0, 100.0),
@@ -316,8 +314,8 @@ fn agent_plan_window(
             .filter(|millis| *millis > 0.0)
             .and_then(|millis| env::epoch_to_iso8601((millis / 1000.0) as i64)),
         window_minutes: Some(window_minutes),
-        used_count: count(used),
-        total_count: count(total),
+        used_count: crate::model::whole_count(used),
+        total_count: crate::model::whole_count(total),
         regeneration: None,
         breakdown: None,
         // Neither the reply nor CodexBar says which models the plan covers.

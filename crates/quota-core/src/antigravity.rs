@@ -569,6 +569,22 @@ fn emails_match(expected: Option<&str>, local: Option<&str>) -> bool {
     expected.eq_ignore_ascii_case(local)
 }
 
+/// The published account id. Every lane names the account by its address, in the
+/// spelling that lane has, so an address is put in lower case: two spellings of
+/// one address would be published as two accounts with one allowance each. An id
+/// that isn't an address stays as it is.
+pub(crate) fn account_key(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(if id.contains('@') {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_string()
+    })
+}
+
 const SESSION_WINDOW_MINUTES: i64 = 5 * 60;
 const WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
 
@@ -2129,8 +2145,7 @@ fn parse_cached_quota(cache: &CachedQuota, now: DateTime<Utc>) -> Option<(Usage,
                 resolved.window.used_percent = (1.0 - remaining) * 100.0;
                 resolved.window.resets_at = window
                     .reset_at
-                    .and_then(DateTime::<Utc>::from_timestamp_millis)
-                    .map(|reset| reset.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                    .and_then(|millis| env::epoch_to_iso8601(millis / 1000));
                 Some(ExtraWindow {
                     title: Some(resolved.title),
                     id: Some(resolved.id),
@@ -2609,9 +2624,8 @@ impl AntigravityProvider {
         let observed = account
             .email
             .as_deref()
-            .map(str::trim)
-            .filter(|email| !email.is_empty())
-            .map(|email| AccountObservation::new(Some(email.to_string()), None));
+            .and_then(account_key)
+            .map(|email| AccountObservation::new(Some(email), None));
 
         // Email is both the stable identity and the account's display metadata.
         let account_info = account
@@ -2789,11 +2803,7 @@ impl AntigravityProvider {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
         let observed = Some(AccountObservation::new(
-            credential
-                .account_id
-                .clone()
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty()),
+            credential.account_id.as_deref().and_then(account_key),
             Some(record_version),
         ));
 
@@ -3876,6 +3886,88 @@ mod tests {
         );
         assert_eq!(mock.preflight_requests.load(Ordering::Relaxed), 0);
         assert_eq!(mock.quota_requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// The sidebar and the vault can spell one address differently. Its allowance
+    /// is published once, and each lane still shows its own spelling.
+    #[tokio::test]
+    async fn one_address_in_two_spellings_is_one_account() {
+        let checked_at = (Utc::now() - chrono::Duration::minutes(5)).timestamp_millis();
+        let account = |email| super::plugin_lane_tests::sidebar_account_json(email, checked_at);
+        let (mut provider, _home) = super::plugin_lane_tests::sidebar_fixture(
+            "two-spellings",
+            serde_json::json!([account("Paid@Example.Test"), account("other@example.test")]),
+        );
+        let loader = Arc::new(crate::vault_handles::VaultHandleLoader::default());
+        loader.install_rows_for_test(&[("antigravity:google:paid", "oauth")]);
+        provider.handle_loader = loader;
+        provider.credential_source = Some(Arc::new(PreflightVaultSource {
+            project: None,
+            email: Some("PAID@example.test".to_string()),
+            reports: Arc::new(AtomicUsize::new(0)),
+        }));
+
+        for (handle, spelling) in [
+            (
+                CredentialHandle::Named("plugin:Paid@Example.Test".into()),
+                "Paid@Example.Test",
+            ),
+            (
+                CredentialHandle::scoped("antigravity:google:paid", "oauth"),
+                "PAID@example.test",
+            ),
+        ] {
+            let attempt = provider.fetch_handle(&handle).await;
+            assert_eq!(
+                attempt.observed.unwrap().account_id.as_deref(),
+                Some("paid@example.test")
+            );
+            assert_eq!(
+                attempt.account_info.unwrap().email.as_deref(),
+                Some(spelling)
+            );
+        }
+
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        registry
+            .refresh_tick(&tokio_util::sync::CancellationToken::new())
+            .await;
+        let mut accounts: Vec<_> = registry
+            .get_usage(None)
+            .await
+            .into_iter()
+            .map(|entry| entry.account)
+            .collect();
+        accounts.sort();
+        assert_eq!(
+            accounts,
+            [
+                Some("other@example.test".to_string()),
+                Some("paid@example.test".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sidebar_reset_that_is_no_time_is_left_out() {
+        for (reset, expected) in [
+            (0, None),
+            (-1, None),
+            (1789670497000_i64, Some("2026-09-17T18:41:37Z")),
+        ] {
+            let cached: CachedQuota = serde_json::from_value(serde_json::json!({
+                "gemini": {"checkedAt": 1000, "windows": [
+                    {"window": "weekly", "remainingFraction": 0.5, "resetAt": reset}
+                ]}
+            }))
+            .unwrap();
+            let (usage, _) =
+                parse_cached_quota(&cached, DateTime::from_timestamp_millis(2000).unwrap())
+                    .unwrap();
+            let window = pool_window(&usage, "gemini-weekly");
+            assert_eq!(window.used_percent, 50.0);
+            assert_eq!(window.resets_at.as_deref(), expected, "{reset}");
+        }
     }
 
     async fn assert_sidebar_tier_reaches_vault_cloud(label: &str, tier: Option<Value>) {

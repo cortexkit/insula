@@ -99,7 +99,9 @@ struct OAuthWindow {
 fn exact_percent(whole: Option<f64>, exact: Option<&serde_json::Value>) -> Option<f64> {
     let exact = exact.and_then(serde_json::Value::as_f64);
     match (whole, exact) {
-        (Some(whole), Some(exact)) if exact <= whole && exact > whole - 1.0 => Some(exact),
+        (Some(whole), Some(exact)) if exact >= 0.0 && exact <= whole && exact > whole - 1.0 => {
+            Some(exact)
+        }
         _ => whole,
     }
 }
@@ -543,7 +545,9 @@ fn scoped_weekly_extras(limits: &[ApiLimitEntry]) -> Option<Vec<crate::model::Ex
                 id: Some(identity),
                 window: Some(RateWindow {
                     window_kind: Some(cortexkit_provider_usage::window_kind::WEEKLY.to_string()),
-                    used_percent: percent.clamp(0.0, 100.0),
+                    // Not raised to zero: below zero is no reading, and is
+                    // taken out where entries are published.
+                    used_percent: percent.min(100.0),
                     raw_used_percent: None,
                     resets_at: json_str(entry.resets_at.as_ref()).map(str::to_string),
                     window_minutes: Some(SEVEN_DAY_MINUTES),
@@ -616,14 +620,13 @@ pub fn call_windows(headers: &std::collections::BTreeMap<String, String>) -> Usa
             .get(&format!("{prefix}-utilization"))?
             .parse::<f64>()
             .ok()?;
-        if !fraction.is_finite() {
+        if !fraction.is_finite() || fraction < 0.0 {
             return None;
         }
         let resets_at = headers
             .get(&format!("{prefix}-reset"))
             .and_then(|s| s.parse::<i64>().ok())
-            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .and_then(crate::env::epoch_to_iso8601);
         to_window(
             Some(&OAuthWindow {
                 utilization: Some(fraction_to_percent(fraction)),
@@ -659,7 +662,7 @@ pub fn call_windows(headers: &std::collections::BTreeMap<String, String>) -> Usa
 /// renderer. The header states at most a few decimal places, so rounding to six
 /// keeps every digit it gave while removing the noise.
 fn fraction_to_percent(fraction: f64) -> f64 {
-    (fraction.clamp(0.0, 1.0) * 100.0 * 1e6).round() / 1e6
+    (fraction.min(1.0) * 100.0 * 1e6).round() / 1e6
 }
 
 /// Normalize the body to its rate windows and the paid-overage pool, if any.
@@ -3933,6 +3936,7 @@ mod tests {
             ("33", "31.9", 33.0),
             ("33", "33.4", 33.0),
             ("33", "0.322", 33.0),
+            ("0", "-0.5", 0.0),
             ("33", "null", 33.0),
             ("33", "\"32.2\"", 33.0),
         ] {

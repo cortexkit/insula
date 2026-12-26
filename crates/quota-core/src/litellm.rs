@@ -107,18 +107,23 @@ fn amount(number: Option<&Number>) -> Result<Amount, FetchError> {
 impl Budget {
     fn pool(&self, id: &str, label: &str) -> Result<Option<Pool>, FetchError> {
         let cap = amount(self.max_budget.as_ref())?;
-        let spent = amount(self.spend.as_ref())?;
+        let spent = self.spend.as_ref().map(|n| amount(Some(n))).transpose()?;
         if cap.minor <= 0 {
             return Ok(None);
         }
-        let exponent = cap.exponent.max(spent.exponent);
+        let exponent = spent
+            .as_ref()
+            .map_or(cap.exponent, |spent| cap.exponent.max(spent.exponent));
         let scale = |a: &Amount| {
             a.minor
                 .max(0)
                 .checked_mul(10i64.pow((exponent - a.exponent).into()))
         };
         let total = scale(&cap).ok_or_else(decode)?;
-        let used = scale(&spent).ok_or_else(decode)?;
+        let used = spent
+            .as_ref()
+            .map(|spent| scale(spent).ok_or_else(decode))
+            .transpose()?;
         let money = |minor| Amount {
             minor,
             exponent,
@@ -128,9 +133,14 @@ impl Budget {
             id: id.into(),
             label: label.into(),
             funding: PoolFunding::Unknown,
-            remaining: Some(money((total - used).max(0))),
+            // A cap without a spend says that a limit exists, not that it is
+            // unused.
+            remaining: used.map(|used| money((total - used).max(0))),
             total: Some(money(total)),
-            basis: PoolBasis::Derived,
+            basis: match used {
+                Some(_) => PoolBasis::Derived,
+                None => PoolBasis::Unstated,
+            },
             spendable: None,
             resets_at: self
                 .budget_reset_at
@@ -765,6 +775,33 @@ mod tests {
             fetch(k, user(), t, 200).await.0.unwrap_err().error_class(),
             "decode_failed"
         );
+    }
+
+    /// A cap without a stated spend is published as a limit with an unknown
+    /// remainder. Only a stated zero leaves the whole budget.
+    #[tokio::test]
+    async fn a_cap_without_a_spend_has_no_stated_remainder() {
+        let team_only = json!({"info":{"team_id":"team-1"}});
+        for spend in [None, Some(Value::Null)] {
+            let mut t = team();
+            t["team_info"]["max_budget"] = json!(5000);
+            let info = t["team_info"].as_object_mut().unwrap();
+            info.remove("spend");
+            if let Some(spend) = spend {
+                info.insert("spend".into(), spend);
+            }
+            let (result, _) = fetch(team_only.clone(), user(), t, 200).await;
+            let pools = result.unwrap();
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0].id, "team");
+            assert_eq!(pools[0].remaining, None);
+            assert_eq!(pools[0].total, parse_amount("5000", "USD"));
+            assert_eq!(pools[0].basis, PoolBasis::Unstated);
+        }
+        let mut t = team();
+        t["team_info"]["spend"] = json!(0);
+        let (result, _) = fetch(team_only, user(), t, 200).await;
+        pool(&result.unwrap(), "team", "5000", "5000", None);
     }
 
     #[tokio::test]

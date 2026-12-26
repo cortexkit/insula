@@ -177,18 +177,28 @@ struct Binding {
     cookie_version: u64,
 }
 
+/// What was verified for one OAuth sign-in.
 #[derive(Default)]
-struct Cached {
+struct Login {
     binding: Option<Binding>,
-    attempted_at: Option<Instant>,
     good: Option<Dates>,
     refusal: Option<&'static str>,
 }
 
+/// One account: the time of its last billing request, and its sign-ins by OAuth
+/// credential id.
+#[derive(Default)]
+struct Cached {
+    attempted_at: Option<Instant>,
+    logins: HashMap<String, Login>,
+}
+
 /// Background work keeps billing timeouts off the usage poll's critical path.
-/// The cache contains no bearer or cookie, and is shared by account rather than
-/// credential suffix: two differently labelled vault credentials for the same
-/// verified account must not each trigger an hourly billing request.
+/// The cache contains no bearer or cookie. The hourly limit is shared by account
+/// rather than credential suffix: two differently labelled vault credentials for
+/// the same verified account must not each trigger a billing request. What was
+/// verified belongs to one sign-in, so another one of the same account, with no
+/// cookie or its own, neither uses nor clears it.
 pub(crate) struct SubscriptionCache {
     http: reqwest::Client,
     profile_url: String,
@@ -251,9 +261,9 @@ impl SubscriptionCache {
         })
     }
 
-    fn settle(cached: &mut Cached, result: Result<Dates, &'static str>) {
+    fn settle(login: &mut Login, result: Result<Dates, &'static str>) {
         let refusal = result.as_ref().err().copied();
-        if cached.refusal != refusal {
+        if login.refusal != refusal {
             match refusal {
                 Some(reason) => eprintln!(
                     "{} claude subscription dates unavailable: {reason}",
@@ -265,15 +275,15 @@ impl SubscriptionCache {
                 ),
             }
         }
-        cached.refusal = refusal;
+        login.refusal = refusal;
         match result {
-            Ok(dates) => cached.good = Some(dates),
+            Ok(dates) => login.good = Some(dates),
             Err(
                 "web owner mismatch or ambiguous organization"
                 | "unverifiable web owner"
                 | "unverifiable OAuth owner"
                 | "OAuth owner changed",
-            ) => cached.good = None,
+            ) => login.good = None,
             Err(_) => {} // A dates transport/parse failure keeps the last verified answer.
         }
     }
@@ -286,16 +296,20 @@ impl SubscriptionCache {
         credential: &VaultCredential,
         bearer: &str,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        let login_id = handle.stable_id().to_string();
         let Some(account) = label(credential.account_id.as_deref()) else {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cached = state
-                .entry(format!("unverified:{}", handle.stable_id()))
+            let login = state
+                .entry(format!("unverified:{login_id}"))
+                .or_default()
+                .logins
+                .entry(login_id)
                 .or_default();
-            cached.good = None;
-            Self::settle(cached, Err("OAuth row has no verified account identity"));
+            login.good = None;
+            Self::settle(login, Err("OAuth row has no verified account identity"));
             return None;
         };
         let binding = Self::binding(loader, handle, credential);
@@ -304,18 +318,19 @@ impl SubscriptionCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cached = state.entry(account.clone()).or_default();
+        let login = cached.logins.entry(login_id.clone()).or_default();
         let binding = match binding {
             Ok(binding) => binding,
             Err(reason) => {
-                cached.good = None;
-                cached.binding = None;
-                Self::settle(cached, Err(reason));
+                login.good = None;
+                login.binding = None;
+                Self::settle(login, Err(reason));
                 return None;
             }
         };
-        if cached.binding.as_ref() != Some(&binding) {
-            cached.good = None;
-            cached.binding = Some(binding.clone());
+        if login.binding.as_ref() != Some(&binding) {
+            login.good = None;
+            login.binding = Some(binding.clone());
         }
         let now = Instant::now();
         if cached
@@ -339,11 +354,14 @@ impl SubscriptionCache {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = state.get_mut(&account) {
+            let login = state
+                .get_mut(&account)
+                .and_then(|cached| cached.logins.get_mut(&login_id));
+            if let Some(login) = login {
                 // A credential replacement during the request cannot publish an
                 // answer verified against the old token or cookie.
-                if cached.binding.as_ref() == Some(&binding) {
-                    Self::settle(cached, result);
+                if login.binding.as_ref() == Some(&binding) {
+                    Self::settle(login, result);
                 }
             }
         }))
@@ -366,14 +384,15 @@ impl SubscriptionCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cached) = state
+        let Some(login) = state
             .get(&account)
-            .filter(|cached| cached.binding.as_ref() == Some(&binding))
+            .and_then(|cached| cached.logins.get(handle.stable_id()))
+            .filter(|login| login.binding.as_ref() == Some(&binding))
         else {
             return;
         };
         // Billing refusals do not alter usage or its error classification.
-        let Some(dates) = &cached.good else {
+        let Some(dates) = &login.good else {
             return;
         };
         let mut info = attempt.account_info.take().unwrap_or_default();
@@ -952,6 +971,53 @@ mod tests {
             .is_none());
         let entry = row(cache, &fixture, source, loader).await;
         assert!(entry.account_info.unwrap().subscription_renews_at.is_some());
+        assert_eq!(fixture.billing_count(), 1);
+    }
+
+    /// Another sign-in of the same account, without a cookie or with its own,
+    /// takes nothing from the one whose dates were verified, whether it polls
+    /// while the billing answer is on its way or later. It gets none itself, and
+    /// makes no second billing request in the hour.
+    #[tokio::test]
+    async fn a_second_sign_in_of_the_account_keeps_the_firsts_dates() {
+        let fixture = Fixture::new(web(Some(UUID)), 200).await;
+        let cache = fixture.cache();
+        let (source, loader, handle) = setup();
+        loader.install_rows_for_test(&[
+            ("oauth:anthropic:label", "oauth"),
+            ("cookie:claude.ai:label", "cookie"),
+            ("oauth:anthropic:bare", "oauth"),
+            ("oauth:anthropic:other", "oauth"),
+            ("cookie:claude.ai:other", "cookie"),
+        ]);
+        let siblings = ["oauth:anthropic:bare", "oauth:anthropic:other"]
+            .map(|id| CredentialHandle::scoped(id, "oauth"));
+        let queue = |handle: &CredentialHandle| {
+            let source: Arc<dyn CredentialSource> = source.clone();
+            cache.queue(source, &loader, handle, &credential(), "usage-bearer")
+        };
+        let renewal = |handle: &CredentialHandle| {
+            let mut attempt = FetchAttempt::success(None, "vault", crate::model::Usage::default());
+            cache.apply(&loader, handle, &credential(), &mut attempt);
+            attempt
+                .account_info
+                .and_then(|info| info.subscription_renews_at)
+        };
+
+        let billing = queue(&handle).expect("first poll queues billing");
+        for sibling in &siblings {
+            assert!(queue(sibling).is_none());
+        }
+        billing.await.unwrap();
+        for sibling in &siblings {
+            assert!(queue(sibling).is_none());
+            assert_eq!(renewal(sibling), None);
+        }
+        assert!(queue(&handle).is_none());
+        assert_eq!(
+            renewal(&handle).as_deref(),
+            Some("2026-11-01T12:34:56+00:00")
+        );
         assert_eq!(fixture.billing_count(), 1);
     }
 

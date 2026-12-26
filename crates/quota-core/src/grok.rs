@@ -284,6 +284,11 @@ fn grpc_status(trailer: &str) -> Option<i64> {
 /// Decode a gRPC-web protobuf billing response to [`Usage`]. Pure — unit-testable
 /// against captured real wire bytes.
 pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    normalize_usage_at(body, now)
+}
+
+fn normalize_usage_at(body: &[u8], now: u64) -> Result<Usage, FetchError> {
     let mut remaining = MAX_SCAN_STEPS;
     let (frames, trailer) = grpc_web_frames(body, &mut remaining)?;
     if let Some(status) = grpc_status(&trailer) {
@@ -323,19 +328,26 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         // percent rather than float noise.
         .map(|f| ((f.value as f64) * 100.0).round() / 100.0);
 
-    // Reset: future epoch varint, preferring the billing-period-end path [1,5,1]
-    // (CodexBar `:177-188`).
-    let future: Vec<&VarintField> = scan
+    // Reset: the billing-period end at [1,5,1], else the earliest epoch varint
+    // that is still ahead (CodexBar `:177-188`). The period's start at [1,4,1]
+    // is never its reset.
+    let epochs: Vec<&VarintField> = scan
         .varints
         .iter()
         .filter(|v| (EPOCH_MIN..=EPOCH_MAX).contains(&v.value))
         .collect();
-    let reset_epoch = future
+    let reset_epoch = epochs
         .iter()
         .filter(|v| v.path == [1, 5, 1])
         .map(|v| v.value)
         .min()
-        .or_else(|| future.iter().map(|v| v.value).min());
+        .or_else(|| {
+            epochs
+                .iter()
+                .filter(|v| v.path != [1, 4, 1] && v.value > now)
+                .map(|v| v.value)
+                .min()
+        });
 
     let Some(reset_epoch) = reset_epoch else {
         // DELIBERATE DIVERGENCE from "the percent is load-bearing, the reset is
@@ -1065,22 +1077,61 @@ mod tests {
     /// A frame carrying a percent at `[1,1]` and one varint at `[1,5,1]`, which
     /// is the path this decoder reads a reset timestamp from.
     fn frame_with_percent_and_varint_at_reset_path(percent: f32, value: u64) -> Vec<u8> {
+        frame_with_percent_and_varints(percent, &[(5, value)])
+    }
+
+    /// A frame carrying a percent at `[1,1]` and a varint at `[1,field,1]` for
+    /// each pair.
+    fn frame_with_percent_and_varints(percent: f32, varints: &[(u8, u64)]) -> Vec<u8> {
         let mut inner: Vec<u8> = vec![0x0d];
         inner.extend_from_slice(&percent.to_le_bytes());
-        let nested = {
-            let mut field = vec![0x08];
-            field.extend_from_slice(&varint(value));
-            field
-        };
-        inner.push(0x2a);
-        inner.push(nested.len() as u8);
-        inner.extend_from_slice(&nested);
+        for (field, value) in varints {
+            let mut nested = vec![0x08];
+            nested.extend_from_slice(&varint(*value));
+            // The tag of a length-delimited field.
+            inner.push((field << 3) | 2);
+            inner.push(nested.len() as u8);
+            inner.extend_from_slice(&nested);
+        }
 
         let mut payload: Vec<u8> = vec![0x0a, inner.len() as u8];
         payload.extend_from_slice(&inner);
         let mut body: Vec<u8> = vec![0x00, 0x00, 0x00, 0x00, payload.len() as u8];
         body.extend_from_slice(&payload);
         body
+    }
+
+    /// The reset is the period's stated end, else a time that is still ahead. The
+    /// period's start is neither, wherever it lies.
+    #[test]
+    fn the_start_of_a_billing_period_is_not_its_reset() {
+        const NOW: u64 = 1_800_000_000;
+        const START: u8 = 4;
+        const END: u8 = 5;
+        const OTHER: u8 = 6;
+        let read = |varints: &[(u8, u64)]| {
+            normalize_usage_at(&frame_with_percent_and_varints(50.0, varints), NOW)
+                .map(|usage| usage.primary.unwrap())
+        };
+        for no_reset in [
+            [(START, NOW - 600)],
+            [(START, NOW + 600)],
+            [(OTHER, NOW - 600)],
+        ] {
+            let error = read(&no_reset).unwrap_err();
+            assert_eq!(error.error_class(), "decode_failed", "{no_reset:?}");
+        }
+        // A stated end counts even when it has passed.
+        for (varints, reset, minutes) in [
+            ([(START, NOW - 600), (END, NOW + 600)], NOW + 600, Some(20)),
+            ([(START, NOW - 600), (END, NOW - 60)], NOW - 60, Some(9)),
+            ([(OTHER, NOW - 600), (OTHER, NOW + 60)], NOW + 60, None),
+        ] {
+            let window = read(&varints).unwrap();
+            assert_eq!(window.used_percent, 50.0);
+            assert_eq!(window.resets_at, env::epoch_to_iso8601(reset as i64));
+            assert_eq!(window.window_minutes, minutes);
+        }
     }
 
     /// This response has no schema, so a reset timestamp is identified by its

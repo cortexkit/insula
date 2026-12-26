@@ -281,7 +281,8 @@ fn find_first<'a, T>(
 }
 
 /// How strongly a plan instance is stated to be running: 3 when it says so, 1 when only
-/// its end lies in the future, 0 when it says nothing, -1 when it says it has ended.
+/// its end lies in the future, 0 when it says nothing, -1 when it says it has ended or its
+/// end has passed.
 fn activity(instance: &Value, now: DateTime<Utc>) -> i8 {
     let Some(fields) = instance.as_object() else {
         return 0;
@@ -316,8 +317,14 @@ fn activity(instance: &Value, now: DateTime<Utc>) -> i8 {
         &["endTime", "periodEndTime", "expireTime", "expirationTime"],
         fields,
     )
-    .and_then(|end| DateTime::parse_from_rfc3339(&end).ok());
-    i8::from(end.is_some_and(|end| end > now))
+    .and_then(|end| DateTime::parse_from_rfc3339(&end).ok())
+    // A date at or before the Unix epoch stands for no end at all.
+    .filter(|end| end.timestamp() > 0);
+    match end {
+        Some(end) if end > now => 1,
+        Some(_) => -1,
+        None => 0,
+    }
 }
 
 /// The quota counters to publish, and whether they are those of a running plan.
@@ -332,6 +339,8 @@ struct SelectedQuota<'a> {
 /// each instance can carry its own counters. The most clearly running instance wins and
 /// the first one wins a tie. Beside other instances, a running plan without counters
 /// stays without them: another plan's figures would describe a limit it doesn't have.
+/// An ended plan is never read, so with only ended ones there are no counters here and
+/// the other region is asked.
 /// Rules and fixtures: CodexBar v0.88.3
 /// `Sources/CodexBarCore/Providers/Alibaba/AlibabaCodingPlanUsageFetcher.swift`.
 fn select_quota(payload: &Value, now: DateTime<Utc>) -> SelectedQuota<'_> {
@@ -344,18 +353,20 @@ fn select_quota(payload: &Value, now: DateTime<Utc>) -> SelectedQuota<'_> {
     .flatten()
     .filter(|instance| instance.is_object())
     .collect();
-    let mut selected = instances.first().copied();
-    let mut best = 0;
+    let mut selected = None;
+    let mut best = -1;
     for instance in &instances {
         let score = activity(instance, now);
         if score > best {
-            selected = Some(instance);
+            selected = Some(*instance);
             best = score;
         }
     }
     let active = best > 0;
     let own = selected.and_then(find_quota_info);
-    let quota = if active && instances.len() > 1 {
+    let any_ended = instances.iter().any(|instance| activity(instance, now) < 0);
+    // Searching the whole reply could find an ended plan's counters again.
+    let quota = if any_ended || (active && instances.len() > 1) {
         own
     } else {
         own.or_else(|| find_quota_info(payload))
@@ -873,6 +884,30 @@ mod tests {
         ));
     }
 
+    /// The counters of a plan that has ended describe no limit that still holds, whether its
+    /// status or its end says so. A date that stands for "no end" ends nothing.
+    #[test]
+    fn an_ended_plans_own_counters_are_not_published() {
+        let read = |plan: Value| {
+            let body = json!({"data": {"codingPlanInstanceInfos": [plan]}, "status_code": 0});
+            normalize_usage_at(body.to_string().as_bytes(), fixture_now())
+        };
+        for ended in [
+            json!({"status": "EXPIRED", "codingPlanQuotaInfo": five_hour(100, 100)}),
+            json!({"endTime": "2023-04-01 17:00", "codingPlanQuotaInfo": five_hour(100, 100)}),
+        ] {
+            let error = read(ended).unwrap_err();
+            assert!(should_retry_alternate_region(&error), "{error}");
+        }
+        for unknown in [
+            json!({"codingPlanQuotaInfo": five_hour(25, 100)}),
+            json!({"endTime": 0, "codingPlanQuotaInfo": five_hour(25, 100)}),
+            json!({"endTime": "0001-01-01T00:00:00Z", "codingPlanQuotaInfo": five_hour(25, 100)}),
+        ] {
+            assert_eq!(read(unknown).unwrap().primary.unwrap().used_percent, 25.0);
+        }
+    }
+
     /// Bodies: CodexBar v0.88.3, Tests/CodexBarTests/AlibabaCodingPlanProviderTests.swift,
     /// "expired console sessions distinguish browser and API key recovery" and "unreadable
     /// gateway responses are not login failures".
@@ -945,7 +980,10 @@ mod tests {
         let no_plan = json!({"statusCode": 200, "data": {}});
         let plan = json!({"codingPlanQuotaInfo": five_hour(15, 100)});
         let console_only = json!({"code": "ConsoleNeedLogin", "successResponse": false});
+        let ended_plan = json!({"codingPlanInstanceInfos": [
+            {"status": "EXPIRED", "codingPlanQuotaInfo": five_hour(100, 100)}]});
         for (first, second, expected) in [
+            ((200, ended_plan), (200, plan.clone()), Ok(15.0)),
             // CodexBar v0.88.3 asks the China gateway after either of the first two answers.
             ((200, no_plan.clone()), (200, plan.clone()), Ok(15.0)),
             ((401, json!({})), (200, plan.clone()), Ok(15.0)),

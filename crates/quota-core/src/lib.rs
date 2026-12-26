@@ -1736,6 +1736,7 @@ impl Registry {
         // twenty-odd sites that compute a percent: a single missed guard there
         // would publish a null that costs every consumer the whole response.
         model::drop_uncomputable_windows(&mut out);
+        model::cap_overage(&mut out);
         // Same reasoning for length: an upstream-derived string long enough to
         // push the reply past the frame limit costs every provider's usage, not
         // just its own field.
@@ -2115,10 +2116,21 @@ impl Registry {
                 .account_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|account| !account.is_empty());
+                .filter(|account| !account.is_empty())
+                .and_then(|account| {
+                    // As its readings name it, or the ended sign-in would show
+                    // as an account of its own.
+                    if key.provider == antigravity::PROVIDER_NAME {
+                        antigravity::account_key(account)
+                    } else {
+                        Some(account.to_string())
+                    }
+                });
             let listed = provider::AccountObservation {
-                account_id: account.map(str::to_string),
-                person_id: account.and_then(|account| self.codex_seat_person(key, account)),
+                account_id: account.clone(),
+                person_id: account
+                    .as_deref()
+                    .and_then(|account| self.codex_seat_person(key, account)),
                 record_version: Some(row.record_version),
             };
             let mut refused = FetchAttempt::unverified_vault_failure(
