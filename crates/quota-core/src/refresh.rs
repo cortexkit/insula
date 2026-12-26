@@ -126,6 +126,16 @@ pub const NON_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
 /// retries within that window after a network outage ends.
 pub const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
 
+/// First delay after a fetch that couldn't read the vault, doubling per failure
+/// in a row up to [`BASE_INTERVAL`]: 5, 10, 20, 40, then 60 seconds. After
+/// those the ordinary backoff takes over.
+///
+/// Short because nothing was asked of the provider, and because the vault is on
+/// this computer: after a sleep or a restart it answers again within seconds.
+pub const UNREAD_VAULT_FIRST_RETRY: Duration = Duration::from_secs(5);
+/// How many retries after an unread vault come sooner than the ordinary ones.
+const UNREAD_VAULT_RETRIES: u32 = 5;
+
 /// First delay after a Claude usage-endpoint 429 that carried no usable
 /// `retry-after`, doubling per consecutive failure up to
 /// [`CLAUDE_RATE_LIMIT_MAX_BACKOFF`].
@@ -344,6 +354,10 @@ pub struct ProviderSlot {
     /// not one that was told to wait.
     pub(crate) rate_limited_until: Option<Instant>,
     pub retry_count: u32,
+    /// How many of the latest fetches in a row couldn't read the vault. Counted
+    /// apart from `retry_count`, which starts again each time that the account
+    /// can't be confirmed.
+    pub(crate) unread_vault_count: u32,
     /// Class of the most recent completed fetch, when it failed.
     ///
     /// Status is polled only while this is [`FetchClass::NonTransient`]. A
@@ -392,6 +406,7 @@ impl ProviderSlot {
             next_due_at: now,
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
         }
@@ -719,6 +734,20 @@ pub(crate) fn await_reading_after_reset(
     }
 }
 
+/// The fetch failed because the vault itself couldn't be read, so the slot is
+/// tried again soon. What the slot shows meanwhile stays as decided.
+pub(crate) fn retry_unread_vault(prev: &ProviderSlot, next: &mut ProviderSlot, completed: Instant) {
+    let count = prev.unread_vault_count.saturating_add(1);
+    next.unread_vault_count = count;
+    // The provider wasn't asked, so the slow pace of a balance still counts from
+    // the last time that it was.
+    next.last_poll_completed_at = prev.last_poll_completed_at;
+    if count <= UNREAD_VAULT_RETRIES {
+        let delay = UNREAD_VAULT_FIRST_RETRY.saturating_mul(1 << (count - 1));
+        next.next_due_at = completed + delay.min(BASE_INTERVAL);
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous
@@ -839,6 +868,7 @@ fn next_slot_after_attempt_inner(
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: prev.retry_count,
+            unread_vault_count: 0,
             last_failure_class: prev.last_failure_class,
             last_status_poll_at: None,
         };
@@ -923,6 +953,7 @@ fn next_slot_after_attempt_inner(
                 last_attempt_at: Some(attempt_start),
                 last_poll_completed_at: Some(completed),
                 next_due_at: completed + poll_interval(provider_name),
+                unread_vault_count: 0,
                 ..prev.clone()
             };
         }
@@ -945,6 +976,7 @@ fn next_slot_after_attempt_inner(
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             status: SlotStatus::StaleTransient,
             // Set only if a preserved-serving run is not already open, so the
             // disclosure dates the run rather than its most recent tick.
@@ -1022,6 +1054,7 @@ fn next_slot_after_attempt_inner(
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
         },
@@ -1160,6 +1193,7 @@ fn next_slot_after_attempt_inner(
                 next_due_at,
                 rate_limited_until: attempt.rate_limited.map(|_| next_due_at),
                 retry_count,
+                unread_vault_count: 0,
                 last_failure_class: Some(class),
                 last_status_poll_at: None,
                 last_accelerated_listed_version: prev.last_accelerated_listed_version,

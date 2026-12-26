@@ -147,9 +147,10 @@ and cold accounts remain due. A used saved reset makes the account's slots due
 now, and call readings can't put that poll off. A failed slot
 waits out a backoff instead: `NON_TRANSIENT_BACKOFF` (300 s) for a failure
 retrying cannot fix, or an exponential backoff capped at
-`MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. A vault row that comes
-back at a higher `record_version`, or is reactivated, makes its slot due
-immediately; a row in `needs_reauth` is not fetched at all.
+`MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. After a fetch that couldn't
+read the vault at all, the first retries come after 5, 10, 20, 40 and 60 s. A vault
+row that comes back at a higher `record_version`, or is reactivated, makes its slot
+due immediately; a row in `needs_reauth` is not fetched at all.
 
 These times count on a clock that can stand still while the computer sleeps. So
 each turn compares both clocks with the turn before. When the wall clock moved at

@@ -310,6 +310,9 @@ impl FetchAttempt {
             VaultGetError::Transient => {
                 FetchError::Upstream("credential vault temporarily unavailable".to_string())
             }
+            VaultGetError::Unreachable => {
+                FetchError::Upstream("credential vault did not answer".to_string())
+            }
             // A record exists for this handle in both cases -- it was minted
             // deliberately -- so neither is an absent credential. One needs a
             // login, the other cannot be served at all. The case where NO
@@ -1127,6 +1130,7 @@ mod tests {
 
         let all = [
             VaultGetError::Transient,
+            VaultGetError::Unreachable,
             VaultGetError::AuthRequired,
             VaultGetError::Permanent,
             VaultGetError::NotFound,
@@ -1141,6 +1145,7 @@ mod tests {
         for case in &all {
             match case {
                 VaultGetError::Transient
+                | VaultGetError::Unreachable
                 | VaultGetError::AuthRequired
                 | VaultGetError::Permanent
                 | VaultGetError::NotFound

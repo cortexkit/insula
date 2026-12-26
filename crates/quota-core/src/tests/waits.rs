@@ -293,3 +293,129 @@ async fn a_use_by_hand_wakes_the_refresher() {
     cancel.cancel();
     refresher.await.unwrap();
 }
+
+/// A vault with one Claude sign-in. Its list always answers; a read answers as
+/// the test says.
+#[derive(Default)]
+struct OneSignIn {
+    fails_with: Mutex<Option<VaultGetError>>,
+    reads: AtomicUsize,
+}
+
+impl OneSignIn {
+    const ID: &'static str = "oauth:anthropic";
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CredentialSource for OneSignIn {
+    async fn get_scoped(&self, _: &str, _: u64) -> Result<VaultCredential, VaultGetError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let fails_with = *self.fails_with.lock().unwrap();
+        match fails_with {
+            Some(error) => Err(error),
+            None => Ok(crate::credential_source::testkit::credential(
+                b"synthetic",
+                1,
+            )),
+        }
+    }
+
+    async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+        Ok(scoped_snapshot(
+            1,
+            vec![scoped_row(Self::ID, "oauth", 1, "active")],
+        ))
+    }
+}
+
+struct ReadsVault {
+    source: Arc<dyn CredentialSource>,
+    loader: Arc<VaultHandleLoader>,
+}
+
+#[async_trait]
+impl UsageProvider for ReadsVault {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.loader.anthropic_handles()
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let ttl = crate::credential_source::VAULT_READ_MIN_TTL_MS;
+        match crate::credential_source::get_vault_credential(&self.source, handle, ttl).await {
+            Ok(_) => worked(),
+            Err(error) => FetchAttempt::unverified_vault_failure(error),
+        }
+    }
+}
+
+/// A vault that doesn't answer said nothing about the credential, so it is
+/// asked again within seconds. When it answers, its verdict waits as before.
+#[tokio::test(start_paused = true)]
+async fn a_vault_that_could_not_be_read_is_asked_again_within_seconds() {
+    let unread: &[u64] = &[5, 10, 20, 40, 60, 60, 60];
+    let cases: [(VaultGetError, &[u64]); 4] = [
+        (VaultGetError::Unreachable, unread),
+        (VaultGetError::Unavailable, unread),
+        (VaultGetError::Transient, &[60, 60]),
+        (VaultGetError::Corrupt, &[300, 300]),
+    ];
+    for (error, waits) in cases {
+        let vault = Arc::new(OneSignIn::default());
+        let source: Arc<dyn CredentialSource> = vault.clone();
+        let loader = Arc::new(VaultHandleLoader::default());
+        let provider = ReadsVault {
+            source: Arc::clone(&source),
+            loader: Arc::clone(&loader),
+        };
+        let registry = scoped_registry(vec![Box::new(provider)], loader, source);
+        tick(&registry).await;
+        assert_eq!(vault.reads(), 1);
+
+        // The second round shows that a success ends the row of failures.
+        for round in 1..=2 {
+            *vault.fails_with.lock().unwrap() = Some(error);
+            tokio::time::advance(Duration::from_secs(180)).await;
+            tick(&registry).await;
+            let mut reads = vault.reads();
+            for wait in waits {
+                tokio::time::advance(Duration::from_secs(wait - 1)).await;
+                tick(&registry).await;
+                assert_eq!(vault.reads(), reads, "{error:?} {round}: before {wait} s");
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tick(&registry).await;
+                reads += 1;
+                assert_eq!(vault.reads(), reads, "{error:?} {round}: after {wait} s");
+            }
+            *vault.fails_with.lock().unwrap() = None;
+            tokio::time::advance(Duration::from_secs(300)).await;
+            tick(&registry).await;
+            let rows = registry.get_usage(None).await;
+            assert!(rows[0].usage.is_some(), "{error:?} {round}");
+        }
+    }
+}
+
+/// The 15 minutes between two balance reads count from the last time that the
+/// provider was asked, and a vault without an answer keeps insula from asking.
+#[test]
+fn an_unread_vault_does_not_start_the_fifteen_minutes_of_a_balance_again() {
+    let start = Instant::now();
+    let mut asked = ProviderSlot::due_now(start, Incarnation::from_counter(1));
+    asked.last_poll_completed_at = Some(start);
+    let now = start + refresh::OPENAI_PLATFORM_INTERVAL;
+    let attempt = FetchAttempt::unverified_vault_failure(VaultGetError::Unreachable);
+    let mut next = next_slot_after_attempt(&asked, "openai-platform", attempt, now, now);
+    refresh::retry_unread_vault(&asked, &mut next, now);
+    assert_eq!(
+        next.poll_due_at("openai-platform", now, false),
+        now + Duration::from_secs(5)
+    );
+}

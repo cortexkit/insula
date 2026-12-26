@@ -2144,11 +2144,11 @@ impl Registry {
                 let started = moment::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
-                let mut task = tokio::spawn(credential_source::noting_served_version(
+                let mut task = tokio::spawn(credential_source::noting_vault_read(
                     unit.key.handle.clone(),
                     async move { provider.fetch_handle(&handle).await },
                 ));
-                let mut served_version = None;
+                let mut vault = credential_source::VaultRead::default();
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -2157,8 +2157,8 @@ impl Registry {
                         FetchOutcome::Cancelled
                     },
                     result = tokio::time::timeout(fetch_deadline, &mut task) => match result {
-                        Ok(Ok((attempt, version))) => {
-                            served_version = version;
+                        Ok(Ok((attempt, read))) => {
+                            vault = read;
                             FetchOutcome::Attempt(Box::new(attempt))
                         }
                         Ok(Err(_join_error)) => FetchOutcome::Panicked,
@@ -2169,14 +2169,12 @@ impl Registry {
                         }
                     },
                 };
-                (unit, started, scheduler_now(), outcome, served_version)
+                (unit, started, scheduler_now(), outcome, vault)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, started, completed_at, mut outcome, served_version)) =
-            fetches.next().await
-        {
+        while let Some((unit, started, completed_at, mut outcome, vault)) = fetches.next().await {
             let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
@@ -2191,7 +2189,8 @@ impl Registry {
             else {
                 continue;
             };
-            if let (FetchOutcome::Attempt(attempt), Some(version)) = (&mut outcome, served_version)
+            if let (FetchOutcome::Attempt(attempt), Some(version)) =
+                (&mut outcome, vault.served_version)
             {
                 refresh::note_record_version(attempt, &prev, version);
             }
@@ -2257,6 +2256,9 @@ impl Registry {
                 ),
                 FetchOutcome::Cancelled => continue,
             };
+            if vault.unread && !read {
+                refresh::retry_unread_vault(&prev, &mut next, completed_at);
+            }
             refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
             self.note_cookie_lifetime(&unit.key.handle, &next);
             self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);

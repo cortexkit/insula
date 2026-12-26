@@ -611,7 +611,7 @@ Guarantees:
 
 - **No upper bound on age**, except for an Antigravity sidebar reading
   ([4.2](#sizing-a-staleness-threshold)). On a transient failure this module keeps
-  serving the last healthy window. Retries back off from 60 s to at most 15 minutes,
+  serving the last healthy window. Retries back off to at most 15 minutes,
   but that caps how often it retries, not how long it serves: a provider down
   for six hours serves a six-hour-old window. `fetchedAt` is the only age, and
   it is authoritative without limit.
@@ -687,7 +687,8 @@ is armed. Failure backoff and vault-repair acceleration take precedence
 over this deferral: an account backing off after a 429 polls on the backoff
 schedule even while call readings arrive.
 
-**Proven by:** `claude_call_cadence_defers_only_recent_observations_and_keeps_backoff`.
+**Proven by:** `claude_call_cadence_defers_only_recent_observations_and_keeps_backoff`,
+`a_reply_after_a_used_reset_does_not_put_off_the_poll`.
 
 **A Claude usage-endpoint 429 uses Anthropic's `retry-after`, within bounds.** Anthropic
 rate-limits `GET /api/oauth/usage` per account, and asking again early only
@@ -817,13 +818,17 @@ Local handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s
 (`NON_TRANSIENT_BACKOFF`); a transient one after an exponential backoff from
-60 s capped at 300 s (`MAX_TRANSIENT_BACKOFF`).
+60 s capped at 300 s (`MAX_TRANSIENT_BACKOFF`). When the fetch failed because the
+credential vault itself couldn't be read (no connection, or no answer in time), the
+retries come after 5, 10, 20, 40 and 60 s first. What the vault says about a
+credential isn't such a case.
 
 **Proven by:** `classify_splits_transient_from_non_transient`,
 `a_transient_failure_with_no_prior_success_degrades`,
 `non_transient_failure_replaces_a_prior_healthy_entry`,
 `transient_failure_keeps_a_prior_healthy_entry`,
 `non_transient_backoff_is_fixed`, `transient_backoff_is_exponential_and_capped`,
+`a_vault_that_could_not_be_read_is_asked_again_within_seconds`,
 `a_deadline_overrun_is_attributed_to_the_upstream_and_stays_transient`,
 `vault_timeout_with_matching_listed_version_keeps_label_and_completeness`,
 `vault_timeout_with_newer_listed_version_withholds_label`,

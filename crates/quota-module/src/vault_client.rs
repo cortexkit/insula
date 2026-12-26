@@ -166,6 +166,19 @@ impl ClientFailure {
             Self::Protocol => VaultGetError::FailClosed,
         }
     }
+
+    /// The same for the read of one credential. There the scheduler has to tell
+    /// a vault that couldn't be read from one that answered: only the first is
+    /// asked again within seconds.
+    fn credential_read_error(self) -> VaultGetError {
+        match self {
+            Self::Classified(error) => error,
+            unread => match unread.vault_error() {
+                VaultGetError::Transient => VaultGetError::Unreachable,
+                error => error,
+            },
+        }
+    }
 }
 
 struct SharedAttempt<T: Clone> {
@@ -2213,7 +2226,7 @@ impl VaultClient {
             .state
             .call(body)
             .await
-            .map_err(ClientFailure::vault_error)?;
+            .map_err(ClientFailure::credential_read_error)?;
         decode_get_response(&frame.body)
     }
 
@@ -2773,6 +2786,42 @@ mod tests {
             VaultGetError::FailClosed,
             "a reply that arrived and could not be read is a different claim, and \
              must still refuse to trust the peer"
+        );
+    }
+
+    /// Only a vault that couldn't be read is asked again within seconds. What it
+    /// answered about the credential, also "not right now", keeps its own wait.
+    #[test]
+    fn a_credential_read_tells_no_answer_from_the_vaults_own_answer() {
+        for unread in [
+            ClientFailure::Transport,
+            ClientFailure::RouteGone,
+            ClientFailure::RouteSetup,
+            ClientFailure::UnknownRouteCode,
+        ] {
+            assert_eq!(
+                unread.credential_read_error(),
+                VaultGetError::Unreachable,
+                "{unread:?}"
+            );
+        }
+        for answer in [
+            VaultGetError::Transient,
+            VaultGetError::AuthRequired,
+            VaultGetError::Corrupt,
+        ] {
+            assert_eq!(
+                ClientFailure::Classified(answer).credential_read_error(),
+                answer
+            );
+        }
+        assert_eq!(
+            ClientFailure::ModuleAbsent.credential_read_error(),
+            VaultGetError::Unavailable
+        );
+        assert_eq!(
+            ClientFailure::Protocol.credential_read_error(),
+            VaultGetError::FailClosed
         );
     }
 
@@ -3704,7 +3753,7 @@ mod tests {
         let client = VaultClient::with_timeout(&path, Duration::from_millis(600));
 
         let first = client.get_scoped("oauth:test:wedged", 120_000).await;
-        assert_eq!(first.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(first.unwrap_err(), VaultGetError::Unreachable);
         assert_eq!(
             client.state.connections_established(),
             1,
@@ -3712,7 +3761,7 @@ mod tests {
         );
 
         let second = client.get_scoped("oauth:test:wedged", 120_000).await;
-        assert_eq!(second.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(second.unwrap_err(), VaultGetError::Unreachable);
         assert_eq!(
             client.state.connections_established(),
             2,
@@ -3743,7 +3792,7 @@ mod tests {
         let client = VaultClient::with_timeout(&path, Duration::from_secs(1));
 
         let result = client.get_scoped("oauth:test:timeout", 120_000).await;
-        assert_eq!(result.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(result.unwrap_err(), VaultGetError::Unreachable);
         // The caller's own pending entry is removed by its drop guard at
         // cancellation, but the detached single-flight route opener may still
         // hold a channel-0 entry on a slow runner until its response lands, so
@@ -3788,8 +3837,8 @@ mod tests {
         })
         .await
         .expect("connection-death waiters hung");
-        assert_eq!(first.unwrap_err(), VaultGetError::Transient);
-        assert_eq!(second.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(first.unwrap_err(), VaultGetError::Unreachable);
+        assert_eq!(second.unwrap_err(), VaultGetError::Unreachable);
         assert!(client.state.pending.lock().unwrap().is_empty());
         server.await.unwrap();
     }
