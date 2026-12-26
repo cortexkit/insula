@@ -340,6 +340,37 @@ async fn a_use_by_the_older_setting_is_announced() {
     );
 }
 
+/// The poll that uses a reset publishes the figures it read before the use. The
+/// next turn reads the account again, once, and that poll sends no second use,
+/// although the account still looks full. The same goes for a use without a clear
+/// answer.
+#[tokio::test]
+async fn after_a_use_by_the_older_setting_the_account_is_read_again_at_once() {
+    for reply in [(200, r#"{"code":"reset"}"#), (503, "lost")] {
+        let fixture = Fixture::new(json!({}), usage(100.0, Some(true))).await;
+        *fixture.transport.reply.lock().unwrap() = (reply.0, reply.1.into());
+        fixture
+            .config
+            .apply_managed(Ok(settings(json!({"auto_use_resets": 3600}))));
+        {
+            let mut store = fixture.registry.store.lock().unwrap();
+            store.mark_account_due("codex", ACCOUNT, crate::scheduler_now());
+        }
+        for expected in [2, 3, 3] {
+            fixture
+                .registry
+                .refresh_tick(&CancellationToken::new())
+                .await;
+            let polls = {
+                let store = fixture.registry.store.lock().unwrap();
+                store.fetch_attempts_by_provider()["codex"]
+            };
+            assert_eq!(polls, expected, "{reply:?}");
+            assert_eq!(fixture.sent().len(), 1, "{reply:?}");
+        }
+    }
+}
+
 /// The usage reply came, and then the computer slept before the use was sent. The
 /// reply no longer says what holds.
 #[tokio::test]
