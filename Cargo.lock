@@ -456,8 +456,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-causes"
-version = "0.1.0"
-source = "git+https://github.com/cortexkit/commons?branch=provider-usage%2F0.20.0#88f5842228d01123f12004ebbe6504cbe10e9603"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fad8161bf51f387a7fce5ee114755f0ef5fd9ab664e7e042b93be8ba1e43fc3c"
 dependencies = [
  "serde",
  "serde_json",
@@ -552,7 +553,8 @@ dependencies = [
 [[package]]
 name = "cortexkit-provider-usage"
 version = "0.20.0"
-source = "git+https://github.com/cortexkit/commons?branch=provider-usage%2F0.20.0#88f5842228d01123f12004ebbe6504cbe10e9603"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0262eb13d04bc44faa67db02987e33e0b70d81f6ea78a507f7ad563313eb171d"
 dependencies = [
  "cortexkit-causes",
  "serde",
