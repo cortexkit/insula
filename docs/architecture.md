@@ -164,6 +164,9 @@ A vault-backed slot in non-transient backoff polls credential status once per
 minute, even with an open watch and a reported 401. The vault may refresh a
 reported credential instead of latching `needs_reauth`; refreshing or replacing
 a still-active record need not change the inventory view watched by enumeration.
+The checks run beside discovery turns and provider polls, two at a time and at
+most one per slot. A repaired sign-in wakes the refresher instead of waiting
+for the next discovery interval.
 
 The normal round fills up to `CONCURRENCY_CAP` (8) places, selecting due slots
 starting after the last provider admitted. A request keeps its place until its

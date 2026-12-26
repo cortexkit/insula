@@ -19,7 +19,7 @@ impl UsageProvider for AwaitRelease {
 async fn completion_between_the_running_check_and_the_wait_is_not_lost() {
     let barrier = Arc::new(Barrier::new(2));
     let registry = Registry::new(vec![Box::new(AwaitRelease(Arc::clone(&barrier)))]);
-    registry.refresh_turn().await;
+    registry.refresh_turn(true).await;
     let flights = registry.admit_due(&CancellationToken::new(), refresh::FETCH_DEADLINE);
     let waiter = registry
         .next_completion_if(|state| flights[0].is_running(state))

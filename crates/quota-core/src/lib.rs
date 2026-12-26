@@ -29,6 +29,7 @@ pub mod cookie_jar;
 mod cookie_lifetime;
 mod cookie_vault;
 pub mod copilot;
+mod credential_checks;
 pub mod credential_source;
 pub mod cursor;
 pub mod deepseek;
@@ -612,6 +613,7 @@ pub struct Registry {
     #[cfg(test)]
     pub(crate) backoffs_cleared: std::sync::atomic::AtomicU64,
     credential_source: Option<Arc<dyn CredentialSource>>,
+    credential_checks: credential_checks::CredentialChecks,
     vault_handle_loader: Option<Arc<vault_handles::VaultHandleLoader>>,
     /// The live config the providers read, kept here so health can report the
     /// value in force and when it was loaded. `None` for a registry built from
@@ -677,6 +679,7 @@ impl Registry {
             #[cfg(test)]
             backoffs_cleared: std::sync::atomic::AtomicU64::new(0),
             credential_source: None,
+            credential_checks: credential_checks::CredentialChecks::default(),
             vault_handle_loader: None,
             live_config: None,
             saved_resets: saved_resets::desk::Desk::new(scheduler_now()),
@@ -1933,43 +1936,6 @@ impl Registry {
         store.drop_page(since)
     }
 
-    /// Ask the vault whether a replaced record can end a non-transient backoff.
-    async fn poll_replaced_credentials(&self, now: Instant) {
-        let Some(source) = self.credential_source.as_ref() else {
-            return;
-        };
-        let eligible: Vec<(SlotKey, ProviderSlot)> = {
-            let store = self
-                .store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store
-                .snapshot()
-                .into_iter()
-                .filter(|(key, slot)| {
-                    refresh::should_poll_credential_status(slot, &key.handle, now)
-                })
-                .collect()
-        };
-        for (key, slot) in eligible {
-            let status = match &key.handle {
-                CredentialHandle::Vault { credential_id, .. } => {
-                    source.status_scoped(credential_id).await
-                }
-                CredentialHandle::ImplicitLocal | CredentialHandle::Named(_) => continue,
-            };
-            let next = match status {
-                Ok(status) => refresh::apply_credential_status(&slot, &status, now),
-                Err(_) => refresh::slot_after_status_error(&slot, now),
-            };
-            let mut store = self
-                .store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, next);
-        }
-    }
-
     /// Run one bounded scheduler turn using the production fetch deadline.
     pub async fn refresh_tick(&self, cancel: &CancellationToken) {
         self.refresh_tick_with_deadline(cancel, refresh::FETCH_DEADLINE)
@@ -1982,12 +1948,12 @@ impl Registry {
         fetch_deadline: Duration,
     ) {
         self.publish_request_batch();
-        self.refresh_turn().await;
+        self.refresh_turn(true).await;
         let flights = self.admit_due(cancel, fetch_deadline);
         self.wait_for_flights(&flights).await;
     }
 
-    async fn refresh_turn(&self) {
+    async fn refresh_turn(&self, check_inline: bool) {
         let turn = moment::Moment::now();
         let turn_start = turn.steady;
         let slept = self
@@ -2230,7 +2196,9 @@ impl Registry {
             }
             store.mark_tick(turn_start);
         }
-        self.poll_replaced_credentials(turn_start).await;
+        if check_inline {
+            self.poll_replaced_credentials(turn_start).await;
+        }
         let snapshot = {
             let store = self
                 .store
@@ -2402,7 +2370,8 @@ impl Registry {
             let mut discover_at = scheduler_now();
             loop {
                 if whole_turn {
-                    self.refresh_turn().await;
+                    self.refresh_turn(false).await;
+                    self.wake_credential_checks();
                     self.saved_resets.turn_ended();
                     discover_at = scheduler_now() + refresh::MAX_TICK_SLEEP;
                 }
@@ -2434,13 +2403,14 @@ impl Registry {
                 };
             }
         };
-        // Beside the turns, not in them: a use waits for its provider, and the
-        // other providers' polls must go on meanwhile.
+        // A reset use or a vault status check may have to wait for an answer.
+        // Neither should hold up unrelated provider polls.
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {}
             _ = turns => {}
             _ = self.use_saved_resets_by_rule() => {}
+            _ = self.check_repaired_sign_ins() => {}
         }
         self.finish_shutdown().await;
     }
