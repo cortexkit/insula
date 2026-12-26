@@ -2015,8 +2015,9 @@ fn saved_reset_error_body(
             "provider_unavailable",
             "saved reset is temporarily unavailable; retry the same request_id".to_string(),
         ),
+        // The apps know this code: they keep the request's id and offer it again.
         LocalSourceUnavailable => (
-            "local_source_unavailable",
+            "provider_unavailable",
             "could not read local Codex config.toml; no request was sent".to_string(),
         ),
         InvalidRequest(message) => ("invalid_request", message.clone()),

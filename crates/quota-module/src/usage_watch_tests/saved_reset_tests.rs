@@ -370,7 +370,7 @@ async fn saved_reset_request_id_validation_and_all_wire_mappings() {
         ),
         (
             SavedResetError::LocalSourceUnavailable,
-            "local_source_unavailable",
+            "provider_unavailable",
         ),
     ] {
         *result.lock().unwrap() = Err(error);
