@@ -30,6 +30,7 @@ fn window(kind: LimitKind, used_percent: f64, back_in: Option<f64>) -> LimitWind
     LimitWindow {
         kind,
         used_percent,
+        exact: true,
         resets_at: back_in.map(|h| now() + hours(h)),
     }
 }
@@ -272,6 +273,12 @@ fn claude_is_at_its_limit_at_100_and_not_before() {
         assert_eq!(
             Ask::new(Provider::Claude, vec![lane("a", &account)]).work_word(),
             word
+        );
+        // The same figure, rounded up by Claude, may be 99.1.
+        account.windows[1].exact = false;
+        assert_eq!(
+            Ask::new(Provider::Claude, vec![lane("a", &account)]).work_word(),
+            "account_has_room"
         );
     }
 }

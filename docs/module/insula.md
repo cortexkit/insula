@@ -83,7 +83,7 @@ Once this is set, `/codex/auto_use_resets` and `/codex/redeem_on_account_wall_mi
 
 ### `/claude/saved_resets`
 
-The same choice for Claude, with the same rules. A Claude reset must also bring back the limit that is reached: a weekly or a full reset for the week, a full one for the week and the five hours together, and a session reset for the five hours alone. Claude must say that the reset can be used now.
+The same choice for Claude, with the same rules. A Claude reset must also bring back the limit that is reached: a weekly or a full reset for the week, a full one for the week and the five hours together, and a session reset for the five hours alone. Claude must say that the reset can be used now, and 100% counts as the limit only when Claude states the exact figure.
 
 Once this is set, `/claude/auto_use_resets` has no effect. Default: not set, and that setting works as before.
 

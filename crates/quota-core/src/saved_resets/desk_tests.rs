@@ -94,6 +94,7 @@ impl UsageProvider for Shared {
             windows: vec![LimitWindow {
                 kind: LimitKind::Week,
                 used_percent: account.week_used,
+                exact: true,
                 resets_at: Some(
                     Utc::now() + chrono::Duration::seconds((account.back_in_hours * 3600.0) as i64),
                 ),
@@ -485,6 +486,7 @@ fn the_log_names_every_window_that_decided_and_no_id() {
     let window = |kind, resets_at| LimitWindow {
         kind,
         used_percent: 100.0,
+        exact: true,
         resets_at,
     };
     let mut reset = held("claude", "secret-id", 1);

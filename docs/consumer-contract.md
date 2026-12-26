@@ -462,7 +462,7 @@ doesn't allow that.
 | `reason` | Meaning |
 |---|---|
 | `switched_off` | the setting isn't `when_work_stops`, or the settings or their file can't be read |
-| `account_has_room` | an account of the provider isn't at its limit |
+| `account_has_room` | an account of the provider isn't at its limit, or Claude states only a rounded 100% for it |
 | `reading_unknown` | an account couldn't be read, so it may have room |
 | `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
 | `reset_time_unknown` | a limit doesn't say when it comes back |
@@ -1613,7 +1613,9 @@ isn't clear ends in using nothing.
 at 100% without it isn't at its limit, whether OpenAI says `false` or nothing.
 Without AI Model Routing such an account can stay like that until OpenAI refuses a
 request. For Claude it's a window at 100%: the five hours, the week, or a model's
-week that the waiting work counts against.
+week that the waiting work counts against. Only Claude's exact figure counts for that.
+Claude rounds its whole percent up, so a whole 100 without the exact figure can stand
+for 99.1, and the account counts as one with room.
 
 **Which reset fits.** It must bring back every limit that is reached. For ChatGPT a
 credit fits when the week is reached, and never for the five hours alone. For
@@ -1674,6 +1676,7 @@ brings back. The line has no reset id.
 **Proven by:** `only_a_reset_that_brings_back_every_limit_fits`,
 `an_account_with_room_that_is_not_listed_prevents_the_use`,
 `chatgpt_at_100_percent_without_openais_word_has_room`,
+`a_rounded_100_is_not_the_limit`,
 `the_account_that_comes_back_last_uses_the_reset_that_ends_first`,
 `one_use_in_ten_minutes_per_provider_and_in_thirty_per_account`,
 `a_use_in_doubt_is_repeated_under_its_id_after_a_restart`,

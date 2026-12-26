@@ -28,6 +28,7 @@ use crate::config::LiveQuotaConfig;
 use crate::config::QuotaConfig;
 use crate::credential_source::CredentialSource;
 use crate::provider::{AccountObservation, CredentialHandle, FetchAttempt, RateLimited};
+use crate::saved_resets::reading::LimitKind;
 use crate::vault_handles::VaultHandleLoader;
 use crate::LOG_TAG;
 use crate::{
@@ -90,20 +91,18 @@ struct OAuthWindow {
     resets_at: Option<String>,
 }
 
-/// The exact percent where Claude sends one that belongs to its whole percent.
+/// The exact percent where Claude sends one that belongs to its whole percent,
+/// and whether it did.
 ///
 /// Claude rounds the whole one UP (32.2 is sent as 33, seen on 2026-12-24), so
 /// 100 can stand for 99.1, and an account that still has room looks used up. An
 /// exact value that isn't in the whole one's point means something else than
 /// assumed here, and then the whole one stays.
-fn exact_percent(whole: Option<f64>, exact: Option<&serde_json::Value>) -> Option<f64> {
+fn exact_percent(whole: Option<f64>, exact: Option<&serde_json::Value>) -> Option<(f64, bool)> {
+    let whole = whole?;
     let exact = exact.and_then(serde_json::Value::as_f64);
-    match (whole, exact) {
-        (Some(whole), Some(exact)) if exact >= 0.0 && exact <= whole && exact > whole - 1.0 => {
-            Some(exact)
-        }
-        _ => whole,
-    }
+    let exact = exact.filter(|exact| *exact >= 0.0 && *exact <= whole && *exact > whole - 1.0);
+    Some((exact.unwrap_or(whole), exact.is_some()))
 }
 
 /// The `/api/oauth/usage` response (the windows we normalize).
@@ -504,7 +503,11 @@ fn is_all_models_scope(model_id: Option<&str>, model_name: &str) -> bool {
     id_slug == "all-models" || id_slug.ends_with("-all-models")
 }
 
-fn scoped_weekly_extras(limits: &[ApiLimitEntry]) -> Option<Vec<crate::model::ExtraWindow>> {
+/// `rounded` gets the models of which Claude stated only the whole percent.
+fn scoped_weekly_extras(
+    limits: &[ApiLimitEntry],
+    rounded: &mut Vec<LimitKind>,
+) -> Option<Vec<crate::model::ExtraWindow>> {
     let mut seen = HashSet::new();
     let extras: Vec<_> = limits
         .iter()
@@ -533,12 +536,15 @@ fn scoped_weekly_extras(limits: &[ApiLimitEntry]) -> Option<Vec<crate::model::Ex
                 return None;
             }
             let identity = model_id.unwrap_or(display_name).to_string();
-            let percent = exact_percent(
+            let (percent, exact) = exact_percent(
                 limit_percent(entry.percent.as_ref()),
                 entry.percent_precise.as_ref(),
             )?;
             if !percent.is_finite() || !seen.insert(identity.clone()) {
                 return None;
+            }
+            if !exact {
+                rounded.push(LimitKind::Model(identity.clone()));
             }
             Some(crate::model::ExtraWindow {
                 title: Some(format!("7 Day ({display_name})")),
@@ -575,7 +581,7 @@ fn to_window(
     // session window reports `utilization: 0.0, resets_at: null` (nothing pending
     // to reset), and CodexBar shows it. So require only the percent; carry the
     // reset through when present, omit it otherwise. Never fabricate a reset.
-    let used_percent = exact_percent(window.utilization, window.utilization_precise.as_ref())?;
+    let (used_percent, _) = exact_percent(window.utilization, window.utilization_precise.as_ref())?;
     Some(RateWindow {
         window_kind: Some(kind.to_string()),
         used_percent,
@@ -677,14 +683,16 @@ fn normalize_response(body: &[u8]) -> Result<(Usage, Option<Pool>), FetchError> 
 fn normalize_with_overage(
     body: &[u8],
 ) -> Result<(Usage, Result<Option<Pool>, OverageRefusal>), FetchError> {
-    normalize_inventory(body).map(|(usage, pool, _, _, _)| (usage, pool))
+    normalize_inventory(body).map(|(usage, _, pool, _, _, _)| (usage, pool))
 }
 
-/// Windows, overage pool, saved resets, a description of why a present
+/// Windows, the ones of which Claude stated only the whole percent, overage pool,
+/// saved resets, a description of why a present
 /// saved-reset block counted nothing (see [`inventory_shape`]), and the grants
 /// held in memory for redemption (see [`crate::claude_resets::held_resets`]).
 type NormalizedInventory = (
     Usage,
+    Vec<LimitKind>,
     Result<Option<Pool>, OverageRefusal>,
     Result<Option<SavedResets>, &'static str>,
     Option<String>,
@@ -700,6 +708,17 @@ fn normalize_inventory(body: &[u8]) -> Result<NormalizedInventory, FetchError> {
     let held = crate::claude_resets::held_resets(response.cedar_ember.as_ref());
     let resets = saved_resets(response.cedar_ember, now);
     let pool = overage_pool(response.spend, response.extra_usage);
+    let mut rounded: Vec<_> = [
+        (LimitKind::FiveHours, &response.five_hour),
+        (LimitKind::Week, &response.seven_day),
+    ]
+    .into_iter()
+    .filter_map(|(kind, window)| {
+        let window = window.as_ref()?;
+        let (_, exact) = exact_percent(window.utilization, window.utilization_precise.as_ref())?;
+        (!exact).then_some(kind)
+    })
+    .collect();
     let usage = Usage {
         unmetered_pools: None,
         primary: to_window(
@@ -729,9 +748,12 @@ fn normalize_inventory(body: &[u8]) -> Result<NormalizedInventory, FetchError> {
             cortexkit_provider_usage::window_kind::WEEKLY,
             Some(cortexkit_provider_usage::model_scope::SUBSET),
         ),
-        extra_rate_windows: scoped_weekly_extras(&limit_entries(response.limits.as_ref())),
+        extra_rate_windows: scoped_weekly_extras(
+            &limit_entries(response.limits.as_ref()),
+            &mut rounded,
+        ),
     };
-    Ok((usage, pool, resets, shape, held))
+    Ok((usage, rounded, pool, resets, shape, held))
 }
 
 /// A successful attempt carrying the windows and, when there is one, the pool.
@@ -2022,9 +2044,9 @@ impl AnthropicProvider {
         let (body, rate_limited) = self.inventory_body(handle_id, bearer, false).await;
         let result = body.and_then(|body| normalize_inventory(&body));
         match result {
-            Ok((usage, overage, resets, shape, _)) => {
+            Ok((usage, rounded, overage, resets, shape, _)) => {
                 self.settle_shape(handle_id, shape);
-                let reading = crate::saved_resets::LimitReading::claude(&usage, None);
+                let reading = crate::saved_resets::LimitReading::claude(&usage, &rounded, None);
                 success_attempt(
                     Some(AccountObservation::new(None, None)),
                     "oauth",
@@ -2104,7 +2126,8 @@ impl AnthropicProvider {
                 let inventory = account_id
                     .zip(held.as_ref())
                     .map(|(account, held)| held.inventory(account, count, chrono::Utc::now()));
-                let reading = crate::saved_resets::LimitReading::claude(&usage, inventory);
+                let reading =
+                    crate::saved_resets::LimitReading::claude(&usage, &rounded, inventory);
                 self.hold_grants(handle_id, observed.as_ref(), held);
                 let pool = self.settle_overage(handle_id, overage);
                 let mut attempt = success_attempt(observed, "vault", usage, pool)

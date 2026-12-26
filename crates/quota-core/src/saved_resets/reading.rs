@@ -25,6 +25,9 @@ pub(crate) enum LimitKind {
 pub(crate) struct LimitWindow {
     pub(crate) kind: LimitKind,
     pub(crate) used_percent: f64,
+    /// `false` for a whole percent of Claude's without its exact figure. Claude
+    /// rounds up, so 100 can then stand for 99.1.
+    pub(crate) exact: bool,
     pub(crate) resets_at: Option<DateTime<Utc>>,
 }
 
@@ -33,6 +36,7 @@ impl LimitWindow {
         Self {
             kind,
             used_percent: window.used_percent,
+            exact: true,
             resets_at: window
                 .resets_at
                 .as_deref()
@@ -140,23 +144,33 @@ impl LimitReading {
         reading
     }
 
-    pub(crate) fn claude(usage: &Usage, inventory: Option<Inventory>) -> Self {
+    /// A Claude reading. `rounded` are the windows of which Claude stated only
+    /// the whole percent.
+    pub(crate) fn claude(
+        usage: &Usage,
+        rounded: &[LimitKind],
+        inventory: Option<Inventory>,
+    ) -> Self {
         let models = usage
             .extra_rate_windows
             .iter()
             .flatten()
             .filter_map(|extra| Some((extra.id.clone()?, extra.window.as_ref()?)))
             .map(|(id, window)| LimitWindow::new(LimitKind::Model(id), window));
+        let mut windows: Vec<_> = [
+            (LimitKind::FiveHours, &usage.primary),
+            (LimitKind::Week, &usage.secondary),
+        ]
+        .into_iter()
+        .filter_map(|(kind, window)| Some(LimitWindow::new(kind, window.as_ref()?)))
+        .chain(models)
+        .collect();
+        for window in &mut windows {
+            window.exact = !rounded.contains(&window.kind);
+        }
         Self {
             limit_reached: None,
-            windows: [
-                (LimitKind::FiveHours, &usage.primary),
-                (LimitKind::Week, &usage.secondary),
-            ]
-            .into_iter()
-            .filter_map(|(kind, window)| Some(LimitWindow::new(kind, window.as_ref()?)))
-            .chain(models)
-            .collect(),
+            windows,
             inventory,
         }
     }

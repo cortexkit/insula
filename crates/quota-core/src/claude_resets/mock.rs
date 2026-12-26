@@ -20,8 +20,8 @@ pub const CREDENTIAL_ID: &str = "oauth:anthropic:synthetic";
 /// A served usage body: both windows at their limit, with `cedar_ember`.
 pub fn usage_body(cedar_ember: Value) -> String {
     json!({
-        "five_hour": {"utilization": 100, "resets_at": "2099-01-01T00:00:00Z"},
-        "seven_day": {"utilization": 100, "resets_at": "2099-01-02T00:00:00Z"},
+        "five_hour": {"utilization": 100, "utilization_precise": 100.0, "resets_at": "2099-01-01T00:00:00Z"},
+        "seven_day": {"utilization": 100, "utilization_precise": 100.0, "resets_at": "2099-01-02T00:00:00Z"},
         "cedar_ember": cedar_ember,
     })
     .to_string()
