@@ -380,7 +380,11 @@ impl MuseProvider {
         let reselected = held
             .as_ref()
             .and_then(|held| held.web.as_ref())
-            .is_some_and(|web| web.selected != selected || web.plan.as_deref() != plan);
+            .is_some_and(|web| {
+                // An answer that names no plan says nothing about a change.
+                let other_plan = web.plan.as_deref().zip(plan).is_some_and(|(a, b)| a != b);
+                web.selected != selected || other_plan
+            });
         let still_holds = held
             .filter(|held| !reselected && held.seen.age(now).is_some_and(|gap| gap <= MEMORY_GAP));
         if let Some(held) = still_holds {

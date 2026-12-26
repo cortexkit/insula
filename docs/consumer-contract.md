@@ -3945,8 +3945,8 @@ schedule as `codex.auto_use_resets`, and then only that team is read. A web
 reading that serves is remembered like a full one, so later idle answers cost
 no further requests. It is remembered for that choice of team: when
 `muse.team_id` or the login's plan changes, the next idle answer reads the web
-again. If the newly chosen team can't be verified, the figures of the team before
-are withheld too.
+again. An answer that names no plan is no change. If the newly chosen team can't be
+verified, the figures of the team before are withheld too.
 
 The web lane follows CodexBar v0.79.0:
 

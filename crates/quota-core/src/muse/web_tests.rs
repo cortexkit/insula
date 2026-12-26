@@ -539,6 +539,30 @@ async fn a_pause_between_polls_ends_the_remembered_week() {
     f.withheld().await;
 }
 
+/// An answer that names no plan isn't a change of plan. Another plan is one.
+#[tokio::test]
+async fn an_answer_without_a_plan_keeps_the_teams_week() {
+    let mut f = Fixture::new(None, vec![]).await;
+    assert!(f.fetch().await.usage.is_ok());
+    let read = f.web.paths().len();
+    for (answer, asks_again) in [
+        (
+            r#"{"is_subs_active":true,"user_email":"ada@example.com"}"#,
+            false,
+        ),
+        (
+            r#"{"is_subs_active":true,"user_email":"ada@example.com","subs_tier_name":"Another"}"#,
+            true,
+        ),
+    ] {
+        let mint = Server::new(move |_| (200, answer.into(), String::new())).await;
+        f.provider.url = format!("{}/muse-code/key", mint.base);
+        let usage = f.fetch().await.usage;
+        assert_eq!(usage.is_err(), asks_again, "{answer}");
+        assert_eq!(f.web.paths().len() > read, asks_again, "{answer}");
+    }
+}
+
 /// The test still reaches the provider that the registry polls.
 struct Shared(Arc<MuseProvider>);
 
