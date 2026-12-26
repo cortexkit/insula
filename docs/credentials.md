@@ -45,6 +45,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `chatgpt:openai` | `codex` |
 | `oauth:anthropic` | `claude` |
 | `cookie:claude.ai` | `claude` (subscription dates only, never a usage lane) |
+| `cookie:platform.claude.com` | `claude-console` |
 | `oauth:xai` | `grok` |
 | `antigravity:google` | `antigravity` |
 | `kimi-for-coding`, `apikey:kimi-for-coding` | `kimi-for-coding` |
@@ -56,6 +57,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:factory.ai` | `factory` |
 | `cookie:langdock.com` | `langdock` |
 | `cookie:amr-api.open-design.ai` | `opendesign` |
+| `cookie:console.typesafe.ai` | `typesafe` |
 | `cookie:trae.cn` | `traecn` |
 | `cookie:mimo.mi.com` | `mimo` |
 | `cookie:xiaomimimo.com` | `mimo` (old console, never sent: asks for a new sign-in at `mimo.mi.com`) |
@@ -91,6 +93,10 @@ next. Records are matched to providers by their id prefix (the "family"):
 The authoritative list is `CREDENTIAL_FAMILIES` in
 `crates/quota-core/src/vault_handles.rs`. A record id may carry an account
 suffix after the family (`oauth:anthropic:<account>`).
+
+A sign-in with any other id isn't read, also when `ck auth login` offers it. For
+example, insula doesn't read the Meta Muse sign-in (`oauth:meta`) or the Kimi Code
+one (`oauth:kimi`). `ck auth list` shows the ids in your vault.
 
 Most API keys and web sessions don't say whose they are, and the suffix is only a
 label. Keep one deposit in such a family. With several, insula reads none of them
@@ -238,7 +244,10 @@ Rules that follow from how those lanes read identity:
   replaces the record (`ck auth put --replace`) rather than adding a suffix;
 - a `cookie:claude.ai` deposit uses the same account suffix as its
   `oauth:anthropic:<account>` login, and is used only after its owner is
-  verified against that login;
+  verified against that login. A login without a suffix never gets the dates. The
+  first Claude login has none, so sign in once more with one, for example
+  `ck auth login --provider anthropic --id oauth:anthropic:private`, and store the
+  session as `cookie:claude.ai:private`;
 - a `cookie:kimi.com` deposit only adds subscription extras to
   `kimi-for-coding`; usage comes from the API key. It can supply the monthly
   total that Kimi may leave out of the API key's reply. Keep one, or give it the
@@ -251,8 +260,34 @@ health metric. Capture the login again.
 ### Depositing a key by hand
 
 A credential with no `ck auth login` flow can be stored with `ck auth put`
-under the family the provider reads. The Muse CLI may keep its device token in the
-operating system's credential store (the Keychain on macOS, Credential Manager on
+under the family the provider reads.
+
+insula may read a key only if it's in the group `llm-provider`. Most keys get it by
+themselves. For a service that the vault doesn't know, `ck auth put` asks for the
+groups: choose `llm-provider`. That's so for `chatbox`, `litellm`, `meshy`,
+`minimax-coding-plan`, `morse`, `muse`, `tripo`, `vercel` and `vercel-budget`.
+Without a terminal, for example in a script, it doesn't ask and stores the key in no
+group, so name the group:
+
+```sh
+ck auth put --id apikey:meshy --payload-file <file> --category llm-provider
+```
+
+The vault puts a Soniox key into the group for voice and media only. insula needs
+`llm-provider` as well:
+
+```sh
+ck auth put --id apikey:soniox --payload-file <file> --category llm-provider --category media-provider
+```
+
+For a key that is already stored, run `ck auth set-category <id> --add llm-provider`.
+Don't do any of this for `apikey:openai-session`, which needs
+[grants of its own](#openai-platform-browser-session-keys). A web session needs no
+group: a `cookie:` id is always in `browser-session`.
+
+`ck auth login` has a sign-in for Meta Muse, but insula doesn't read that one. It
+needs the device token of the Muse CLI. The CLI may keep it in the operating
+system's credential store (the Keychain on macOS, Credential Manager on
 Windows, a secret service on Linux), which insula does not read. So `muse` is
 served from a hand deposit under `apikey:muse`, or from the environment variable
 or file below.
@@ -360,9 +395,9 @@ With neither store present, no CLI lane is enumerated. This fallback is
 fixture-verified, not live-verified: the development Mac has a vault key, which
 suppresses the CLI lane.
 
-The cookie providers `amp`, `factory`, `langdock`, `mimo`, `opencode`, `opendesign`, `qoder`,
-`qwen-cloud` and `traecn` have no local lane: without a vault deposit they are not
-configured. Endpoint and region overrides are listed in
+The cookie providers `amp`, `claude-console`, `factory`, `langdock`, `mimo`, `opencode`,
+`opendesign`, `qoder`, `qwen-cloud`, `traecn` and `typesafe` have no local lane: without
+a vault deposit they are not configured. Endpoint and region overrides are listed in
 [`provider-matrix.md`](provider-matrix.md).
 
 `STEPFUN_TOKEN` takes a token from either StepFun service, with no region
@@ -371,17 +406,38 @@ setting. A token whose `app_id` claim is `20700` goes only to International
 (`platform.stepfun.com`). A token pair whose halves name both regions is
 `credential_unusable` and is not sent.
 
-Environment variables are read from the module's own environment, which is the
-daemon's environment plus the module entry's `env` in `subc.jsonc`. A variable
-exported in an interactive shell does not reach a module the daemon started
-earlier; restart the module after changing it (`ck module restart insula`).
+### Where an environment variable has to be set
+
+insula gets the environment of the CortexKit service and what its own entry in
+`subc.jsonc` adds. The system starts that service, not your shell: launchd on macOS,
+systemd on Linux, the Task Scheduler on Windows. So a variable that you set in a
+shell or in its profile doesn't reach insula, except on a Linux desktop that passes
+your login environment on to systemd.
+
+- **Better: store the key in the vault,** if the first table above has an id for it.
+  It counts at once, without a restart.
+- **Otherwise, put the variable into insula's entry** in
+  `~/.config/cortexkit/subc.jsonc` (on Windows, `%APPDATA%\cortexkit\subc.jsonc`),
+  as `"env": { "ZENMUX_MANAGEMENT_API_KEY": "<key>" }`. Then apply it:
+
+  ```sh
+  ck module rescan
+  ck module restart insula
+  ```
+
+  While settings protection is on, `ck module rescan` is refused, and the change
+  waits for your approval instead. The restart of insula is needed either way.
+
+To get rid of a variable, remove it from the entry and run the same two commands. If
+it isn't in the entry, the system gives it to the service, for example as a variable
+of your Windows account. Remove it there and restart the computer: `ck module restart
+insula` alone keeps the service's old environment.
 
 ## Checking that an account is served
 
 ```sh
-ck quota                                             # what consumers see
-python3 scripts/health.py scopedCredentialIds vaultHandleState vaultEnumerationFailure
-cargo run -p quota-module --example vault-lanes      # every vault credential against what is served
+ck quota                      # what consumers see
+ck health insula --verbose    # insula's own view, with the values below
 ```
 
 - `scopedCredentialIds` lists the vault records insula installed on its last
@@ -393,9 +449,14 @@ cargo run -p quota-module --example vault-lanes      # every vault credential ag
   failing; its entry's `errorClass` says why
   (see [the error classes](consumer-contract.md#not-every-degraded-entry-is-a-problem)).
 
+From a checkout of this repository, `cargo run -p quota-module --example vault-lanes`
+compares every vault credential with what is served.
+
 ## Removing an account
 
-Delete the vault record, or remove the local file or environment variable.
+Delete the vault record, or remove the local file or environment variable. A ChatGPT
+account can also come from the Codex CLI's own sign-in (`~/.codex/auth.json`): if you
+no longer use it there, run `codex logout`.
 On the next successful vault listing, insula removes the slots for records that
 are no longer granted. A consumer that reconciles stored accounts on
 `completeProviders` sees the account gone on the provider's next complete

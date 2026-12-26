@@ -206,7 +206,13 @@ armed for the same Codex or Claude account do not coordinate.
 ## Remove
 
 Delete the `insula` entry from `subc.jsonc` (or set `"enabled": false`) and
-restart the daemon. insula leaves one file behind:
-`$XDG_STATE_HOME/cortexkit/insula/redemptions.json`, the redemption
-journal. Keep it if the module may be reinstalled: a pending redemption in it
-is what stops a reinstalled module from spending the same credit twice.
+restart the daemon. insula leaves these files behind:
+
+- `redemptions.json`, the redemption journal, in `~/.local/state/cortexkit/insula/`
+  (on Windows, `%LOCALAPPDATA%\cortexkit\insula\`). Where `XDG_STATE_HOME` is set,
+  it's in `$XDG_STATE_HOME/cortexkit/insula/`. Keep it if the module may be
+  reinstalled: a pending redemption in it is what stops a reinstalled module from
+  spending the same credit twice.
+- `insula.jsonc`, the settings, in `~/.config/cortexkit/` (on Windows,
+  `%APPDATA%\cortexkit\`), if you had such a file.
+- `ck-quota.jsonc.migrated` beside it, where an older settings file was taken over.

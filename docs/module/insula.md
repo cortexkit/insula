@@ -33,8 +33,10 @@ ck quota
 ```
 
 - `ck quota claude` shows one provider.
-- `ck quota --verbose` also shows accounts that can't be read, with the reason.
+- `ck quota --verbose` also shows accounts that can't be read, with the reason. An account without a plan that has limits isn't listed; `ck --json quota` shows it.
 - `ck quota --redact` hides emails and organization names, for example for a screenshot.
+
+Not every sign-in in the vault is read. The [list of ids](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#log-in-with-ck-auth) shows which ones are.
 
 **API keys.** Store a key in the vault with `ck auth put`. Some keys are also read from an environment variable. The [credentials guide](https://github.com/cortexkit/insula/blob/master/docs/credentials.md) lists the name to use for each provider.
 
@@ -42,7 +44,7 @@ ck quota
 
 **Use a saved reset.** Open the account's limits in the phone app and choose to use a reset. The desktop app can do the same in its signed release. A saved reset can't be undone. After one, the same account can't use another for 30 minutes.
 
-**Let saved resets be used by themselves.** Choose for ChatGPT and for Claude when that may happen. With **Before it expires**, a reset is used only when it would end unused. With **When work would stop, and before it expires**, one is also used when something wants to run and every account of the provider is at its limit for three hours or longer. While any account of the provider still has room, or can't be read, nothing is used. You get a notice about each one: which account, why, and how many are left.
+**Let saved resets be used by themselves.** Choose for ChatGPT and for Claude when that may happen. With **Before it expires**, a reset is used only when it would end unused. With **When work would stop, and before it expires**, one is also used when something wants to run and every account of the provider is at its limit for three hours or longer. While any account of the provider still has room, or can't be reached, nothing is used. An account that has to sign in again doesn't count. You get a notice about each one: which account, why, and how many are left.
 
 ## Features
 
@@ -139,8 +141,10 @@ To look at the module itself, use `ck health insula` and `ck module logs insula`
 
 Common problems:
 
-- **An account is missing.** Run `ck quota --verbose`. If it isn't there either, check with `ck auth list` that the vault has the sign-in.
-- **An account shows "sign in again" or a rejected sign-in.** The provider no longer accepts it. Run `ck auth login`, pick the provider, and use the same id with `--replace`. For a browser session, sign in to the website again and store the new session.
+- **An account is missing.** Run `ck quota --verbose`. If it isn't there either, check with `ck auth list` that the vault has the sign-in. If it has, is its id in the [list of ids that are read](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#log-in-with-ck-auth)? If it's an API key, may `llm-provider` modules read it? The guide says [which group to choose](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#depositing-a-key-by-hand).
+- **All accounts are missing after a restart.** Run `ck health insula`. If it says that the Credential Vault is locked, run `ck auth unlock`.
+- **An account shows "Sign in again" or a rejected sign-in.** The provider no longer accepts it. Run `ck auth login`, pick the provider, and use the same id with `--replace`. For a browser session, sign in to the website again and store the new session.
+- **A ChatGPT account that you removed is still there.** It can come from the Codex CLI, which has its own sign-in on this computer. Run `codex logout` if you no longer use it.
 - **A reading is marked as old.** The provider couldn't be reached or asked for a pause. It is tried again by itself, usually within five minutes. After Claude has asked for a pause, it can take 30 minutes or longer.
 - **A limit is missing although the plan has one.** The provider didn't report it. For Kimi, for example, the monthly limit is sometimes left out. A missing limit means "unknown".
 - **A ChatGPT account shows 0% although it has been used.** This is normal while `/codex/auto_use_resets` is above 0. As long as the account holds a saved reset, it counts as unused until it's almost at its limit, because the reset would fill it up again. Set `/codex/saved_resets`, or switch automatic resets off, to see the provider's own figure.
