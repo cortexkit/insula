@@ -146,7 +146,8 @@ admission, so calls stopping restores the ordinary cadence within one interval,
 and cold accounts remain due. A used saved reset makes the account's slots due
 now, and call readings can't put that poll off. A failed slot
 waits out a backoff instead: `NON_TRANSIENT_BACKOFF` (300 s) for a failure
-retrying cannot fix, or an exponential backoff capped at
+retrying cannot fix (`BASE_INTERVAL` for a local sign-in that isn't there, except
+JetBrains, where the look reads large logs), or an exponential backoff capped at
 `MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. After a fetch that couldn't
 read the vault at all, the first retries come after 5, 10, 20, 40 and 60 s. A vault
 row that comes back at a higher `record_version`, or is reactivated, makes its slot

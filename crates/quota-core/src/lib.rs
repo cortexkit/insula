@@ -2259,6 +2259,14 @@ impl Registry {
             if vault.unread && !read {
                 refresh::retry_unread_vault(&prev, &mut next, completed_at);
             }
+            if !read {
+                refresh::look_again_for_local_sign_in(
+                    &unit.key.provider,
+                    &unit.key.handle,
+                    &mut next,
+                    completed_at,
+                );
+            }
             refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
             self.note_cookie_lifetime(&unit.key.handle, &next);
             self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);

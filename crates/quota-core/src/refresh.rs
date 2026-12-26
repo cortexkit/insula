@@ -748,6 +748,27 @@ pub(crate) fn retry_unread_vault(prev: &ProviderSlot, next: &mut ProviderSlot, c
     }
 }
 
+/// A failed fetch that reads its sign-in on this computer, not from the vault,
+/// found none. A person can sign in at any moment, so look again after a minute.
+/// The look costs a variable, a small file or a few pages of a local database,
+/// and no request.
+///
+/// JetBrains keeps the long wait: to find out, it reads up to 4 MiB from the log
+/// of each JetBrains program on the computer.
+pub(crate) fn look_again_for_local_sign_in(
+    provider: &str,
+    handle: &CredentialHandle,
+    next: &mut ProviderSlot,
+    completed: Instant,
+) {
+    if handle.is_local()
+        && next.error_class == Some("credential_absent")
+        && provider != crate::jetbrains::PROVIDER_NAME
+    {
+        next.next_due_at = completed + BASE_INTERVAL;
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous

@@ -361,11 +361,12 @@ impl UsageProvider for ReadsVault {
 #[tokio::test(start_paused = true)]
 async fn a_vault_that_could_not_be_read_is_asked_again_within_seconds() {
     let unread: &[u64] = &[5, 10, 20, 40, 60, 60, 60];
-    let cases: [(VaultGetError, &[u64]); 4] = [
+    let cases: [(VaultGetError, &[u64]); 5] = [
         (VaultGetError::Unreachable, unread),
         (VaultGetError::Unavailable, unread),
         (VaultGetError::Transient, &[60, 60]),
         (VaultGetError::Corrupt, &[300, 300]),
+        (VaultGetError::NotFound, &[300, 300]),
     ];
     for (error, waits) in cases {
         let vault = Arc::new(OneSignIn::default());
@@ -418,4 +419,36 @@ fn an_unread_vault_does_not_start_the_fifteen_minutes_of_a_balance_again() {
         next.poll_due_at("openai-platform", now, false),
         now + Duration::from_secs(5)
     );
+}
+
+/// Somebody who signs in locally is seen within a minute, not within five. A
+/// sign-in that is there and broken still waits, and so does JetBrains, where
+/// the look reads large files.
+#[tokio::test(start_paused = true)]
+async fn a_missing_local_sign_in_is_looked_for_every_minute() {
+    let absent = || FetchError::NoSession("nobody signed in".into());
+    let broken = || FetchError::CredentialUnusable("no token in it".into());
+    let cases: [(&'static str, fn() -> FetchError, u64); 3] = [
+        ("codex", absent, 60),
+        ("grok", broken, 300),
+        ("jetbrains", absent, 300),
+    ];
+    for (name, error, wait) in cases {
+        let fetches = Arc::new(Mutex::new(HashMap::new()));
+        let registry = Registry::new(vec![Box::new(Answering {
+            name,
+            fetches: Arc::clone(&fetches),
+            answer: Box::new(move || FetchAttempt::failure(None, None, error())),
+        })]);
+        let count = || fetches.lock().unwrap()[name];
+        tick(&registry).await;
+        for looks in 1..=3 {
+            tokio::time::advance(Duration::from_secs(wait - 1)).await;
+            tick(&registry).await;
+            assert_eq!(count(), looks, "{name}: before {wait} s");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tick(&registry).await;
+            assert_eq!(count(), looks + 1, "{name}: after {wait} s");
+        }
+    }
 }

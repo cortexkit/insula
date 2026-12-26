@@ -817,7 +817,9 @@ without an account keeps its window unless the listing shows a newer version.
 Local handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s
-(`NON_TRANSIENT_BACKOFF`); a transient one after an exponential backoff from
+(`NON_TRANSIENT_BACKOFF`), except that a missing local sign-in
+(`credential_absent` without a vault record) is looked for every 60 s, JetBrains
+excepted. A transient one is retried after an exponential backoff from
 60 s capped at 300 s (`MAX_TRANSIENT_BACKOFF`). When the fetch failed because the
 credential vault itself couldn't be read (no connection, or no answer in time), the
 retries come after 5, 10, 20, 40 and 60 s first. What the vault says about a
@@ -829,6 +831,7 @@ credential isn't such a case.
 `transient_failure_keeps_a_prior_healthy_entry`,
 `non_transient_backoff_is_fixed`, `transient_backoff_is_exponential_and_capped`,
 `a_vault_that_could_not_be_read_is_asked_again_within_seconds`,
+`a_missing_local_sign_in_is_looked_for_every_minute`,
 `a_deadline_overrun_is_attributed_to_the_upstream_and_stays_transient`,
 `vault_timeout_with_matching_listed_version_keeps_label_and_completeness`,
 `vault_timeout_with_newer_listed_version_withholds_label`,
