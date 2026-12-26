@@ -860,12 +860,13 @@ fn next_slot_after_attempt_inner(
             // has to be quoted from an upstream: the fetch SUCCEEDED and its
             // reading described an earlier moment than the one already held, so it
             // was discarded. That is a lane serving a value it does not poll --
-            // antigravity reading the editor plugin's cache -- rather than any
-            // kind of fault, and saying so distinguishes it from the failures that
+            // antigravity reading the editor plugin's cache, or a model reply that
+            // reported while the poll still ran -- rather than any kind of fault,
+            // and saying so distinguishes it from the failures that
             // share this status.
             last_failure_message: Some(
                 "a successful fetch returned a reading older than the one held, so it was \
-                 discarded: the lane is serving a value it does not poll"
+                 discarded: the lane also serves readings it does not poll"
                     .to_string(),
             ),
             ..prev.clone()

@@ -8879,6 +8879,7 @@ impl UsageProvider for CreditsFailurePathProvider {
                 observed(Some("acct-reset")),
                 "oauth",
                 usage_snapshot,
+                Utc::now(),
             ),
         }
     }

@@ -872,8 +872,9 @@ pub(crate) fn unarmed_usage_attempt(
     observed: Option<AccountObservation>,
     source: &str,
     snapshot: CodexUsageSnapshot,
+    read_at: DateTime<Utc>,
 ) -> FetchAttempt {
-    usage_attempt(observed, source, snapshot)
+    usage_attempt(observed, source, snapshot, read_at)
 }
 
 /// Build a successful attempt from a usage snapshot, carrying its credit pools.
@@ -884,12 +885,18 @@ pub(crate) fn unarmed_usage_attempt(
 /// one would make the field appear and disappear by code path -- a consumer
 /// would read that as an account gaining and losing its credit product between
 /// polls, which is the one thing a balance must never do.
+///
+/// `read_at` is when the usage reply arrived. The poll can wait seconds longer
+/// for the saved resets, and a model reply that reports newer usage meanwhile
+/// must not lose to this one.
 pub(crate) fn usage_attempt(
     observed: Option<AccountObservation>,
     source: &str,
     snapshot: CodexUsageSnapshot,
+    read_at: DateTime<Utc>,
 ) -> FetchAttempt {
-    let mut attempt = FetchAttempt::success(observed, source, snapshot.usage);
+    let mut attempt =
+        FetchAttempt::success(observed, source, snapshot.usage).with_value_observed_at(read_at);
     // Always Some, never None: this provider asks about credit on every fetch,
     // so an empty list is the honest answer for an account with no credit
     // product. None would say the question was not asked.
@@ -1294,8 +1301,9 @@ impl CodexProvider {
                 &self.http,
                 preserve_provider_status,
             )
-            .await
-            .and_then(|body| normalize_usage_snapshot(&body));
+            .await;
+            let read_at = Utc::now();
+            let usage = usage.and_then(|body| normalize_usage_snapshot(&body));
             if let Err(error) = &usage {
                 self.report_auth_failure(&context, error);
             }
@@ -1310,7 +1318,7 @@ impl CodexProvider {
                 Ok(snapshot) => {
                     let plan_type = snapshot.plan_type.clone();
                     let reading = automatic::limit_reading(&snapshot, None, Utc::now());
-                    unarmed_usage_attempt(observed, source, snapshot)
+                    unarmed_usage_attempt(observed, source, snapshot, read_at)
                         .with_limit_reading(reading)
                         .with_account_info(context.account_info(plan_type))
                 }
@@ -1326,15 +1334,19 @@ impl CodexProvider {
         } else {
             REQUEST_TIMEOUT
         };
-        let usage_future = send_codex_request(
-            usage_request(usage_url, &credentials, usage_timeout),
-            &self.http,
-            preserve_provider_status,
-        );
+        let usage_future = async {
+            let reply = send_codex_request(
+                usage_request(usage_url, &credentials, usage_timeout),
+                &self.http,
+                preserve_provider_status,
+            )
+            .await;
+            (reply, Utc::now())
+        };
         // Metadata reads are always allowed for account-scoped OAuth contexts;
         // only the coordinator below can authorize a consume POST.
         let credits_future = self.reset_transport.fetch_credits(&reset_request);
-        let (usage_http, credits_http) = tokio::join!(usage_future, credits_future);
+        let ((usage_http, read_at), credits_http) = tokio::join!(usage_future, credits_future);
         if let Err(error) = &credits_http {
             reset_request.report_auth_failure(error);
         }
@@ -1420,7 +1432,7 @@ impl CodexProvider {
                 self.reset_tick_logger
                     .emit(Some(seat), Some(&facts), None, None, false, false);
                 let account_info = context.account_info(usage_snapshot.plan_type.clone());
-                return usage_attempt(observed, source, usage_snapshot)
+                return usage_attempt(observed, source, usage_snapshot, read_at)
                     .with_limit_reading(reading)
                     .with_account_info(account_info);
             }
@@ -1453,7 +1465,7 @@ impl CodexProvider {
                 false,
                 false,
             );
-            return usage_attempt(observed, source, usage_snapshot)
+            return usage_attempt(observed, source, usage_snapshot, read_at)
                 .with_limit_reading(reading)
                 .with_account_info(account_info)
                 .with_saved_resets(saved_resets);
@@ -1469,7 +1481,7 @@ impl CodexProvider {
                 false,
                 false,
             );
-            return usage_attempt(observed, source, usage_snapshot)
+            return usage_attempt(observed, source, usage_snapshot, read_at)
                 .with_limit_reading(reading)
                 .with_account_info(account_info)
                 .with_saved_resets(saved_resets);
@@ -1494,7 +1506,7 @@ impl CodexProvider {
                     false,
                     false,
                 );
-                return usage_attempt(observed, source, usage_snapshot)
+                return usage_attempt(observed, source, usage_snapshot, read_at)
                     .with_limit_reading(reading)
                     .with_account_info(account_info)
                     .with_saved_resets(saved_resets);
@@ -1550,7 +1562,7 @@ impl CodexProvider {
             result.armed,
             result.relax_eligible,
         );
-        usage_attempt(observed, source, usage_snapshot)
+        usage_attempt(observed, source, usage_snapshot, read_at)
             .with_limit_reading(reading)
             .with_account_info(account_info)
             .with_saved_resets(saved_resets)

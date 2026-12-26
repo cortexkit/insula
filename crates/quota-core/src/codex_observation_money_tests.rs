@@ -186,3 +186,99 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     );
     assert_eq!(reports.load(Ordering::SeqCst), 0);
 }
+
+/// Lists no saved resets, and once `hold` is set waits for `release` first.
+#[derive(Default)]
+struct SlowCredits {
+    hold: std::sync::atomic::AtomicBool,
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl ResetTransport for SlowCredits {
+    async fn fetch_credits(&self, _: &ResetRequest) -> Result<CreditsHttpResponse, FetchError> {
+        if self.hold.load(Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.release.notified().await;
+        }
+        Ok(CreditsHttpResponse {
+            body: br#"{"credits":[],"available_count":0}"#.to_vec(),
+            date_header: None,
+        })
+    }
+
+    async fn consume(
+        &self,
+        _: &ResetRequest,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Vec<u8>, FetchError> {
+        panic!("nothing here may use a saved reset");
+    }
+}
+
+/// A poll reads its usage and then waits for the saved resets. A model reply
+/// that reports more use in between is the newer reading, and stays.
+#[tokio::test]
+async fn a_poll_that_waits_for_credits_does_not_undo_a_newer_reply() {
+    let scratch = crate::tests::ResetTempDir::with_prefix("usage-observe", "slow-credits");
+    let (base, _) = crate::vercel::testkit::routes(|path, _| {
+        assert_eq!(path, "/backend-api/wham/usage");
+        let body = r#"{"rate_limit":{"limit_reached":false,"primary_window":{
+            "used_percent":40,"limit_window_seconds":604800,"reset_at":1793774164}}}"#;
+        (200, body.as_bytes().to_vec())
+    })
+    .await;
+    let transport = Arc::new(SlowCredits::default());
+    let coordinator = ResetCoordinator::new(RedemptionJournal::new(
+        scratch.path().join("redemptions.json"),
+    ));
+    let loader = VaultHandleLoader::default();
+    let credential = "chatgpt:openai:synthetic";
+    loader.install_rows_for_test(&[(credential, "oauth")]);
+    let provider = CodexProvider::new_for_test(
+        CodexConfig::default(),
+        Some(Arc::new(Source(Arc::default()))),
+        transport.clone(),
+        Arc::new(coordinator.unwrap()),
+        loader,
+        scratch.path().to_path_buf(),
+    )
+    .with_vault_base_for_test(format!("{base}/backend-api"));
+    let registry = Arc::new(crate::Registry::new(vec![Box::new(provider)]));
+    registry.refresh_tick(&CancellationToken::new()).await;
+
+    transport.hold.store(true, Ordering::SeqCst);
+    crate::tests::force_due(&registry, PROVIDER_NAME);
+    let poll = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.refresh_tick(&CancellationToken::new()).await }
+    });
+    transport.asked.notified().await;
+    // Ahead of the clock, so that the usage reply is older on a slow machine too.
+    let reported_at = Utc::now().timestamp_millis() + 30_000;
+    let result = registry.observe_calls(
+        ObservationWriter::Broca,
+        vec![serde_json::json!({
+            "provider":"codex","credentialId":credential,"observedAtMs":reported_at,
+            "headers":{"x-codex-primary-used-percent":"60",
+                "x-codex-primary-window-minutes":"10080",
+                "x-codex-primary-reset-at":"1793774164"}})],
+    );
+    assert_eq!(result.accepted, 1, "{result:?}");
+    transport.release.notify_one();
+    poll.await.unwrap();
+
+    let entry = registry.get_usage(None).await.remove(0);
+    let week = entry.usage.unwrap().primary.unwrap();
+    assert_eq!(week.used_percent, 60.0, "the older reading came back");
+    assert_eq!(
+        entry.fetched_at,
+        DateTime::from_timestamp_millis(reported_at).map(crate::rfc3339_canonical)
+    );
+    assert!(
+        registry.drop_page(None).await.drops.is_empty(),
+        "nothing came back to the account"
+    );
+}
