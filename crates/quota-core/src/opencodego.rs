@@ -1022,7 +1022,7 @@ pub(crate) mod tests {
     use super::{
         classify_go_page, fetch_go_usage, is_console_workspace_id, looks_unsubscribed,
         parse_api_usage, parse_console_go_status, parse_console_workspace_ids,
-        redirected_off_go_page, Endpoints, OpenCodeGoProvider, API_KEY_FAMILY, API_USAGE_URL,
+        redirected_off_go_page, Endpoints, OpenCodeGoProvider, API_USAGE_URL,
         CONSOLE_GO_STATUS_PATH, CONSOLE_WORKSPACES_PATH, CONSOLE_WORKSPACE_HEADER,
     };
     use crate::opencode::parse_windows;

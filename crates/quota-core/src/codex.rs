@@ -2193,7 +2193,7 @@ mod tests {
                     source: "oauth",
                 },
                 base_url,
-                Instant::now(),
+                Moment::now(),
             )
             .await;
 
@@ -2219,7 +2219,7 @@ mod tests {
                     is_oauth: true,
                 }),
                 local_url,
-                Instant::now(),
+                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2242,7 +2242,7 @@ mod tests {
                     source: "vault",
                 },
                 vault_url,
-                Instant::now(),
+                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2275,7 +2275,7 @@ mod tests {
                     source: "vault",
                 },
                 base_url,
-                Instant::now(),
+                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2446,7 +2446,7 @@ mod tests {
                     source: "vault",
                 },
                 base_url,
-                Instant::now(),
+                Moment::now(),
             )
             .await;
         let published = attempt
