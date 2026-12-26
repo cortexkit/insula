@@ -3062,7 +3062,9 @@ of that entry's OAuth bearer; the deposit's id suffix selects a candidate but
 proves nothing. They are fetched in the background at most hourly per account,
 so a cold poll may lack them; a failed fetch leaves them absent or keeps the
 last good answer for the same credential, and never changes windows or
-`errorClass`. A changed or unverifiable owner withholds them. This path is
+`errorClass`. A changed or unverifiable owner withholds them. When an account has
+several sign-ins and the one whose reading is published has no dates, the entry
+carries those of another one, both from the same sign-in. This path is
 fixture-verified only.
 
 **`savedResets`** carries `availableCount` (credits held), `soonestExpiresAt`

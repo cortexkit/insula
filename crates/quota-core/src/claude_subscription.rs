@@ -198,7 +198,8 @@ struct Cached {
 /// rather than credential suffix: two differently labelled vault credentials for
 /// the same verified account must not each trigger a billing request. What was
 /// verified belongs to one sign-in, so another one of the same account, with no
-/// cookie or its own, neither uses nor clears it.
+/// cookie or its own, neither uses nor clears it. The registry publishes the dates
+/// for the account, whichever of its sign-ins it shows.
 pub(crate) struct SubscriptionCache {
     http: reqwest::Client,
     profile_url: String,
