@@ -46,8 +46,3 @@ uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 hmac = "0.12"
 sha2 = "0.10"
-
-[patch.crates-io]
-cortexkit-provider-usage = { git = "https://github.com/cortexkit/commons", branch = "provider-usage/0.20.0" }
-# The same source as above, or its `Cause` would be a second, different type.
-cortexkit-causes = { git = "https://github.com/cortexkit/commons", branch = "provider-usage/0.20.0" }
