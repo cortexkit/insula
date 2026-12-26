@@ -108,10 +108,13 @@ Linux floor. After the native tests, CI builds with `cargo zigbuild` using
 checksum-pinned Zig and cargo-zigbuild. Before packaging, `readelf` must confirm
 that no glibc version requirement, including a weak one, exceeds the floor.
 
-A pre-tag failure publishes no tag or release. A failure after a bump may leave
-the bump dirty or committed locally, and a failed train leaves its branch for
-inspection. Inspect that state before deciding how to recover; the command does
-not reset changes or resume an existing bump automatically.
+A pre-tag failure publishes no tag or release. A failure before the bump is
+committed takes the bump out of the manifests and the lock again. A file that
+somebody edited meanwhile is left as it is, and the command names it: take the
+bump out of it by hand. A failure after that leaves the bump committed locally,
+and a failed train leaves its branch for inspection. Inspect that state before
+deciding how to recover; the command does not resume an existing bump
+automatically.
 
 After tag creation, a failure reports the landed SHA, tag push state, workflow
 state, index confirmation and the GitHub release/assets it can observe. An API

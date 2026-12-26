@@ -15,6 +15,22 @@ repo="cortexkit/insula"
 index_url="https://cortexkit.io/releases/v1/index.json"
 
 refuse() { printf 'release: REFUSED: %s\n' "$*" >&2; exit 2; }
+# Take the version bump out of one file and its index entry, each only while it
+# holds exactly what this command wrote ($scratch/$2.tested). Anything else is
+# somebody's edit, made while the release ran, and stays.
+restore_bump() {
+    local path="$1" saved="$scratch/$2"
+    if [ -f "$saved.tested" ] && git show ":$path" 2>/dev/null | cmp -s - "$saved.tested"; then
+        git reset -q -- "$path" || echo "release: could not unstage $path; check git status before retrying." >&2
+    fi
+    if cmp -s "$path" "$saved.before"; then
+        return 0
+    elif [ -f "$saved.tested" ] && cmp -s "$path" "$saved.tested" && cp "$saved.before" "$path"; then
+        echo "release: took the uncommitted version bump out of $path." >&2
+    else
+        echo "release: left $path alone: it holds more than this command's version bump. Take the bump out by hand (see git diff -- $path)." >&2
+    fi
+}
 on_exit() {
     local rc=$?
     trap - EXIT
@@ -34,15 +50,11 @@ on_exit() {
         fi
         if [ "$bump_uncommitted" = 1 ]; then
             # A refusal before the bump commit must leave the checkout as it
-            # found it; otherwise the next attempt refuses it as dirty.
-            if git reset -q -- Cargo.lock crates/quota-core/Cargo.toml crates/quota-module/Cargo.toml &&
-                cp "$scratch/Cargo.lock.before" Cargo.lock &&
-                cp "$scratch/quota-core.before" crates/quota-core/Cargo.toml &&
-                cp "$scratch/quota-module.before" crates/quota-module/Cargo.toml; then
-                echo 'release: restored the uncommitted version bump.' >&2
-            else
-                echo 'release: could not restore the version bump; check git status before retrying.' >&2
-            fi
+            # found it, except for edits that this command didn't make;
+            # otherwise the next attempt refuses it as dirty.
+            restore_bump Cargo.lock Cargo.lock
+            restore_bump crates/quota-core/Cargo.toml quota-core
+            restore_bump crates/quota-module/Cargo.toml quota-module
         fi
         [ -z "$scratch" ] || rm -rf "$scratch"
         exit 2
@@ -115,18 +127,27 @@ curl --fail --location --silent --show-error --max-time 120 "$core_url" -o "$scr
 curl --fail --location --silent --show-error --max-time 60 "$core_url.sha256" -o "$scratch/$asset.sha256" || refuse "cannot download core checksum"
 core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch") || refuse "public core checksum/executable verification failed"
 
+# The .tested copies are taken right after this command's own writes, so an edit
+# by anybody else differs from them, both before the commit and on a refusal.
 if [ "$dry_run" = 0 ] && [ "$bumped" = 0 ]; then
     cp Cargo.lock "$scratch/Cargo.lock.before"
     cp crates/quota-core/Cargo.toml "$scratch/quota-core.before"
     cp crates/quota-module/Cargo.toml "$scratch/quota-module.before"
     bump_uncommitted=1
-    "$python" "$helper" bump "$version" || refuse "crate version bump failed"
-    cargo update --workspace --offline || refuse "offline workspace lock refresh failed"
+    written=1
+    "$python" "$helper" bump "$version" || written=0
+    cp crates/quota-core/Cargo.toml "$scratch/quota-core.tested"
+    cp crates/quota-module/Cargo.toml "$scratch/quota-module.tested"
+    [ "$written" = 1 ] || refuse "crate version bump failed"
+    cargo update --workspace --offline || written=0
+    cp Cargo.lock "$scratch/Cargo.lock.tested"
+    [ "$written" = 1 ] || refuse "offline workspace lock refresh failed"
     "$python" "$helper" check-lock "$scratch/Cargo.lock.before" Cargo.lock "$version" || refuse "lock refresh was not workspace-only"
+else
+    cp Cargo.lock "$scratch/Cargo.lock.tested"
+    cp crates/quota-core/Cargo.toml "$scratch/quota-core.tested"
+    cp crates/quota-module/Cargo.toml "$scratch/quota-module.tested"
 fi
-cp Cargo.lock "$scratch/Cargo.lock.tested"
-cp crates/quota-core/Cargo.toml "$scratch/quota-core.tested"
-cp crates/quota-module/Cargo.toml "$scratch/quota-module.tested"
 
 echo "release: testing public core $floor from subc-core-v$floor ($asset)"
 CK_SUBC_BIN="$core_bin" cargo test -p quota-module --test it real_daemon_e2e -- --ignored || refuse "real_daemon_e2e failed against public core $floor"

@@ -187,6 +187,7 @@ case "$1" in
   tag) if [ "$2" = --list ]; then printf '%s\\n' "${TAGS:-v0.2.0}"; exit 0; fi
        [ "${LIVE_FIXTURE:-0}" = 1 ] && [ "$2" = -a ]; exit $? ;;
   push) [ "${LIVE_FIXTURE:-0}" = 1 ]; exit $? ;;
+  commit) [ "${FAIL_COMMIT:-0}" = 0 ] || exit 1 ;;
 esac
 exec "$REAL_GIT" "$@"
 ''')
@@ -210,6 +211,7 @@ fi
 [ "$*" = 'test -p quota-module --test it real_daemon_e2e -- --ignored' ] || exit 93
 [ -f "$CK_SUBC_BIN" ] || exit 94
 [ "${FOREIGN_EDIT:-0}" = 0 ] || echo foreign > foreign
+[ -z "${EDITED_FILE:-}" ] || echo '# an edit made during the check' >> "$EDITED_FILE"
 echo 'floor fixture: 2 passed; 0 failed'
 exit "${FLOOR_RC:-0}"
 ''')
@@ -371,6 +373,30 @@ esac
         self.assertEqual(failed.returncode, 2, failed.stdout)
         self.assertIn("foreign changes appeared", failed.stdout)
         self.assertNotIn("git commit", self.calls.read_text())
+        self.assertEqual(self.git("status", "--porcelain"), "?? foreign")
+
+    def test_an_edit_made_during_the_floor_test_survives_the_refusal(self):
+        self.notes()
+        for edited in ("crates/quota-core/Cargo.toml", "Cargo.lock"):
+            with self.subTest(edited=edited):
+                self.env.update(LIVE_FIXTURE="1", EDITED_FILE=edited)
+                failed = self.invoke("0.2.1")
+                self.assertEqual(failed.returncode, 2, failed.stdout)
+                self.assertIn("manifests or lock changed during the floor test", failed.stdout)
+                self.assertIn("# an edit made during the check", (self.repo / edited).read_text())
+                self.assertIn(f"left {edited} alone", failed.stdout)
+                # The other two hold only the bump, so they are as before.
+                self.assertEqual(self.git("diff", "HEAD", "--name-only"), edited)
+                self.git("checkout", "HEAD", "--", edited)
+
+    def test_a_refused_commit_takes_the_bump_out_of_files_and_index(self):
+        self.notes()
+        self.env.update(LIVE_FIXTURE="1", FAIL_COMMIT="1")
+        failed = self.invoke("0.2.1")
+        self.assertEqual(failed.returncode, 2, failed.stdout)
+        self.assertIn("cannot commit version bump", failed.stdout)
+        self.assertNotIn(" alone", failed.stdout)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_unbound_variable_cannot_report_success_under_exit_trap(self):
         self.notes()
