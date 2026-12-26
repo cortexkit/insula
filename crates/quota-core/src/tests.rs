@@ -32,6 +32,7 @@ use crate::refresh::{
 use crate::vault_handles::VaultHandleLoader;
 
 mod codex_seats;
+mod replaced_records;
 
 fn handle(id: &str) -> CredentialHandle {
     CredentialHandle::new(id)
@@ -48,7 +49,7 @@ async fn tick(registry: &Registry) {
     registry.refresh_tick(&CancellationToken::new()).await;
 }
 
-fn force_due(registry: &Registry, provider: &str) {
+pub(crate) fn force_due(registry: &Registry, provider: &str) {
     let mut store = registry.store.lock().unwrap();
     for (key, mut slot) in store.snapshot() {
         if key.provider != provider {

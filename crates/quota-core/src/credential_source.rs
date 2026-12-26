@@ -4,6 +4,8 @@
 //! deliberately redacted, and vault errors are fixed classes with no upstream
 //! text so provider degradation can never put secret material on the usage wire.
 
+use std::cell::Cell;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -258,6 +260,40 @@ pub trait CredentialSource: Send + Sync {
 /// module's schedule, and an analyst measuring it needs to know that.
 pub const VAULT_READ_MIN_TTL_MS: u64 = 120_000;
 
+/// The scheduled fetch that runs in the current task.
+struct RunningFetch {
+    handle: CredentialHandle,
+    /// The version of the record the vault last served for `handle`.
+    served_version: Cell<Option<u64>>,
+}
+
+tokio::task_local! {
+    static RUNNING_FETCH: RunningFetch;
+}
+
+/// Run a fetch of `handle` and return, beside its result, the version of the
+/// vault record it read. `None` when the vault served none.
+///
+/// The scheduler needs the version to see that a credential was replaced, and
+/// many providers don't put it in their result. Noting it where every vault read
+/// passes through means that no provider can forget it.
+pub(crate) async fn noting_served_version<F: Future>(
+    handle: CredentialHandle,
+    fetch: F,
+) -> (F::Output, Option<u64>) {
+    let running = RunningFetch {
+        handle,
+        served_version: Cell::new(None),
+    };
+    RUNNING_FETCH
+        .scope(running, async {
+            let output = fetch.await;
+            let version = RUNNING_FETCH.with(|running| running.served_version.get());
+            (output, version)
+        })
+        .await
+}
+
 /// Fetch through the address actually carried by a vault handle.
 pub async fn get_vault_credential(
     source: &Arc<dyn CredentialSource>,
@@ -266,7 +302,15 @@ pub async fn get_vault_credential(
 ) -> Result<VaultCredential, VaultGetError> {
     match handle {
         CredentialHandle::Vault { credential_id, .. } => {
-            source.get_scoped(credential_id, min_ttl_ms).await
+            let credential = source.get_scoped(credential_id, min_ttl_ms).await?;
+            // A read outside a scheduled fetch has nowhere to note this, and an
+            // extra credential the fetch reads is not the one it reports for.
+            let _ = RUNNING_FETCH.try_with(|running| {
+                if &running.handle == handle {
+                    running.served_version.set(Some(credential.record_version));
+                }
+            });
+            Ok(credential)
         }
         CredentialHandle::ImplicitLocal | CredentialHandle::Named(_) => {
             Err(VaultGetError::FailClosed)
@@ -543,6 +587,35 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         assert!(reports.lock().unwrap().is_empty());
+    }
+
+    /// A fetch can read a second credential to enrich its reading. The version it
+    /// reports is still that of the record it was scheduled for.
+    #[tokio::test]
+    async fn a_fetch_notes_the_version_of_its_own_record_only() {
+        use crate::vercel::testkit::{credential, MockSource};
+        let own = CredentialHandle::scoped("apikey:own", "apikey");
+        let extra = CredentialHandle::scoped("cookie:extra", "cookie");
+        let (source, _) = MockSource::serving(&[
+            ("apikey:own", credential("own", 7)),
+            ("cookie:extra", credential("extra", 41)),
+        ]);
+        let read = |handles: Vec<CredentialHandle>| {
+            let source = Arc::clone(&source);
+            noting_served_version(own.clone(), async move {
+                for handle in &handles {
+                    get_vault_credential(&source, handle, VAULT_READ_MIN_TTL_MS)
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        assert_eq!(read(vec![own.clone(), extra.clone()]).await.1, Some(7));
+        assert_eq!(read(vec![extra.clone()]).await.1, None);
+        // Reading outside a scheduled fetch works as well.
+        assert!(get_vault_credential(&source, &extra, VAULT_READ_MIN_TTL_MS)
+            .await
+            .is_ok());
     }
 
     /// A credential store that records what it was told.

@@ -2056,7 +2056,11 @@ impl Registry {
                 let attempt_start = scheduler_now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
-                let mut task = tokio::spawn(async move { provider.fetch_handle(&handle).await });
+                let mut task = tokio::spawn(credential_source::noting_served_version(
+                    unit.key.handle.clone(),
+                    async move { provider.fetch_handle(&handle).await },
+                ));
+                let mut served_version = None;
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -2065,7 +2069,10 @@ impl Registry {
                         FetchOutcome::Cancelled
                     },
                     result = tokio::time::timeout(fetch_deadline, &mut task) => match result {
-                        Ok(Ok(attempt)) => FetchOutcome::Attempt(Box::new(attempt)),
+                        Ok(Ok((attempt, version))) => {
+                            served_version = version;
+                            FetchOutcome::Attempt(Box::new(attempt))
+                        }
                         Ok(Err(_join_error)) => FetchOutcome::Panicked,
                         Err(_elapsed) => {
                             task.abort();
@@ -2074,12 +2081,20 @@ impl Registry {
                         }
                     },
                 };
-                (unit, attempt_start, scheduler_now(), outcome)
+                (
+                    unit,
+                    attempt_start,
+                    scheduler_now(),
+                    outcome,
+                    served_version,
+                )
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, attempt_start, completed_at, outcome)) = fetches.next().await {
+        while let Some((unit, attempt_start, completed_at, mut outcome, served_version)) =
+            fetches.next().await
+        {
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
             let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
@@ -2093,6 +2108,10 @@ impl Registry {
             else {
                 continue;
             };
+            if let (FetchOutcome::Attempt(attempt), Some(version)) = (&mut outcome, served_version)
+            {
+                refresh::note_record_version(attempt, &prev, version);
+            }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, attempt_start);
             let next = match outcome {

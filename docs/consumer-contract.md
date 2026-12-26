@@ -794,13 +794,14 @@ serve, so it degrades like any other: a provider whose first fetch times out
 publishes a degraded entry carrying a timeout error.
 
 A fetch that exceeds the scheduler's deadline returns no credential
-observation. A labelled vault slot keeps its prior account and window if the
-current authoritative vault listing shows the same record version the slot
+observation. A vault slot keeps its prior window, and its account if it has one,
+if the current authoritative vault listing shows the same record version the slot
 last observed. It serves that window with `stale.class: "upstream_failed"` and
 the timeout does not by itself remove the provider from `completeProviders`.
 Without a matching observed and listed version, or if the listing was only
-retained after an enumeration failure, a previously attributed slot withholds
-its old account and window and publishes an unlabelled error instead. Local
+retained after an enumeration failure, a previously attributed slot, or any vault
+slot that was read before, withholds its old account and window and publishes an
+unlabelled error instead. Local
 handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s
@@ -942,7 +943,7 @@ credential recovers sooner:
 | the vault record is re-sealed (its `record_version` increases) | on the first refresher turn whose vault listing shows the new version |
 | the vault record is reactivated (`needs_reauth` cleared) | on the first turn whose listing shows it reactivated |
 | a vault-backed slot is in non-transient backoff | it also asks the vault for the credential's status once per 60 s, and a replaced record ends the backoff |
-| a cookie or API-key lane, which records no version | after the 300 s backoff |
+| a vault slot whose record was never read, so its version isn't known | after the 300 s backoff |
 
 A record in `needs_reauth` is not fetched at all until it is repaired. Its entry
 says `credential_unusable` from the first listing that shows that state, also right
@@ -961,7 +962,8 @@ this build doesn't know, still produces its `credential_unusable` entry.
 `enumeration_version_and_reactivation_accelerate_while_needs_reauth_suppresses_fetch`,
 `refresh_loop_reactivated_handle_is_admitted_within_one_discovery_interval`,
 `scoped_non_transient_backoff_polls_status_once_per_base_interval`,
-`an_advanced_record_version_clears_non_transient_backoff`.
+`an_advanced_record_version_clears_non_transient_backoff`,
+`a_replaced_cookie_is_read_at_once_and_an_unchanged_dead_one_waits`.
 
 <a id="the-window-slots-are-positions-not-a-ranking"></a>
 

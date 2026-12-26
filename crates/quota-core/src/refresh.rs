@@ -626,6 +626,31 @@ pub fn observations_differ(
     }
 }
 
+/// Name the vault record that a fetch read, when its provider didn't.
+///
+/// Without the version a replaced key looks unchanged, so a failing fetch would
+/// keep serving the previous key's reading under the new key.
+///
+/// An attempt that couldn't verify its credential stays as it is. So does one
+/// that says nothing about the account of a record whose account is already
+/// known: the record is the same, and its silence is not a second account.
+pub(crate) fn note_record_version(attempt: &mut FetchAttempt, prev: &ProviderSlot, version: u64) {
+    if attempt.credential_resolution == CredentialResolution::Unverified {
+        return;
+    }
+    if let Some(observed) = attempt.observed.as_mut() {
+        observed.record_version = observed.record_version.or(Some(version));
+        return;
+    }
+    let account_known = prev
+        .observation
+        .as_ref()
+        .is_some_and(|held| held.account_id.is_some() && held.record_version == Some(version));
+    if !account_known {
+        attempt.observed = Some(AccountObservation::new(None, Some(version)));
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous
@@ -1054,12 +1079,11 @@ pub struct ReplacedRecordAcceleration {
 /// accelerates on its own signal.
 ///
 /// THE VERSION COMPARISON NEEDS A VERSION TO COMPARE. A slot whose observation
-/// carries no `record_version` -- one that has never served, or a lane whose
-/// provider records none, as cookie and api-key lanes do -- has no basis to call
-/// the row "replaced". Treating that absence as a mismatch made such a slot due
-/// on EVERY turn, so a dead credential in non-transient backoff was fetched
-/// every minute instead of every five. Absence of a basis waits out the backoff,
-/// as it did before the scoped cutover.
+/// carries no `record_version` -- one for which the vault has never served a
+/// record -- has no basis to call the row "replaced". Treating that absence as a
+/// mismatch made such a slot due on EVERY turn, so a dead credential in
+/// non-transient backoff was fetched every minute instead of every five. Absence
+/// of a basis waits out the backoff.
 /// When there is an observed version, use the higher of it and the last listed
 /// version that accelerated a fetch: the listing must not clear backoff again
 /// just because the accelerated fetch failed before observing the credential.
