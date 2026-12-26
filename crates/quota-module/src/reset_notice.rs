@@ -26,17 +26,16 @@ const LABEL_CHARS: usize = 60;
 
 /// The notice for one use. Its key comes from the request id, so repeating a
 /// use never makes a second notice. With `one_of_several` accounts it also says
-/// so when the used one has no label to show.
+/// what is known of the used one when its label can't be shown.
 pub fn notice(used: &AutomaticUse, one_of_several: bool) -> Value {
     let provider = match used.provider.as_str() {
         quota_core::codex::PROVIDER_NAME => "ChatGPT",
         _ => "Claude",
     };
-    let account = used
-        .credential_ref
-        .as_deref()
+    let id = used.credential_ref.as_deref();
+    let account = id
         .and_then(label)
-        .or_else(|| one_of_several.then(|| "the sign-in without a label".to_string()))
+        .or_else(|| one_of_several.then(|| without_label(id).to_string()))
         .map(|label| format!(" ({label})"))
         .unwrap_or_default();
     let why = match used.why {
@@ -66,6 +65,16 @@ fn label(credential_ref: &str) -> Option<String> {
     let label = credential_ref.splitn(3, ':').nth(2)?;
     let shown = !label.is_empty() && !label.contains('@') && !label.chars().any(char::is_control);
     shown.then(|| label.chars().take(LABEL_CHARS).collect())
+}
+
+/// Which sign-in it is, for an id whose label isn't shown. An address isn't
+/// repeated, but "without a label" would point at another sign-in.
+fn without_label(credential_ref: Option<&str>) -> &'static str {
+    match credential_ref.and_then(|id| id.splitn(3, ':').nth(2)) {
+        None | Some("") => "the sign-in without a label",
+        Some(label) if label.contains('@') => "the sign-in whose label is an email address",
+        Some(_) => "a sign-in whose label can't be shown",
+    }
 }
 
 trait Post {
@@ -206,12 +215,18 @@ mod tests {
 
     #[test]
     fn an_address_is_never_shown_and_the_title_is_one_short_line() {
-        for id in [
-            "oauth:anthropic:somebody@example.com",
-            "oauth:anthropic:two\nlines",
-            "oauth:anthropic:",
+        for (id, which) in [
+            (
+                "oauth:anthropic:somebody@example.com",
+                "the sign-in whose label is an email address",
+            ),
+            (
+                "oauth:anthropic:two\nlines",
+                "a sign-in whose label can't be shown",
+            ),
+            ("oauth:anthropic:", "the sign-in without a label"),
             // The first sign-in of a provider.
-            "oauth:anthropic",
+            ("oauth:anthropic", "the sign-in without a label"),
         ] {
             let used = used("claude", Some(id), Why::WorkWouldStop, None);
             assert_eq!(
@@ -221,7 +236,7 @@ mod tests {
             );
             assert_eq!(
                 notice(&used, true)["title"],
-                "A saved reset was used for Claude (the sign-in without a label)",
+                format!("A saved reset was used for Claude ({which})"),
                 "{id:?}"
             );
         }
