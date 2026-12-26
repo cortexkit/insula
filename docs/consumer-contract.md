@@ -1642,8 +1642,10 @@ person's own press isn't held back by the 10 minutes.
 **An answer that never arrives.** insula sends the same request again under the
 same id, after 1, 2, 4, 8, 16 and then every 30 minutes, also after a restart. It
 does so only if the reset is gone from the list, so that a repeat is harmless, or
-if insula would decide the same use again now. Meanwhile it starts no other use for
-that provider for 30 minutes.
+if insula would decide the same use again now. For that it doesn't wait for AI Model
+Routing to ask again, nor for the ten minutes after a start: the accounts, the
+setting and the bounds decide, and the reset can be used while no work waits.
+Meanwhile it starts no other use for that provider for 30 minutes.
 
 insula always names the reset that it uses (`credit_id`, `grant_id`). After a use it
 reads the account again at once. The person gets a notice from the module that keeps
