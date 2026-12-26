@@ -744,6 +744,41 @@ async fn an_expired_get_disarms_and_reports_a_timeout() {
     assert_eq!(timed_out["lastError"], "config.get: request timed out");
 }
 
+/// The daemon is slow at the start and answers neither the declaration nor the
+/// first question in time. Nobody changes a setting, and they still arrive.
+#[tokio::test(start_paused = true)]
+async fn a_call_without_an_answer_is_made_again() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let (_unanswered, first): (_, ConfigDeclareRequest) = wire.next_request().await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    tokio::time::advance(FIRST_WAIT).await;
+    let (declare, again): (_, ConfigDeclareRequest) = wire.next_request().await;
+    assert_eq!(again, first);
+    wire.send(FrameType::Response, declare, &ConfigDeclareReply::new())
+        .await;
+
+    let _unanswered = wire.next_get().await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let timed_out = wire.health().await;
+    assert_eq!(timed_out["lastError"], "config.get: request timed out");
+    // The pause has doubled, so nothing is asked before the health reply.
+    tokio::time::advance(FIRST_WAIT).await;
+    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    tokio::time::advance(FIRST_WAIT).await;
+    let get = wire.next_get().await;
+    let active = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    let reply = ConfigGetReply::new(Some(active), None);
+    wire.send(FrameType::Response, get, &reply).await;
+    let good = wire.health().await;
+    assert_eq!(good["codexResetsArmed"], true);
+    assert!(good["lastError"].is_null());
+}
+
+/// A little more than the first pause before an unanswered call is made again.
+const FIRST_WAIT: Duration = Duration::from_millis(5_500);
+
 /// The daemon's answer while attempt 11 of generation 5 is pending.
 fn pending_delivery() -> ConfigGetReply {
     ConfigGetReply::new(

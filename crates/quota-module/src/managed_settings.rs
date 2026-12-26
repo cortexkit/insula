@@ -26,6 +26,10 @@ use tokio::{sync::mpsc, time::Instant};
 use crate::{control_flags, parse_quota_config, send, ModuleError};
 
 const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
+/// The pause before a call without an answer is made again. It doubles with each
+/// further silence, up to a minute.
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 
 fn leaf(mut shape: Value, title: &str, description: &str) -> Value {
     shape["title"] = json!(title);
@@ -305,6 +309,13 @@ pub(super) struct Delivery {
     /// The outcome whose report failed, until the daemon accepts it or sends a
     /// different attempt. A second failure in a row turns the settings off.
     failed_report: Option<ConfigAppliedRequest>,
+    /// Where the person's settings are, as declared.
+    user_file: String,
+    /// A call that got no answer in time, and when to make it again. The daemon
+    /// sends a hint only when somebody changes a setting, so without this one slow
+    /// answer would leave the settings off until then. A refusal is an answer.
+    retry: Option<(Call, Instant)>,
+    retry_after: Duration,
 }
 
 fn is_same_attempt(outcome: &ConfigAppliedRequest, view: &ConfigView) -> bool {
@@ -326,6 +337,9 @@ impl Delivery {
             refresh_needed: false,
             last_outcome: None,
             failed_report: None,
+            user_file: String::new(),
+            retry: None,
+            retry_after: FIRST_RETRY,
         }
     }
 
@@ -334,12 +348,13 @@ impl Delivery {
         user_file: &str,
         writer: &mpsc::Sender<Frame>,
     ) -> Result<(), ModuleError> {
-        self.request(
-            Call::Declare,
-            &ConfigDeclareRequest::new(schema_document(), user_file, vec![]),
-            writer,
-        )
-        .await
+        self.user_file = user_file.to_owned();
+        self.send_declare(writer).await
+    }
+
+    async fn send_declare(&mut self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
+        let body = ConfigDeclareRequest::new(schema_document(), self.user_file.as_str(), vec![]);
+        self.request(Call::Declare, &body, writer).await
     }
 
     async fn request(
@@ -355,6 +370,7 @@ impl Delivery {
         tokio::time::timeout_at(deadline, send(writer, frame))
             .await
             .map_err(|_| ModuleError::Message("config request writer timed out".into()))??;
+        self.retry = None;
         self.in_flight = Some(InFlight {
             call,
             corr,
@@ -383,12 +399,24 @@ impl Delivery {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.in_flight.as_ref().map(|pending| pending.deadline)
+        self.in_flight
+            .as_ref()
+            .map(|pending| pending.deadline)
+            .or(self.retry.map(|(_, at)| at))
     }
 
     pub(super) async fn expire(&mut self, writer: &mpsc::Sender<Frame>) -> Result<(), ModuleError> {
         if let Some(pending) = self.in_flight.take() {
             self.call_failed(pending.call, "request timed out");
+            if !matches!(pending.call, Call::Applied) {
+                self.retry = Some((pending.call, Instant::now() + self.retry_after));
+                self.retry_after = (self.retry_after * 2).min(LONGEST_RETRY);
+            }
+        } else if let Some((call, _)) = self.retry.take_if(|(_, at)| *at <= Instant::now()) {
+            if matches!(call, Call::Declare) {
+                return self.send_declare(writer).await;
+            }
+            self.refresh_needed = true;
         }
         self.start_refresh(writer).await
     }
@@ -554,6 +582,7 @@ impl Delivery {
         view: ConfigView,
         writer: &mpsc::Sender<Frame>,
     ) -> Result<(), ModuleError> {
+        self.retry_after = FIRST_RETRY;
         self.failed_report
             .take_if(|failed| !is_same_attempt(failed, &view));
         if let Some(outcome) = self
