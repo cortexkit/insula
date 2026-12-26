@@ -356,6 +356,34 @@ async fn a_repeated_press_keeps_the_credit_that_it_named() {
     }
 }
 
+/// The first request went out while the workspace was one row, and it's split by
+/// person now. The same id must not ask for a second credit.
+#[tokio::test]
+async fn a_repeat_keeps_its_credit_when_the_workspace_was_split_since() {
+    let (_temp, journal) = journal();
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let failing = Server::new(503, "unavailable").await;
+    let lost = press(&coordinator, &failing, ID, Some("credit-a"), now()).await;
+    assert!(lost.result.is_err());
+
+    let server = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
+    let again = coordinator
+        .use_saved_reset(
+            &seat_key(ACCOUNT, Some("person-synthetic")),
+            Press {
+                request_id: ID,
+                credit_id: Some("credit-b"),
+            },
+            now() + chrono::Duration::minutes(31),
+            &ReqwestResetTransport::new(crate::http::provider_client()),
+            &server.request(),
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(again.result.unwrap().0, ConsumeOutcome::AlreadyRedeemed);
+    assert_eq!(server.only_payload(), failing.only_payload());
+}
+
 /// OpenAI refused it, so nothing was used. A credit that has ended must not stay
 /// the one that every later press asks for.
 #[tokio::test]

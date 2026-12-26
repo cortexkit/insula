@@ -1221,7 +1221,17 @@ impl RedemptionJournal {
             };
             (Some(ClaudeGrantId(grant.to_owned())), None)
         } else {
-            (None, reset.map(str::to_owned))
+            // The workspace can have changed between one row and one row per person
+            // since this id was first sent, and then no record above was found for
+            // it. The first request may have used the credit that it named, so the
+            // same id must not name another.
+            let first = records.iter().find(|record| {
+                record.undecided()
+                    && record.spend_bound_covers(provider, account_id)
+                    && record.answers(request_id)
+            });
+            let credit = first.map_or(reset, RedemptionRecord::selector);
+            (None, credit.map(str::to_owned))
         };
         let (record_account, record_person) = record_identity(provider, account_id);
         records.push(RedemptionRecord {
