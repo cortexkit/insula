@@ -2602,6 +2602,8 @@ impl Registry {
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started, unnamed);
             let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
+            // For Copilot: the vault answered, so it may have asked GitHub.
+            let vault_answered = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.source.as_deref() == Some("vault"));
             let mut next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,
@@ -2663,9 +2665,13 @@ impl Registry {
                 );
             }
             refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
-            if unit.key.provider == copilot::PROVIDER_NAME && unit.key.handle.is_vault() {
-                // A failed attempt can still consume the vault's reservation.
-                // A vault throttle instead tells us exactly when it runs out.
+            if unit.key.provider == copilot::PROVIDER_NAME
+                && unit.key.handle.is_vault()
+                && vault_answered
+            {
+                // A refusal by GitHub counts against the vault's fifteen minutes,
+                // too. A vault throttle instead tells us exactly when they run out,
+                // so after no answer at all it can be asked again soon.
                 let due = next
                     .rate_limited_until
                     .unwrap_or(completed_at + refresh::COPILOT_VAULT_INTERVAL);
