@@ -566,17 +566,20 @@ impl Registry {
         decide::decide_for_work(&terms, &lanes, models.unwrap_or(&none), None)
     }
 
+    /// The vault's sign-ins that a decision for waiting work has to know, or
+    /// `None` while the vault doesn't say for sure. Without a vault there are
+    /// none of them.
     fn work_inventory(&self) -> Option<WorkInventory> {
         if self.credential_source.is_none() {
             return Some(WorkInventory::default());
         }
         let listing = self.vault_handle_loader.as_ref()?.capture_listing();
         let generation = listing.current_listing_generation()?;
-        let snapshot = listing.snapshot()?;
+        let rows = listing.snapshot().map(|snapshot| snapshot.rows);
         Some(WorkInventory {
             generation: Some(generation),
-            versions: snapshot
-                .rows
+            versions: rows
+                .unwrap_or_default()
                 .into_iter()
                 .map(|row| (row.credential_id, row.record_version))
                 .collect(),

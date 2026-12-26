@@ -1516,8 +1516,9 @@ impl Registry {
                 .as_ref()
                 .map(|loader| loader.capture_listing());
             let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
-                listing.handle_state() != vault_handles::VaultHandleState::Answered
-                    || listing.listing_generation() != store.vault_listing_generation
+                !listing.no_vault_here()
+                    && (listing.handle_state() != vault_handles::VaultHandleState::Answered
+                        || listing.listing_generation() != store.vault_listing_generation)
             });
             let enumerated_ok: Vec<bool> = self
                 .providers
@@ -2117,7 +2118,7 @@ impl Registry {
                 // inventory here, so a loader still waiting for its first answer
                 // may let the local lanes serve.
                 Some(Err(error @ VaultGetError::Unavailable)) => {
-                    loader.mark_unavailable(format!("{error:?}"))
+                    loader.mark_unavailable(format!("{error:?}"), turn_start)
                 }
                 // A vault that has granted this module nothing. Every start of a
                 // new installation begins so, until the daemon recognises it.
@@ -2125,9 +2126,12 @@ impl Registry {
                 Some(Err(VaultGetError::Locked)) => {
                     loader.retain_after_failure(vault_handles::VAULT_LOCKED)
                 }
-                // Anything else, `module_warming` included, says nothing about
-                // what the vault holds. Keep what is installed, and keep waiting
-                // if nothing is.
+                // No answer, or a vault that isn't ready (`module_warming`).
+                Some(Err(error @ (VaultGetError::Transient | VaultGetError::Unreachable))) => {
+                    loader.retain_without_answer(format!("{error:?}"))
+                }
+                // Anything else says nothing about what the vault holds. Keep
+                // what is installed, and keep waiting if nothing is.
                 Some(Err(error)) => loader.retain_after_failure(format!("{error:?}")),
                 None => {
                     authoritative_vault_install =

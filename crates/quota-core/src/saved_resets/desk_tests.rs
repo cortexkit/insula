@@ -10,13 +10,17 @@ use serde_json::{json, Value};
 use super::*;
 use crate::codex_resets::{ConsumeOutcome, RedemptionJournal, SavedResetError, SendError};
 use crate::config::{LiveQuotaConfig, QuotaConfig};
+use crate::credential_source::{CredentialSource, ScopedSnapshot, VaultGetError};
 use crate::provider::{AccountObservation, FetchAttempt, FetchError, HandlesError, UsageProvider};
 use crate::saved_resets::grounds::minute;
 use crate::saved_resets::reading::{Inventory, LimitKind, LimitWindow};
 use crate::saved_resets::HeldReset;
+use crate::vault_handles::{VaultHandleLoader, VAULT_LOCKED};
 
 const A: &str = "oauth:synthetic:a";
 const B: &str = "oauth:synthetic:b";
+/// A sign-in of this computer, not of the vault.
+const LOCAL: &str = "local";
 
 /// What the stand-in answers to a request, and when its caller hears it.
 #[derive(Clone, Copy)]
@@ -71,14 +75,17 @@ impl UsageProvider for Shared {
         let accounts = lock(&self.0.accounts);
         let ids = accounts.iter().map(|(id, _)| *id);
         Ok(ids
-            .map(|id| CredentialHandle::scoped(id, "oauth"))
+            .map(|id| match id {
+                LOCAL => CredentialHandle::new(id),
+                id => CredentialHandle::scoped(id, "oauth"),
+            })
             .collect())
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         self.0.poll_count.fetch_add(1, Ordering::SeqCst);
         drop(self.0.polls.lock().await);
-        let id = handle.vault_credential_id().unwrap();
+        let id = handle.stable_id();
         let account = lock(&self.0.accounts)
             .iter()
             .find(|(known, _)| *known == id)
@@ -177,9 +184,21 @@ impl Stand {
     }
 }
 
+/// The vault as the module's client sees it.
+struct TestVault(Mutex<Result<ScopedSnapshot, VaultGetError>>);
+
+#[async_trait::async_trait]
+impl CredentialSource for TestVault {
+    async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+        lock(&self.0).clone()
+    }
+}
+
 struct Fixture {
     provider: &'static str,
     stand: Arc<Stand>,
+    /// Absent where a test has no client for a vault. The module always has one.
+    vault: Option<Arc<TestVault>>,
     registry: Arc<Registry>,
     config: LiveQuotaConfig,
     uses: mpsc::UnboundedReceiver<AutomaticUse>,
@@ -231,6 +250,26 @@ impl Fixture {
         choice: &str,
         accounts: &[(&'static str, Account)],
     ) -> Self {
+        Self::build(provider, choice, accounts, None).await
+    }
+
+    /// The same with a client for a vault that answers `listing`.
+    async fn with_vault(
+        provider: &'static str,
+        choice: &str,
+        accounts: &[(&'static str, Account)],
+        listing: Result<ScopedSnapshot, VaultGetError>,
+    ) -> Self {
+        let vault = Arc::new(TestVault(Mutex::new(listing)));
+        Self::build(provider, choice, accounts, Some(vault)).await
+    }
+
+    async fn build(
+        provider: &'static str,
+        choice: &str,
+        accounts: &[(&'static str, Account)],
+        vault: Option<Arc<TestVault>>,
+    ) -> Self {
         let temp = crate::tests::ResetTempDir::with_prefix("ck-saved-resets", "desk");
         let file = temp.path().join("redemptions.json");
         let config = LiveQuotaConfig::new(settings(provider, choice));
@@ -251,6 +290,7 @@ impl Fixture {
             provider,
             registry: Arc::new(Registry::new(vec![])),
             stand,
+            vault,
             config,
             uses: mpsc::unbounded_channel().1,
             file,
@@ -263,8 +303,15 @@ impl Fixture {
     /// A new process over the same journal.
     async fn start(&mut self) {
         let shared = Box::new(Shared(Arc::clone(&self.stand)));
-        self.registry =
-            Arc::new(Registry::new(vec![shared]).with_live_config_for_test(self.config.clone()));
+        let mut registry =
+            Registry::new(vec![shared]).with_live_config_for_test(self.config.clone());
+        if let Some(vault) = &self.vault {
+            let loader = Arc::new(VaultHandleLoader::default());
+            loader.await_first_answer();
+            registry.attach_vault_handle_loader(loader);
+            registry.attach_credential_source(vault.clone());
+        }
+        self.registry = Arc::new(registry);
         self.uses = self.registry.automatic_saved_reset_uses();
         self.poll().await;
     }
@@ -272,6 +319,10 @@ impl Fixture {
     /// One turn of the refresher.
     async fn poll(&self) {
         self.registry.refresh_tick(&CancellationToken::new()).await;
+    }
+
+    fn loader(&self) -> Arc<VaultHandleLoader> {
+        self.registry.vault_handle_loader.clone().unwrap()
     }
 
     /// Poll this account and no other.
@@ -560,8 +611,7 @@ async fn the_caller_stops_waiting_even_if_the_decision_has_not_returned() {
 
 #[tokio::test(start_paused = true)]
 async fn work_stops_waits_for_current_vault_evidence_from_every_account() {
-    use crate::credential_source::{CredentialSource, ScopedRowState, ScopedSnapshot};
-    use crate::vault_handles::VaultHandleLoader;
+    use crate::credential_source::ScopedRowState;
 
     struct Connected;
     impl CredentialSource for Connected {}
@@ -1444,6 +1494,35 @@ async fn without_routing_insula_decides_itself_after_ten_minutes() {
         // One in ten minutes here, too.
         fixture.next_turn().await;
         assert_eq!(fixture.sent().len(), 1);
+    }
+}
+
+/// The module has a client for the vault on every computer. Where there's no
+/// vault for it to reach, the local sign-ins are all there are to decide on.
+/// Whatever else it hears instead ends that, also just before the request.
+#[tokio::test(start_paused = true)]
+async fn without_a_vault_the_local_sign_in_decides_until_one_may_be_there() {
+    for provider in PROVIDERS {
+        for vault_appears in [false, true] {
+            let fixture = Fixture::with_vault(
+                provider,
+                "when_work_stops",
+                &[(LOCAL, at_limit(provider, "ra"))],
+                Err(VaultGetError::Unavailable),
+            )
+            .await;
+            if vault_appears {
+                let loader = fixture.loader();
+                *lock(&fixture.stand.before_sending) =
+                    Some(Box::new(move || loader.retain_after_failure(VAULT_LOCKED)));
+            }
+            for _ in 0..3 {
+                fixture.next_turn().await;
+            }
+            assert_eq!(fixture.use_lines().len(), 1, "{provider}: it was decided");
+            let expected: &[&str] = if vault_appears { &[] } else { &["ra"] };
+            assert_eq!(fixture.resets_sent(), expected, "{provider}");
+        }
     }
 }
 

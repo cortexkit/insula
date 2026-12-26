@@ -453,7 +453,8 @@ Unknown members are ignored. A malformed request gets `invalid_request`.
 insula polls each account whose own poll is older than 60 seconds or used a
 credential version older than the one the vault now lists. It waits 15 seconds
 at most. A failed vault listing or unreadable local source leaves the account set or reading
-unknown for this decision. Insula decides by
+unknown for this decision. On a [computer without a vault](#computer-without-a-vault)
+the local sign-ins are the whole account set. Insula decides by
 [its own rule](#saved-resets-one-rule-for-chatgpt-and-claude). The answer comes
 within 45 seconds:
 
@@ -3379,6 +3380,13 @@ as any other. A cold start names nobody. A provider that can read from the vault
 cannot claim completeness until the vault answers a listing with permission to
 enumerate credentials. Local readings may still be shown.
 
+<a id="computer-without-a-vault"></a>
+On a computer without a vault the local sign-ins are the whole set, so these
+providers can be complete there. That is the case once the service has answered
+only that it has no vault module, for a minute since the start. Any other answer
+ends it at once. If that answer came from a vault, even a refusal, it doesn't
+return before insula's next start; after a silence the minute starts again.
+
 - **The survivor set is every labelled entry, including degraded ones.**
   Usability decides which windows you store, never which accounts you keep.
 - **Only a consumer performing a destructive action should read it.** A
@@ -3402,7 +3410,9 @@ only the claim differs.
 `a_removed_account_leaves_a_complete_claim_naming_only_the_survivor`,
 `an_enumeration_failure_withdraws_completeness_but_keeps_the_entries`,
 `duplicate_handles_resolving_one_account_stay_complete`,
-`a_degraded_account_is_named_and_keeps_the_provider_complete`; CI also runs the
+`a_degraded_account_is_named_and_keeps_the_provider_complete`,
+`without_a_vault_the_local_sign_ins_are_all_there_are`,
+`any_other_answer_says_that_there_may_be_a_vault`; CI also runs the
 `completeness-envelopes` example.
 
 <a id="what-whole-is-measured-against-and-where-it-can-fall-short"></a>

@@ -1060,7 +1060,7 @@ mod tests {
         assert!(provider.handles().is_err());
         provider
             .handle_loader
-            .mark_unavailable("no vault on this host");
+            .mark_unavailable("no vault on this host", std::time::Instant::now());
         assert_eq!(
             provider.handles().unwrap(),
             vec![CredentialHandle::implicit()]

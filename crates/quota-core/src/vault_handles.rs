@@ -397,17 +397,36 @@ struct LoaderState {
     awaited_since: Option<Instant>,
     /// The first refusal since the last answer; see [`NOT_GRANTED_GRACE`].
     refused_since: Option<Instant>,
+    /// Since when the service has answered only that it has no vault module.
+    absent_since: Option<Instant>,
+    /// See [`VaultHandleLoader::no_vault_here`].
+    no_vault_here: bool,
+    /// A vault has answered since the start, even if only with a refusal. Then
+    /// this computer has one, also while the service doesn't know its module.
+    vault_spoke: bool,
     enumeration_failure: Option<String>,
     warning: Option<String>,
 }
 
 impl LoaderState {
+    /// Something other than "no such module" came back.
+    fn end_absence(&mut self) {
+        self.absent_since = None;
+        self.no_vault_here = false;
+    }
+
+    fn vault_answered(&mut self) {
+        self.vault_spoke = true;
+        self.end_absence();
+    }
+
     /// The vault answered and gives this module nothing.
     ///
     /// A vault that keeps doing so is a real answer for a loader that never
     /// heard from it: local lanes are correct. Once a grant has been seen, it is
     /// deauthorisation and the previous snapshot is retained instead.
     fn refuse(&mut self, now: Instant) {
+        self.vault_answered();
         self.enumeration_failure = Some(NOT_GRANTED.to_string());
         let since = *self.refused_since.get_or_insert(now);
         if self.phase == VaultHandleState::Awaiting
@@ -447,6 +466,11 @@ const FIRST_ANSWER_PATIENCE: Duration = Duration::from_secs(60);
 /// accounts.
 const NOT_GRANTED_GRACE: Duration = Duration::from_secs(20);
 
+/// How long the service must have answered only that it has no vault module
+/// before this counts as a computer without a vault. While everything starts, a
+/// vault that is installed can be unknown to the service for a moment.
+const NO_VAULT_AFTER: Duration = Duration::from_secs(60);
+
 /// Shared installed scoped snapshot read synchronously by every provider.
 pub struct VaultHandleLoader {
     state: Mutex<LoaderState>,
@@ -475,10 +499,25 @@ impl VaultHandleLoader {
             .listing_generation
     }
 
+    /// The generation of a listing that nothing speaks against, and `None` while
+    /// the vault's sign-ins aren't known for sure. It's 0, the generation before
+    /// any listing, on a computer without a vault.
     pub(crate) fn current_listing_generation(&self) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        (state.snapshot.is_some() && state.enumeration_failure.is_none())
-            .then_some(state.listing_generation)
+        let listed = state.snapshot.is_some() && state.enumeration_failure.is_none();
+        (listed || state.no_vault_here).then_some(state.listing_generation)
+    }
+
+    /// Whether this is a computer without a vault, so that the local sign-ins
+    /// are all there are: since the start the service has answered only that it
+    /// has no such module, and for at least [`NO_VAULT_AFTER`]. A vault that
+    /// refuses or is locked isn't that, although local sign-ins are read then,
+    /// too (`NoVault`).
+    pub(crate) fn no_vault_here(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .no_vault_here
     }
 
     /// Declare that a real credential source is wired to this loader, so an
@@ -608,6 +647,7 @@ impl VaultHandleLoader {
         state.installed_at = Some(now);
         state.enumeration_failure = None;
         state.refused_since = None;
+        state.vault_answered();
         state.phase = VaultHandleState::Answered;
         SnapshotInstall {
             authoritative: true,
@@ -615,13 +655,27 @@ impl VaultHandleLoader {
         }
     }
 
-    /// Record a list failure without disturbing the retained snapshot.
+    /// Record a list failure that came from a vault, without disturbing the
+    /// retained snapshot.
     pub fn retain_after_failure(&self, error: impl Into<String>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.enumeration_failure = Some(error.into());
+        state.vault_answered();
+    }
+
+    /// Record a list that failed for the moment: nobody answered, or a vault
+    /// that isn't ready. It doesn't say which, so it's no proof of a vault, but
+    /// the time without one counts from the start again.
+    pub fn retain_without_answer(&self, error: impl Into<String>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.enumeration_failure = Some(error.into());
+        state.end_absence();
     }
 
     /// Record a list that the vault refused for want of any permission. The same
@@ -639,12 +693,16 @@ impl VaultHandleLoader {
     /// lanes serve. A loader that HAS been answered keeps its snapshot exactly
     /// as [`Self::retain_after_failure`] would: a warm vault going away must not
     /// blank the lanes it was serving.
-    pub fn mark_unavailable(&self, error: impl Into<String>) {
+    pub fn mark_unavailable(&self, error: impl Into<String>, now: Instant) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.enumeration_failure = Some(error.into());
+        if !state.vault_spoke {
+            let since = *state.absent_since.get_or_insert(now);
+            state.no_vault_here = now.saturating_duration_since(since) >= NO_VAULT_AFTER;
+        }
         if state.phase == VaultHandleState::Awaiting {
             state.phase = VaultHandleState::NoVault;
         }
@@ -1872,7 +1930,7 @@ mod tests {
     #[test]
     fn an_unregistered_vault_before_any_answer_means_no_vault() {
         let loader = awaiting();
-        loader.mark_unavailable("Unavailable");
+        loader.mark_unavailable("Unavailable", Instant::now());
         assert_eq!(loader.handle_state(), VaultHandleState::NoVault);
         assert_eq!(loader.anthropic_handles().unwrap(), Vec::new());
         assert_eq!(loader.enumeration_failure().as_deref(), Some("Unavailable"));
@@ -1890,7 +1948,7 @@ mod tests {
     fn a_warm_vault_going_away_keeps_its_mapped_handles() {
         let loader = awaiting();
         install(&loader, vec![row("oauth:anthropic:first", "oauth")]);
-        loader.mark_unavailable("Unavailable");
+        loader.mark_unavailable("Unavailable", Instant::now());
         assert_eq!(loader.handle_state(), VaultHandleState::Answered);
         assert_eq!(
             loader.anthropic_handles().unwrap(),
