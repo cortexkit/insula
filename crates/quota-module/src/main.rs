@@ -484,7 +484,7 @@ async fn run(
         let cancel = refresher_cancel.clone();
         tokio::spawn(async move {
             registry
-                .refresh_loop_observed(cancel, |entries| samples.observe(entries))
+                .refresh_loop_observed(cancel, |snapshot| samples.observe(snapshot))
                 .await
         })
     };
@@ -1609,7 +1609,10 @@ async fn handle_usage_request(
         );
         // Reuse the poll observer: it owns both quota samples and watch notices.
         if result.accepted > 0 {
-            serve.samples.observe(registry.get_usage(None).await).await;
+            serve
+                .samples
+                .observe(registry.usage_snapshot(None).await)
+                .await;
         }
         let response = Frame::build_with_version(
             ver,

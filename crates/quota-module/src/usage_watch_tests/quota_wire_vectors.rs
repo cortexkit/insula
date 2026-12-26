@@ -226,7 +226,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     assert_eq!(response.header.ty, FrameType::Response);
 
     let mut entries = registry.get_usage(None).await;
-    serve.samples.observe(entries.clone()).await;
+    serve.samples.observe(taken(entries.clone())).await;
     handle_usage_request(
         request(5, 7, 92, USAGE_WATCH_OP, true),
         &tx,
@@ -249,7 +249,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
         .as_mut()
         .unwrap()
         .used_percent = 40.0;
-    serve.samples.observe(entries).await;
+    serve.samples.observe(taken(entries)).await;
     let row_change = serve.samples.watches.try_next().unwrap();
     assert_eq!(row_change.header.ty, FrameType::StreamData);
     assert!(serve.samples.watches.try_next().is_none());

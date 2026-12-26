@@ -1,5 +1,5 @@
 use super::*;
-use quota_core::model::ProviderUsage;
+use quota_core::{model::ProviderUsage, UsageSnapshot};
 use quota_module::usage_watch::{MAX_WATCHERS, NOTICE_CAPACITY};
 use serde_json::Value;
 use std::time::Duration;
@@ -240,6 +240,14 @@ fn request(channel: u16, epoch: u32, corr: u64, method: &str, subscription: bool
     .unwrap()
 }
 
+/// Entries as a snapshot, for a test in which the order of arrival is right.
+fn taken(entries: Vec<ProviderUsage>) -> UsageSnapshot {
+    UsageSnapshot {
+        entries,
+        ..Default::default()
+    }
+}
+
 fn entry(account: Option<&str>, used: u64) -> ProviderUsage {
     let mut value = json!({"provider":"deepseek", "source":"api", "fetchedAt":"2026-01-01T00:00:00Z",
         "usage":{"primary":{"usedPercent":used}}, "accountInfo":{"email":"private@example.com"}});
@@ -285,10 +293,16 @@ async fn usage_watch_immediate_notice_has_no_ids() {
 #[tokio::test]
 async fn usage_watch_changed_entry_names_its_identity() {
     let mut wire = Wire::new(false).await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 20)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 20)]))
+        .await;
     wire.subscribe(5, 7, 91).await;
     wire.recv().await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 21)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 21)]))
+        .await;
     let value = notice(wire.recv().await, 5, 7, 91);
     assert_eq!(value["seq"], 2);
     assert_eq!(value["provider"], "deepseek");
@@ -300,7 +314,10 @@ async fn usage_watch_changed_entry_names_its_identity() {
     );
     // The labelled row goes away and an unlabelled one appears: one notice for
     // the new row and one for the removal of "a", in either order.
-    wire.serve.samples.observe(vec![entry(None, 22)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(None, 22)]))
+        .await;
     let first = notice(wire.recv().await, 5, 7, 91);
     let second = notice(wire.recv().await, 5, 7, 91);
     let mut seqs = [first["seq"].as_u64(), second["seq"].as_u64()];
@@ -322,17 +339,23 @@ async fn usage_watch_changed_entry_names_its_identity() {
 #[tokio::test]
 async fn usage_watch_unchanged_turn_is_quiet() {
     let mut wire = Wire::new(false).await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 20)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 20)]))
+        .await;
     wire.subscribe(5, 7, 91).await;
     wire.recv().await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 20)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 20)]))
+        .await;
     wire.quiet("unchanged entries must not notify a watch")
         .await;
     let mut metadata_only = serde_json::to_value(entry(Some("a"), 20)).unwrap();
     metadata_only["accountInfo"] = json!({"email":"renamed@example.com"});
     wire.serve
         .samples
-        .observe(vec![serde_json::from_value(metadata_only).unwrap()])
+        .observe(taken(vec![serde_json::from_value(metadata_only).unwrap()]))
         .await;
     wire.quiet("account metadata alone must not notify a watch")
         .await;
@@ -349,12 +372,18 @@ async fn usage_watch_cancel_stops_the_correlation() {
     wire.send(Frame::build(FrameType::Cancel, control_flags(), 5, 6, 91, vec![]).unwrap())
         .await;
     wire.barrier().await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 20)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 20)]))
+        .await;
     assert_eq!(notice(wire.recv().await, 5, 7, 91)["seq"], 2);
     wire.send(Frame::build(FrameType::Cancel, control_flags(), 5, 7, 91, vec![]).unwrap())
         .await;
     wire.barrier().await;
-    wire.serve.samples.observe(vec![entry(Some("a"), 21)]).await;
+    wire.serve
+        .samples
+        .observe(taken(vec![entry(Some("a"), 21)]))
+        .await;
     wire.quiet("CANCEL must stop further frames for its correlation")
         .await;
     assert_eq!(wire.serve.samples.metrics()["usageWatchers"], 0);
@@ -405,7 +434,7 @@ async fn usage_watch_overflow_keeps_newest_and_prioritizes_usage_get() {
         for used in 0..40 {
             wire.serve
                 .samples
-                .observe(vec![entry(Some("a"), used)])
+                .observe(taken(vec![entry(Some("a"), used)]))
                 .await;
         }
     })
@@ -524,7 +553,7 @@ async fn usage_watch_stalled_transport_does_not_stall_serving() {
     for used in 0..200 {
         wire.serve
             .samples
-            .observe(vec![entry(Some("a"), used)])
+            .observe(taken(vec![entry(Some("a"), used)]))
             .await;
         tokio::task::yield_now().await;
     }
@@ -662,7 +691,7 @@ async fn usage_observe_requires_attested_writer_and_changes_get_samples_and_watc
     let mut wire = Wire::with_registry(false, 64 * 1024, registry.clone()).await;
     wire.serve
         .samples
-        .observe(registry.get_usage(None).await)
+        .observe(registry.usage_snapshot(None).await)
         .await;
     for (epoch, principal) in [
         (1, Value::Null),

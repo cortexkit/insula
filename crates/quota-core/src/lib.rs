@@ -532,6 +532,11 @@ pub struct UsageSnapshot {
     /// When insula uses each provider's saved resets by itself. `None` for a
     /// registry without settings.
     pub saved_reset_use: Option<[(&'static str, saved_resets::SavedResetUse); 2]>,
+    /// Which of a registry's snapshots this is, counted while the slot store
+    /// was locked: of two, the higher one saw the later state. Whoever receives
+    /// snapshots from several tasks can get them out of order and drops the
+    /// lower one. Not on the wire.
+    pub number: u64,
 }
 
 impl UsageSnapshot {
@@ -606,6 +611,8 @@ pub struct Registry {
     live_config: Option<config::LiveQuotaConfig>,
     /// Decides and sends insula's own uses of saved resets.
     saved_resets: saved_resets::desk::Desk,
+    /// The last [`UsageSnapshot::number`] given out.
+    snapshots_taken: std::sync::atomic::AtomicU64,
 }
 
 impl Registry {
@@ -664,6 +671,7 @@ impl Registry {
             vault_handle_loader: None,
             live_config: None,
             saved_resets: saved_resets::desk::Desk::new(scheduler_now()),
+            snapshots_taken: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1212,7 +1220,7 @@ impl Registry {
     /// than no claim at all: it authorises a consumer to delete accounts the
     /// array does not support.
     pub async fn usage_snapshot(&self, provider_filter: Option<&str>) -> UsageSnapshot {
-        let (mut snapshot, enumerated_ok) = {
+        let (mut snapshot, enumerated_ok, number) = {
             let store = self
                 .store
                 .lock()
@@ -1222,7 +1230,12 @@ impl Registry {
                 .iter()
                 .map(|provider| store.enumeration_succeeded(provider.name.as_str()))
                 .collect();
-            (store.snapshot(), enumerated_ok)
+            // Under the lock, so the numbers follow the states they were taken of.
+            let number = self
+                .snapshots_taken
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            (store.snapshot(), enumerated_ok, number)
         };
         // Once `codex.saved_resets` is set, the published figure is OpenAI's own.
         // Checked here too, because a poll from before the setting may still
@@ -1671,6 +1684,7 @@ impl Registry {
             saved_reset_use: self.live_config.as_ref().map(|config| {
                 saved_resets::PROVIDERS.map(|provider| (provider, config.saved_reset_use(provider)))
             }),
+            number,
         }
     }
 
@@ -2304,13 +2318,13 @@ impl Registry {
     /// must only enqueue local work: provider progress must not depend on a bus.
     pub async fn refresh_loop_observed<F, Fut>(&self, cancel: CancellationToken, observe: F)
     where
-        F: Fn(Vec<ProviderUsage>) -> Fut,
+        F: Fn(UsageSnapshot) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let turns = async {
             loop {
                 self.refresh_tick(&cancel).await;
-                observe(self.get_usage(None).await).await;
+                observe(self.usage_snapshot(None).await).await;
                 if cancel.is_cancelled() {
                     return;
                 }
