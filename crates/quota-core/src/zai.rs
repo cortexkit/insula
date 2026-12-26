@@ -143,7 +143,7 @@ fn extra_windows(mut limits: Vec<ValidLimit>) -> Option<Vec<ExtraWindow>> {
             window: Some(limit.into_window()),
         });
     }
-    extras.sort_by(|a, b| a.id.cmp(&b.id));
+    extras.sort_by_key(|extra| extra.id.clone());
     (!extras.is_empty()).then_some(extras)
 }
 
