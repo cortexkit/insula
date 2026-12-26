@@ -41,6 +41,7 @@ struct Account {
 struct Stand {
     provider: &'static str,
     accounts: Mutex<Vec<(&'static str, Account)>>,
+    listing_fails: AtomicBool,
     journal: Arc<ResetCoordinator>,
     reply: Mutex<Reply>,
     /// Every request as sent: its id and the reset it named.
@@ -63,6 +64,9 @@ impl UsageProvider for Shared {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        if self.0.listing_fails.load(Ordering::SeqCst) {
+            return Err(HandlesError::new("the list can't be read"));
+        }
         let accounts = lock(&self.0.accounts);
         let ids = accounts.iter().map(|(id, _)| *id);
         Ok(ids
@@ -229,6 +233,7 @@ impl Fixture {
         let stand = Arc::new(Stand {
             provider,
             accounts: Mutex::new(accounts.to_vec()),
+            listing_fails: AtomicBool::default(),
             journal: Arc::new(ResetCoordinator::new(RedemptionJournal::new(file.clone())).unwrap()),
             reply: Mutex::new(Reply::Outcome(ConsumeOutcome::Reset)),
             sent: Mutex::default(),
@@ -1370,6 +1375,36 @@ async fn the_refresher_applies_the_rule_after_its_turns() {
     let refresher = tokio::spawn(async move { registry.refresh_loop(stop).await });
     tokio::time::sleep(Duration::from_secs(200)).await;
     assert_eq!(fixture.resets_sent(), ["soon"]);
+    cancel.cancel();
+    refresher.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_sign_ins_poll_is_forgotten_but_not_after_a_failed_listing() {
+    let accounts = [(A, with_room()), (B, with_room())];
+    let fixture = Fixture::new("claude", "by_hand", &accounts).await;
+    let (registry, cancel) = (Arc::clone(&fixture.registry), CancellationToken::new());
+    let stop = cancel.clone();
+    let refresher = tokio::spawn(async move { registry.refresh_loop(stop).await });
+    let polled = || {
+        let polls = lock(&fixture.registry.saved_resets.polls);
+        let mut ids: Vec<String> = polls
+            .keys()
+            .map(|key| key.handle.stable_id().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let listing_fails = &fixture.stand.listing_fails;
+    listing_fails.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!(polled(), [A, B]);
+
+    lock(&fixture.stand.accounts).retain(|(id, _)| *id == A);
+    listing_fails.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!(polled(), [A]);
     cancel.cancel();
     refresher.await.unwrap();
 }

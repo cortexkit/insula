@@ -775,10 +775,22 @@ impl Registry {
     pub(crate) async fn use_saved_resets_by_rule(&self) {
         loop {
             self.saved_resets.turn_ended.notified().await;
+            self.forget_removed_sign_ins();
             for provider in PROVIDERS {
                 self.apply_saved_reset_rule(provider).await;
             }
         }
+    }
+
+    /// Drop the polls of sign-ins that are gone. A sign-in leaves the store only
+    /// when a listing succeeded without it, so a failed listing drops nothing.
+    fn forget_removed_sign_ins(&self) {
+        let store = lock(&self.store);
+        lock(&self.saved_resets.polls).retain(|key, poll| {
+            store
+                .get(key)
+                .is_some_and(|slot| slot.incarnation == poll.incarnation)
+        });
     }
 
     /// Insula's own uses of `provider`'s saved resets: first finish a request
