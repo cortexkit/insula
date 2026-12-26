@@ -3396,7 +3396,8 @@ A provider named there has had its **whole entry set** published in the same
 response, so a consumer may remove identities not present. A provider is named only
 when all of these hold:
 
-- its latest inventory and handle enumeration succeeded;
+- its latest handle enumeration succeeded. A vault that stops answering later
+  doesn't end the claim: the last list it gave still holds;
 - each lane has a verdict and either a verified account or a `credentialRef`
   from a family that doesn't name accounts;
 - nothing was withheld or still pending. Multiple credentials for one account
@@ -3420,14 +3421,15 @@ only that it has no vault module, for a minute since the start. Any other answer
 ends it at once. If that answer came from a vault, even a refusal, it doesn't
 return before insula's next start; after a silence the minute starts again.
 
-- **The survivor set is every labelled entry, including degraded ones.**
-  Usability decides which windows you store, never which accounts you keep.
+- **The survivor set is every entry that says whose or which it is** (an
+  `account`, or a `credentialRef` without one), including degraded ones.
+  Usability decides which windows you store, never which entries you keep.
 - **Only a consumer performing a destructive action should read it.** A
   display-only consumer that gated on it would hide live data. A consumer that
   cannot see the key has no deletion authority, which is safe.
-- **Providers that expose no account identity are never named.** They publish
-  one unlabelled entry and never enter an account-keyed store. Expect them to
-  be most providers.
+- **An entry with neither `account` nor `credentialRef` rules the claim out.**
+  Such a provider reads a sign-in outside the vault and never enters a store
+  that is keyed by account. Expect that to be most providers.
 - Health cannot substitute: its counts are per provider and a provider with one
   healthy and one withheld account reads as serving.
 

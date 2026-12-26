@@ -1443,7 +1443,6 @@ impl Registry {
             let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
                 !listing.no_vault_here()
                     && (listing.handle_state() != vault_handles::VaultHandleState::Answered
-                        || listing.enumeration_failure().is_some()
                         || listing.listing_generation() != store.vault_listing_generation)
             });
             let enumerated_ok: Vec<bool> = self

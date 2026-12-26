@@ -208,7 +208,7 @@ async fn every_failed_key_has_its_own_verdict_and_does_not_hide_a_working_key() 
 }
 
 #[tokio::test]
-async fn completeness_needs_a_successful_listing_and_a_verdict_for_each_key() {
+async fn completeness_needs_a_listing_and_a_verdict_for_each_key() {
     let (registry, loader, _) = fixture("deepseek");
     loader.install_snapshot(listing(&[(FIRST, 1)]), Instant::now());
     tick(&registry).await;
@@ -233,7 +233,17 @@ async fn completeness_needs_a_successful_listing_and_a_verdict_for_each_key() {
         usage_by_key(&failed),
         [(FIRST, Some(10.0)), (SECOND, Some(70.0))]
     );
-    assert!(complete_set(&failed).is_empty());
+    assert_eq!(
+        complete_set(&failed),
+        ["deepseek"],
+        "the vault's last good list still holds"
+    );
+
+    let (registry, loader, _) = fixture("deepseek");
+    loader.await_first_answer();
+    tick(&registry).await;
+    let unanswered = registry.usage_snapshot(None).await;
+    assert!(complete_set(&unanswered).is_empty());
 
     let (registry, loader, fixture) = self::fixture("deepseek");
     let mut ended = listing(&[(SECOND, 1)]);

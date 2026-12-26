@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_routes_one_bare_or_suffixed_morse_key() {
+    fn default_registry_routes_bare_and_suffixed_morse_keys() {
         let registry = Registry::with_defaults(crate::config::QuotaConfig::default(), None);
         assert!(registry.provider_names().contains(&"morse"));
         let (source, _) = MockSource::serving(&[]);
@@ -484,7 +484,7 @@ mod tests {
         loader.install_rows_for_test(&[("apikey:morse", "apikey"), (ID, "apikey")]);
         assert_eq!(
             provider.handles().unwrap(),
-            vec![CredentialHandle::implicit()]
+            ["apikey:morse", ID].map(|id| CredentialHandle::scoped(id, "apikey"))
         );
     }
 }

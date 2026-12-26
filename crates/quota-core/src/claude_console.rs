@@ -916,20 +916,14 @@ mod tests {
     }
 
     #[test]
-    fn no_deposit_has_no_lane_and_other_cookie_families_still_refuse_two() {
+    fn no_deposit_has_no_lane_and_each_session_has_its_own() {
         let loader = Arc::new(VaultHandleLoader::default());
         let provider = provider(ORGANIZATIONS_URL.to_string(), Arc::clone(&loader));
         assert!(provider.handles().unwrap().is_empty());
         loader.install_rows_for_test(&[
             ("cookie:platform.claude.com:first", "browser-session"),
             ("cookie:platform.claude.com:second", "browser-session"),
-            ("cookie:ampcode.com:first", "browser-session"),
-            ("cookie:ampcode.com:second", "browser-session"),
         ]);
         assert_eq!(provider.handles().unwrap().len(), 2);
-        assert!(
-            loader.amp_handles().unwrap().is_empty(),
-            "identity-less cookie families must still refuse two deposits"
-        );
     }
 }

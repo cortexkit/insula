@@ -540,7 +540,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_scoped_vault_key_routes_without_guessing_an_account() {
+    async fn scoped_vault_keys_route_without_guessing_an_account() {
         let registry = Registry::with_defaults(crate::config::QuotaConfig::default(), None);
         assert!(registry.provider_names().contains(&"venice"));
         let (source, _) = MockSource::serving(&[]);
@@ -564,10 +564,9 @@ mod tests {
             );
         }
         loader.install_rows_for_test(&[("apikey:venice", "apikey"), (ID, "apikey")]);
-        assert!(loader.venice_handles().unwrap().is_empty());
         assert_eq!(
             provider.handles().unwrap(),
-            vec![CredentialHandle::implicit()]
+            ["apikey:venice", ID].map(|id| CredentialHandle::scoped(id, "apikey"))
         );
         let attempt = provider.fetch_handle(&CredentialHandle::implicit()).await;
         assert_eq!(

@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_registry_routes_one_bare_or_suffixed_key_only() {
+    fn the_default_registry_routes_bare_and_suffixed_keys_only() {
         let registry = Registry::with_defaults(crate::config::QuotaConfig::default(), None);
         assert!(registry.provider_names().contains(&"trustedrouter"));
         let (source, _) = MockSource::serving(&[]);
@@ -433,6 +433,9 @@ mod tests {
             );
         }
         loader.install_rows_for_test(&[("apikey:trustedrouter", "apikey"), (ID, "apikey")]);
-        assert!(loader.trustedrouter_handles().unwrap().is_empty());
+        assert_eq!(
+            provider.handles().unwrap(),
+            ["apikey:trustedrouter", ID].map(|id| CredentialHandle::scoped(id, "apikey"))
+        );
     }
 }

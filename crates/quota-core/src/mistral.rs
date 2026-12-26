@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_routes_one_mistral_key_and_no_cookie() {
+    fn default_registry_routes_every_mistral_key_and_no_cookie() {
         // CodexBar's routing tests separate the API key from the browser account:
         // https://github.com/steipete/CodexBar/blob/v0.87.0/Tests/CodexBarTests/MistralAPIRoutingTests.swift
         let registry = Registry::with_defaults(crate::config::QuotaConfig::default(), None);
@@ -469,7 +469,7 @@ mod tests {
         loader.install_rows_for_test(&[("apikey:mistral", "apikey"), (ID, "apikey")]);
         assert_eq!(
             provider.handles().unwrap(),
-            vec![CredentialHandle::implicit()]
+            ["apikey:mistral", ID].map(|id| CredentialHandle::scoped(id, "apikey"))
         );
     }
 }

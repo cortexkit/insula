@@ -670,7 +670,7 @@ fn every_message_that_asks_for_a_step_is_short_enough_to_be_read_whole() {
     assert!(too_long.is_empty(), "{too_long:#?}");
     assert!(asking > 20, "only {asking} messages were found");
     // Their own tests measure these with real values.
-    let measured = ["doubao.rs", "vault_handles.rs", "vercel_budget.rs"];
+    let measured = ["doubao.rs", "vercel_budget.rs"];
     assert_eq!(filled_in, HashSet::from(measured.map(str::to_string)));
 }
 
