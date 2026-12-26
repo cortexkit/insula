@@ -1008,8 +1008,7 @@ impl Registry {
     }
 
     /// Provider names registered, for discovery and observability.
-    #[cfg(test)]
-    fn provider_names(&self) -> Vec<&str> {
+    pub fn provider_names(&self) -> Vec<&str> {
         self.providers
             .iter()
             .map(|provider| provider.name.as_str())

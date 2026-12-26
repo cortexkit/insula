@@ -148,6 +148,12 @@ fn providers_for_id<'a>(credential_id: &str, families: &'a [(&str, &str)]) -> Ve
         .collect()
 }
 
+fn is_enrichment(family: &str) -> bool {
+    quota_core::vault_handles::ENRICHMENT_FAMILIES
+        .iter()
+        .any(|(enrichment, _)| *enrichment == family)
+}
+
 fn find_module_metrics<'a>(value: &'a Value, module_id: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
@@ -285,11 +291,15 @@ fn evaluate(
         })
         .collect();
     let mut identityless_families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    // Families of which the module accepts several deposits: it learns whose each
+    // one is, keeps them apart itself, or publishes no row for them.
     for (prefix, _) in families {
         if (prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
+            && !is_enrichment(prefix)
             && !matches!(
                 *prefix,
-                "apikey:openai-session"
+                "cookie:platform.claude.com"
+                    | "apikey:openai-session"
                     | "apikey:xiaomi-token-plan-cn"
                     | "apikey:xiaomi-token-plan-sgp"
                     | "cookie:xiaomimimo.com"
@@ -319,19 +329,21 @@ fn evaluate(
     let mut routed = 0;
 
     for credential_id in &installed.credential_ids {
+        // Read by a provider without being a lane of its own, even when the family
+        // is also routed, so it has no slot and is still consumed, not dark.
+        if let Some((_, reader)) =
+            quota_core::vault_handles::ENRICHMENT_FAMILIES
+                .iter()
+                .find(|(family, _)| {
+                    quota_core::vault_handles::handle_id_names_family(credential_id, family)
+                })
+        {
+            enrichment.push((credential_id.clone(), *reader));
+            continue;
+        }
         let providers = providers_for_id(credential_id, families);
         if providers.is_empty() {
-            // Read by a provider without being a lane of its own, so it routes to
-            // no slot and is still consumed, not dark.
-            if let Some((_, reader)) =
-                quota_core::vault_handles::ENRICHMENT_FAMILIES
-                    .iter()
-                    .find(|(family, _)| {
-                        quota_core::vault_handles::handle_id_names_family(credential_id, family)
-                    })
-            {
-                enrichment.push((credential_id.clone(), *reader));
-            } else if let Some((_, reason)) = unsupported
+            if let Some((_, reason)) = unsupported
                 .iter()
                 .find(|(unsupported_id, _)| credential_id == unsupported_id)
             {
@@ -1084,6 +1096,87 @@ mod tests {
             .lines
             .join("\n")
             .contains("multiple identity-less credential rows are refused"));
+    }
+
+    /// Each Claude Console login names its own organization, so several are
+    /// several rows. One that publishes no row is still a finding.
+    #[test]
+    fn several_console_logins_are_several_rows() {
+        let check = |entries: Vec<ProviderUsage>| {
+            evaluate(
+                granted(&[
+                    "cookie:platform.claude.com:first",
+                    "cookie:platform.claude.com:second",
+                ]),
+                usage(entries),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            )
+        };
+        let row = || healthy("claude-console", "vault");
+        let report = check(vec![row(), row()]);
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        let one_missing = check(vec![row()]);
+        assert_eq!(one_missing.exit_code, 1, "{one_missing:?}");
+    }
+
+    /// Browser sessions of claude.ai only add extras to the row of an OAuth login.
+    #[test]
+    fn claude_web_sessions_expect_no_row_of_their_own() {
+        let report = evaluate(
+            granted(&[
+                "oauth:anthropic",
+                "cookie:claude.ai:first",
+                "cookie:claude.ai:second",
+            ]),
+            usage(vec![healthy("claude", "vault")]),
+            quota_core::vault_handles::CREDENTIAL_FAMILIES,
+            DUAL_LANE,
+            ENUMERATED_UNSUPPORTED,
+        );
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(report.counts.unwrap().routed, 1);
+    }
+
+    /// The checker keeps its own list of the families that allow several
+    /// deposits. It must be the module's.
+    #[test]
+    fn several_deposits_are_refused_exactly_where_the_module_refuses_them() {
+        use quota_core::credential_source::{ScopedRowState, ScopedSnapshot};
+        for (family, provider) in quota_core::vault_handles::CREDENTIAL_FAMILIES {
+            let ids = [format!("{family}:first"), format!("{family}:second")];
+            let row = |id: &String| ScopedRowState {
+                credential_id: id.clone(),
+                credential_type: "synthetic".into(),
+                record_version: 1,
+                state: "active".into(),
+                account_id: None,
+                person_id: None,
+            };
+            let loader = quota_core::vault_handles::VaultHandleLoader::default();
+            let listing = ScopedSnapshot {
+                grants: 1,
+                rows: ids.iter().map(row).collect(),
+            };
+            loader.install_snapshot(listing, std::time::Instant::now());
+            let module_refuses = loader
+                .warning()
+                .is_some_and(|warning| warning.contains("multiple identity-less credentials"));
+
+            let report = evaluate(
+                granted(&[ids[0].as_str(), ids[1].as_str()]),
+                usage(vec![healthy(provider, "vault"), healthy(provider, "vault")]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            );
+            let checker_refuses = report
+                .lines
+                .iter()
+                .any(|line| line.contains("multiple identity-less credential rows are refused"));
+            assert_eq!(checker_refuses, module_refuses, "{family}: {report:?}");
+        }
     }
 
     /// A granted MiniMax key routes to minimax and a serving vault row for it
