@@ -119,13 +119,57 @@ fn unreadable_settings_are_reported_by_stage() {
 
     for text in [
         "{ /* settings */ \"codex\": {\"auto_use_resets\": 0,}, }",
-        // Valid JSONC with invalid settings is the daemon's finding to report.
-        "{\"codex\": {\"auto_use_resets\": \"0\"}}",
-        // The same key in two objects, and every kind of value.
-        r#"{"codex": {"a": 1}, "claude": {"a": [-1, 0.5, true, null, "x", {}]}}"#,
+        // The same key in two sections.
+        r#"{"codex": {"saved_resets": "by_hand"}, "claude": {"saved_resets": "by_hand"}}"#,
     ] {
         fs::write(&path, text).unwrap();
         assert!(homes.check().findings().is_empty());
+    }
+}
+
+/// The daemon refuses such a file and goes on with the settings that it approved
+/// before. The finding says which setting it is, and never what the file has there.
+#[test]
+fn a_setting_that_the_daemon_refuses_is_named() {
+    let homes = Homes::new();
+    let path = homes.config_path("insula.jsonc");
+    for (text, code, setting) in [
+        (
+            r#"{"codex": {"saved_resets": "private-word"}}"#,
+            "value_not_allowed",
+            Some("codex.saved_resets"),
+        ),
+        (
+            r#"{"codex": {"auto_use_resets": "0"}}"#,
+            "value_not_allowed",
+            Some("codex.auto_use_resets"),
+        ),
+        (
+            r#"{"codex": {"private-word": "by_hand"}}"#,
+            "unknown_setting",
+            Some("codex"),
+        ),
+        (r#"{"private-word": 1}"#, "unknown_setting", None),
+        (r#"["private-word"]"#, "value_not_allowed", None),
+    ] {
+        fs::write(&path, text).unwrap();
+        let output = homes.check();
+        let finding = assert_finding(&output, "settings.refused", Severity::Error);
+        assert_path(finding, &path);
+        let evidence = |name: &str| {
+            let item = finding.evidence().iter().find(|item| item.name() == name);
+            item.map(|item| item.value().clone())
+        };
+        let expected = |code: &str| EvidenceValue::Code(code.into());
+        assert_eq!(evidence("code"), Some(expected(code)), "{text}");
+        assert_eq!(evidence("setting"), setting.map(expected), "{text}");
+        assert!(
+            finding
+                .summary()
+                .contains(setting.unwrap_or("settings file")),
+            "{text}"
+        );
+        assert!(!finding.summary().contains("private-word"), "{text}");
     }
 }
 

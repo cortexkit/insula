@@ -13,8 +13,12 @@ use cortexkit_doctor::{
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
 
-use crate::{quota_config_path_from, settings_file, DEFAULT_MODULE_ID};
+use crate::{
+    managed_settings::{refused_setting, RefusedSetting},
+    quota_config_path_from, settings_file, DEFAULT_MODULE_ID,
+};
 
 // Insula writes no module-local logs today. The daemon captures its stderr at
 // run/logs/insula.stderr.log, outside the module data directory where reports
@@ -58,32 +62,102 @@ fn check(_mode: Mode) -> Result<Vec<Finding>, CheckError> {
     Ok(findings)
 }
 
-/// Why the settings file can't be used, as a code. The running module asks the
-/// same question before it uses a saved reset, so what this finding says about
-/// resets holds. A missing file is in order.
-pub(super) fn settings_problem(path: &Path) -> Option<&'static str> {
-    match read_config(path) {
-        Ok(None) => None,
-        Err(_) => Some("unreadable"),
-        Ok(Some(text)) if is_jsonc(&text) => None,
-        Ok(Some(_)) => Some("not_jsonc"),
+/// Why a settings file can't be used.
+pub(super) enum SettingsProblem {
+    Unreadable,
+    NotJsonc,
+    Refused(RefusedSetting),
+}
+
+impl SettingsProblem {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotJsonc => "not_jsonc",
+            Self::Refused(RefusedSetting::Value(_)) => "value_not_allowed",
+            Self::Refused(RefusedSetting::Unknown(_)) => "unknown_setting",
+        }
+    }
+
+    /// The setting, or the section of the unknown one, unless it's the whole file.
+    fn place(&self) -> Option<&str> {
+        match self {
+            Self::Refused(RefusedSetting::Value(place) | RefusedSetting::Unknown(place)) => {
+                Some(place.as_str()).filter(|place| !place.is_empty())
+            }
+            Self::Unreadable | Self::NotJsonc => None,
+        }
+    }
+
+    /// What follows on "the settings file".
+    pub(super) fn what(&self) -> String {
+        let what = match self {
+            Self::Unreadable => "can't be read",
+            Self::NotJsonc => "isn't valid JSONC",
+            Self::Refused(RefusedSetting::Value(_)) => "has a value that isn't allowed",
+            Self::Refused(RefusedSetting::Unknown(_)) => {
+                "has a setting that Usage Limits doesn't know"
+            }
+        };
+        match self.place() {
+            Some(place) => format!("{what}, in {place}"),
+            None => what.to_owned(),
+        }
+    }
+
+    /// The finding's sentence. The doctor library accepts at most 200 characters.
+    fn summary(&self) -> String {
+        const UNTIL: &str = "so automatic saved resets stay off until it's fixed.";
+        let refused = match (self, self.place()) {
+            (Self::Unreadable | Self::NotJsonc, _) => {
+                return format!(
+                    "Usage Limits can't read its settings file, {UNTIL} Correct the file shown, \
+                     or set the values again in Settings in Alfonso Desktop."
+                )
+            }
+            (Self::Refused(RefusedSetting::Value(_)), Some(place)) => {
+                format!("{place} has a value that isn't allowed in Usage Limits' settings file")
+            }
+            (Self::Refused(RefusedSetting::Unknown(_)), Some(place)) => {
+                format!("Usage Limits' settings file has an unknown setting in {place}")
+            }
+            (Self::Refused(_), None) => format!("Usage Limits' settings file {}", self.what()),
+        };
+        format!("{refused}, {UNTIL} Correct the file shown.")
+    }
+}
+
+/// Why the settings file can't be used. The running module asks the same question
+/// before it uses a saved reset, so what the finding says about resets holds. A
+/// missing file is in order.
+pub(super) fn settings_problem(path: &Path) -> Option<SettingsProblem> {
+    let text = match read_config(path) {
+        Ok(None) => return None,
+        Err(_) => return Some(SettingsProblem::Unreadable),
+        Ok(Some(text)) => text,
+    };
+    match parse_jsonc(&text) {
+        None => Some(SettingsProblem::NotJsonc),
+        Some(document) => refused_setting(document).map(SettingsProblem::Refused),
     }
 }
 
 fn check_settings(path: &Path) -> Result<Option<Finding>, DecodeError> {
-    let Some(code) = settings_problem(path) else {
+    let Some(problem) = settings_problem(path) else {
         return Ok(None);
     };
-    finding(
-        "settings.unreadable",
-        Severity::Error,
-        "Usage Limits can't read its settings file, so automatic saved resets stay off until it's fixed. Correct the file shown, or set the values again in Settings in Alfonso Desktop.",
-        vec![
-            config_path(path)?,
-            Evidence::new("code", EvidenceValue::Code(code.into()))?,
-        ],
-    )
-    .map(Some)
+    let id = match &problem {
+        SettingsProblem::Unreadable | SettingsProblem::NotJsonc => "settings.unreadable",
+        SettingsProblem::Refused(_) => "settings.refused",
+    };
+    let mut evidence = vec![
+        config_path(path)?,
+        Evidence::new("code", EvidenceValue::Code(problem.code().into()))?,
+    ];
+    if let Some(place) = problem.place() {
+        evidence.push(Evidence::new("setting", EvidenceValue::Code(place.into()))?);
+    }
+    finding(id, Severity::Error, &problem.summary(), evidence).map(Some)
 }
 
 fn check_legacy(path: &Path) -> Result<Option<Finding>, DecodeError> {
@@ -134,10 +208,10 @@ fn config_path(path: &Path) -> Result<Evidence, DecodeError> {
     )
 }
 
-fn is_jsonc(text: &str) -> bool {
-    // Schema problems are reported by the daemon; diagnose syntax only here.
-    subc_jsonc::jsonc_to_json(text)
-        .is_ok_and(|json| serde_json::from_str::<UniqueKeys>(&json).is_ok())
+fn parse_jsonc(text: &str) -> Option<Value> {
+    let json = subc_jsonc::jsonc_to_json(text).ok()?;
+    serde_json::from_str::<UniqueKeys>(&json).ok()?;
+    serde_json::from_str(&json).ok()
 }
 
 /// Any JSON in which no key stands twice in one object.

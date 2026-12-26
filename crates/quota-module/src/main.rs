@@ -361,12 +361,11 @@ async fn start_quota_settings(
     }
 }
 
-/// Whether the file that the daemon takes the settings from can be read.
+/// Whether the daemon can use the file that it takes the settings from.
 fn user_file_check(file: PathBuf) -> UserFileCheck {
     Arc::new(move || match doctor::settings_problem(&file) {
         None => Ok(()),
-        Some("not_jsonc") => Err("the settings file isn't valid JSONC".to_owned()),
-        Some(_) => Err("the settings file can't be read".to_owned()),
+        Some(problem) => Err(format!("the settings file {}", problem.what())),
     })
 }
 
@@ -1107,12 +1106,11 @@ fn health_report(
         )
     } else if snapshot.vault_silent {
         Some("The Credential Vault doesn't answer, so limits are missing.".to_string())
-    } else if live_config.is_some_and(|live| live.status().held_back_by_user_file) {
-        Some(
-            "The settings file can't be read, so no saved reset is used by itself. \
-             `ck doctor` names the file."
-                .to_string(),
-        )
+    } else if let Some(problem) = live_config.and_then(|live| live.status().held_back_by_user_file)
+    {
+        Some(format!(
+            "No saved reset is used by itself, because {problem}. `ck doctor` names the file."
+        ))
     } else if !snapshot.degraded.is_empty() || snapshot.serving() < snapshot.providers_total {
         // Serving first, then the number an operator should act on, then the
         // ones that are merely not set up here. Leading with degraded made the
@@ -4221,11 +4219,28 @@ mod tests {
         std::fs::write(&path, r#"{"codex": {"auto_use_resets": 0"#).unwrap();
         live.check_user_file();
         let (detail, config) = health();
-        assert!(detail.unwrap().contains("no saved reset is used by itself"));
+        assert_eq!(
+            detail.as_deref(),
+            Some(
+                "No saved reset is used by itself, because the settings file isn't valid JSONC. \
+                 `ck doctor` names the file."
+            )
+        );
         assert_eq!(config["codexResetsArmed"], false);
         assert_eq!(config["codexAutoUseResetsSecs"], 0);
         assert_eq!(config["lastError"], "the settings file isn't valid JSONC");
         assert_eq!(live.muse().team_id.as_deref(), Some("team"));
+
+        // The daemon refuses the value and goes on with the approved ones.
+        std::fs::write(&path, r#"{"codex": {"saved_resets": "off"}}"#).unwrap();
+        live.check_user_file();
+        let (detail, config) = health();
+        let detail = detail.unwrap();
+        assert!(
+            detail.contains("a value that isn't allowed, in codex.saved_resets"),
+            "{detail}"
+        );
+        assert_eq!(config["codexResetsArmed"], false);
 
         std::fs::write(&path, "{ // any valid file\n}").unwrap();
         live.check_user_file();

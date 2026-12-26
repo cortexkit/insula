@@ -67,7 +67,7 @@ Not every sign-in in the vault is read. The [list of ids](https://github.com/cor
 
 ## Settings
 
-Change them on the **Usage Limits** page in Settings in Alfonso Desktop. The ones marked "only in the settings file" are in `~/.config/cortexkit/insula.jsonc` (on Windows, `%APPDATA%\cortexkit\insula.jsonc`). A change applies at once, without a restart. If the settings or their file can't be read, automatic resets are off.
+Change them on the **Usage Limits** page in Settings in Alfonso Desktop. The ones marked "only in the settings file" are in `~/.config/cortexkit/insula.jsonc` (on Windows, `%APPDATA%\cortexkit\insula.jsonc`). A change applies at once, without a restart. If the settings can't be read, or their file has a mistake, automatic resets are off.
 
 ### `/codex/saved_resets`
 
@@ -134,9 +134,10 @@ To look at the module itself, use `ck health insula` and `ck module logs insula`
 
 ## Troubleshooting
 
-`ck doctor` has two checks for Usage Limits:
+`ck doctor` has three checks for Usage Limits:
 
 - **It can't read its settings file.** Automatic resets stay off until the file is correct. Correct the file it names, or set the values again in Settings.
+- **Its settings file has a value that isn't allowed, or an unknown setting.** The file isn't used, and automatic resets stay off until it's correct. The finding names the setting.
 - **An old settings file, `ck-quota.jsonc`, is still there.** It isn't read any more. You can delete it once its values are in Settings.
 
 Common problems:
