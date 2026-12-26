@@ -98,6 +98,11 @@ fn unreadable_settings_are_reported_by_stage() {
     for (bytes, stage) in [
         (&b"\xff"[..], "unreadable"),
         (&b"{ \"codex\": }"[..], "not_jsonc"),
+        // The daemon refuses a repeated key, also when the last one is "off".
+        (
+            &br#"{"codex": {"auto_use_resets": 60, "auto_use_resets": 0}}"#[..],
+            "not_jsonc",
+        ),
     ] {
         fs::write(&path, bytes).unwrap();
         let output = homes.check();
@@ -116,6 +121,8 @@ fn unreadable_settings_are_reported_by_stage() {
         "{ /* settings */ \"codex\": {\"auto_use_resets\": 0,}, }",
         // Valid JSONC with invalid settings is the daemon's finding to report.
         "{\"codex\": {\"auto_use_resets\": \"0\"}}",
+        // The same key in two objects, and every kind of value.
+        r#"{"codex": {"a": 1}, "claude": {"a": [-1, 0.5, true, null, "x", {}]}}"#,
     ] {
         fs::write(&path, text).unwrap();
         assert!(homes.check().findings().is_empty());

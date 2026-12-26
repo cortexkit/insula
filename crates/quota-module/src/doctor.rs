@@ -12,7 +12,7 @@ use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use serde_json::Value;
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 
 use crate::{quota_config_path_from, settings_file, DEFAULT_MODULE_ID};
 
@@ -136,7 +136,69 @@ fn config_path(path: &Path) -> Result<Evidence, DecodeError> {
 
 fn is_jsonc(text: &str) -> bool {
     // Schema problems are reported by the daemon; diagnose syntax only here.
-    subc_jsonc::jsonc_to_json(text).is_ok_and(|json| serde_json::from_str::<Value>(&json).is_ok())
+    subc_jsonc::jsonc_to_json(text)
+        .is_ok_and(|json| serde_json::from_str::<UniqueKeys>(&json).is_ok())
+}
+
+/// Any JSON in which no key stands twice in one object.
+///
+/// The daemon refuses a file with a repeated key and goes on with the settings
+/// that it approved before. Somebody who adds a second line to switch automatic
+/// resets off, and leaves the first one, must not end up with them on.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON without repeated keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(A::Error::custom("a key stands twice"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
 }
 
 fn read_config(path: &Path) -> io::Result<Option<String>> {
