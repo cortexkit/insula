@@ -62,6 +62,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("apikey:siliconflow-cn", "siliconflow-cn"),
     ("cookie:cloud.siliconflow.cn", "siliconflow-cn"),
     ("apikey:synthetic", "synthetic"),
+    ("apikey:neuralwatt", "neuralwatt"),
     ("apikey:openrouter", "openrouter"),
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
@@ -286,6 +287,7 @@ enum ProviderKind {
     SiliconFlow,
     SiliconFlowCn,
     Synthetic,
+    NeuralWatt,
     OpenRouter,
     OpenAIPlatform,
     MiniMax,
@@ -820,6 +822,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Synthetic)
     }
 
+    pub fn neuralwatt_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::NeuralWatt)
+    }
+
     pub fn openai_platform_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::OpenAIPlatform)
     }
@@ -992,6 +998,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "siliconflow" => Some(ProviderKind::SiliconFlow),
         "siliconflow-cn" => Some(ProviderKind::SiliconFlowCn),
         "synthetic" => Some(ProviderKind::Synthetic),
+        "neuralwatt" => Some(ProviderKind::NeuralWatt),
         "openrouter" => Some(ProviderKind::OpenRouter),
         "openai-platform" => Some(ProviderKind::OpenAIPlatform),
         "minimax" => Some(ProviderKind::MiniMax),

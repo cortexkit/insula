@@ -70,6 +70,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:siliconflow-cn` | `siliconflow-cn` (China API key, `.cn`, CNY) |
 | `cookie:cloud.siliconflow.cn` | `siliconflow-cn` (China console session, only when no China API key is present) |
 | `apikey:synthetic` | `synthetic` |
+| `apikey:neuralwatt` | `neuralwatt` (the NeuralWatt API key) |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
 | `apikey:minimax-coding-plan`, `apikey:minimax-code` | `minimax` (the older `apikey:minimax-coding-plan` takes precedence; `apikey:minimax-code` is for the International Token Plan only) |

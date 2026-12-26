@@ -1262,6 +1262,20 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_neuralwatt_key_expects_a_vault_reading() {
+        for (source, exit) in [("vault", 0), ("api", 1)] {
+            let report = evaluate(
+                granted(&["apikey:neuralwatt:fixture"]),
+                usage(vec![healthy("neuralwatt", source)]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            );
+            assert_eq!(report.exit_code, exit, "{report:?}");
+        }
+    }
+
+    #[test]
     fn trustedrouter_expects_the_key_budget_to_be_served_from_the_vault() {
         for id in ["apikey:trustedrouter", "apikey:trustedrouter:fixture"] {
             let report = evaluate(

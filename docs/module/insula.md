@@ -5,7 +5,7 @@ Usage Limits shows how much of each AI plan you have used, when each limit reset
 ## What it does
 
 - **Reads limits.** For plans such as Claude, ChatGPT, Antigravity, Cursor, Grok, Kimi or the MiniMax International Token Plan: how much of the 5-hour, weekly or monthly limit is used, and when it resets.
-- **Reads balances.** For services such as OpenRouter, DeepSeek, Vercel AI Gateway or the Claude Console: how much credit is left, and when it expires if the provider says so.
+- **Reads balances.** For services such as OpenRouter, DeepSeek, NeuralWatt, Vercel AI Gateway or the Claude Console: how much credit is left, and when it expires if the provider says so.
 - **Handles several accounts of one provider.** Each account has its own row.
 - **Counts saved resets.** ChatGPT and Claude sometimes give an account resets to use later. Usage Limits shows how many there are. It uses one when you ask for it, or by itself if you allow that in the settings.
 

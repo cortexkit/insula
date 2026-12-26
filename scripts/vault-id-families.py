@@ -239,6 +239,9 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:minimax-code:fixture", "apikey:minimax-coding-plan", "apikey:minimax")]
     [['minimax'], ['minimax'], []]
+
+    >>> claims("apikey:neuralwatt:fixture", fams)
+    ['neuralwatt']
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

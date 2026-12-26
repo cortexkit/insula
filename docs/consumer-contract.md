@@ -2660,8 +2660,9 @@ fixtures and local loopback transport, not a live Tripo account.
 
 ### 7.18 `neuralwatt`: reported prepaid USD beside kWh and key allowances
 
-`neuralwatt` reads `GET https://api.neuralwatt.com/v1/quota` once with
-`NEURALWATT_API_KEY`. Alongside the existing subscription kWh window and
+`neuralwatt` reads `GET https://api.neuralwatt.com/v1/quota` once with the
+stored `apikey:neuralwatt`. It uses `NEURALWATT_API_KEY` only when there is no
+vault deposit. A URL override applies only to the environment key. Alongside the subscription kWh window and
 key-allowance extra window, a reported `balance.credits_remaining_usd`
 publishes:
 

@@ -10660,6 +10660,7 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "oauth:xai",
         "apikey:deepseek",
         "apikey:openrouter",
+        "apikey:neuralwatt",
         "apikey:openai-session",
         "apikey:openai-session:fixture",
         "apikey:opencode-go",
