@@ -235,6 +235,16 @@ pub trait CredentialSource: Send + Sync {
         Some(self.list_scoped().await)
     }
 
+    /// The same after the computer slept: always ask for the list. A change during
+    /// the sleep may have been announced to nobody, and a connection can die then
+    /// without a sign, which only a question finds out.
+    ///
+    /// A source that watches for notices must ask through that watch, so that a
+    /// list that fails here is asked for again.
+    async fn refresh_scoped_after_sleep(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
+        Some(self.list_scoped().await)
+    }
+
     /// Wake the scheduler when the held inventory subscription receives a frame.
     async fn scoped_changed(&self) {
         std::future::pending::<()>().await;

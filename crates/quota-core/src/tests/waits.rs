@@ -101,7 +101,8 @@ async fn after_a_sleep_each_healthy_account_is_polled_once() {
     }
 }
 
-/// A vault whose watch reports no change. Only a direct question counts.
+/// A vault whose watch reports no change. Only the question after a sleep, which
+/// goes through that watch, counts.
 #[derive(Default)]
 struct QuietVault(AtomicUsize);
 
@@ -111,9 +112,9 @@ impl CredentialSource for QuietVault {
         None
     }
 
-    async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+    async fn refresh_scoped_after_sleep(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(scoped_snapshot(1, vec![]))
+        Some(Ok(scoped_snapshot(1, vec![])))
     }
 }
 

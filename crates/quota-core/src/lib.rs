@@ -1516,8 +1516,9 @@ impl Registry {
                 .as_ref()
                 .map(|loader| loader.capture_listing());
             let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
-                listing.handle_state() != vault_handles::VaultHandleState::Answered
-                    || listing.listing_generation() != store.vault_listing_generation
+                !listing.no_vault_here()
+                    && (listing.handle_state() != vault_handles::VaultHandleState::Answered
+                        || listing.listing_generation() != store.vault_listing_generation)
             });
             let enumerated_ok: Vec<bool> = self
                 .providers
@@ -2102,8 +2103,7 @@ impl Registry {
             self.vault_handle_loader.as_ref(),
         ) {
             let listing = if slept {
-                // List credentials after waking even if the vault sent no watch notice.
-                Some(source.list_scoped().await)
+                source.refresh_scoped_after_sleep().await
             } else {
                 source.refresh_scoped().await
             };
@@ -2117,7 +2117,7 @@ impl Registry {
                 // inventory here, so a loader still waiting for its first answer
                 // may let the local lanes serve.
                 Some(Err(error @ VaultGetError::Unavailable)) => {
-                    loader.mark_unavailable(format!("{error:?}"))
+                    loader.mark_unavailable(format!("{error:?}"), turn_start)
                 }
                 // A vault that has granted this module nothing. Every start of a
                 // new installation begins so, until the daemon recognises it.
@@ -2125,9 +2125,12 @@ impl Registry {
                 Some(Err(VaultGetError::Locked)) => {
                     loader.retain_after_failure(vault_handles::VAULT_LOCKED)
                 }
-                // Anything else, `module_warming` included, says nothing about
-                // what the vault holds. Keep what is installed, and keep waiting
-                // if nothing is.
+                // No answer, or a vault that isn't ready (`module_warming`).
+                Some(Err(error @ (VaultGetError::Transient | VaultGetError::Unreachable))) => {
+                    loader.retain_without_answer(format!("{error:?}"))
+                }
+                // Anything else says nothing about what the vault holds. Keep
+                // what is installed, and keep waiting if nothing is.
                 Some(Err(error)) => loader.retain_after_failure(format!("{error:?}")),
                 None => {
                     authoritative_vault_install =
@@ -2375,6 +2378,32 @@ impl Registry {
             .await;
     }
 
+    /// The vault record behind `key` as the last good listing has it.
+    fn listed_row(&self, key: &SlotKey) -> Option<credential_source::ScopedRowState> {
+        let id = key.handle.vault_credential_id()?;
+        self.vault_handle_loader.as_ref()?.listed_row(id)
+    }
+
+    /// Whether a poll that didn't say whose sign-in it met can go by the name
+    /// that `prev` was read with. `served` is the version that the vault handed
+    /// out for it, if it did. One that is newer than both the reading and the
+    /// listing can be somebody else's. Without a listed record there's nothing to
+    /// compare with, as for a local sign-in.
+    fn same_sign_in_as_read(
+        &self,
+        key: &SlotKey,
+        prev: &ProviderSlot,
+        served: Option<u64>,
+    ) -> bool {
+        self.listed_row(key).is_none_or(|row| {
+            let read = prev.observation.as_ref();
+            let known = read
+                .and_then(|read| read.record_version)
+                .max(Some(row.record_version));
+            served <= known && self.listing_shows_the_same_sign_in(key, prev)
+        })
+    }
+
     /// Whether the vault's last good listing says that the record behind `key` is
     /// still the sign-in that `prev` was read with, so that its reading may stay
     /// although this fetch couldn't confirm the account.
@@ -2385,11 +2414,7 @@ impl Registry {
     /// token. A reading that names no account claims nobody's identity, so it
     /// stays unless both versions are known and the listed one is newer.
     fn listing_shows_the_same_sign_in(&self, key: &SlotKey, prev: &ProviderSlot) -> bool {
-        let row = key.handle.vault_credential_id().and_then(|id| {
-            let loader = self.vault_handle_loader.as_ref()?;
-            loader.listed_row(id)
-        });
-        let Some(row) = row else {
+        let Some(row) = self.listed_row(key) else {
             return prev.account_id().is_none();
         };
         let read = prev.observation.as_ref();
@@ -2493,6 +2518,7 @@ impl Registry {
     ) {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
+            let listed_version = self.listed_row(&unit.key).map(|row| row.record_version);
             async move {
                 let started = moment::Moment::now();
                 let handle = unit.key.handle.clone();
@@ -2522,12 +2548,15 @@ impl Registry {
                         }
                     },
                 };
+                let vault = (vault, listed_version);
                 (unit, started, scheduler_now(), outcome, vault)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, started, completed_at, mut outcome, vault)) = fetches.next().await {
+        while let Some((unit, started, completed_at, mut outcome, (vault, listed_version))) =
+            fetches.next().await
+        {
             let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
@@ -2558,8 +2587,12 @@ impl Registry {
                     attempt.credential_resolution = provider::CredentialResolution::Verified;
                 }
             }
+            let unnamed = saved_resets::desk::Unnamed {
+                version: vault.served_version.or(listed_version),
+                same_sign_in: self.same_sign_in_as_read(&unit.key, &prev, vault.served_version),
+            };
             self.saved_resets
-                .note_poll(&unit.key, &prev, &outcome, started);
+                .note_poll(&unit.key, &prev, &outcome, started, unnamed);
             let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
             let mut next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(

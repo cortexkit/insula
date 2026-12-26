@@ -71,7 +71,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:cloud.siliconflow.cn` | `siliconflow-cn` (China console session, only when no China API key is present) |
 | `apikey:synthetic` | `synthetic` |
 | `apikey:neuralwatt` | `neuralwatt` (the NeuralWatt API key) |
-| `apikey:zai`, `apikey:zhipu-coding-plan` | `zai` (international and mainland Coding Plan keys respectively; `apikey:zai` takes precedence) |
+| `apikey:zai`, `apikey:zhipu-coding-plan` | `zai` (international and mainland Coding Plan keys respectively; `apikey:zai` takes precedence, and `Z_AI_API_KEY` with a team or an address of its own comes before both) |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
 | `apikey:minimax-coding-plan`, `apikey:minimax-code`, `apikey:minimax-code-cn` | `minimax` (in that order of precedence; `apikey:minimax-code` is for the International Token Plan and `apikey:minimax-code-cn` is for the mainland plan) |

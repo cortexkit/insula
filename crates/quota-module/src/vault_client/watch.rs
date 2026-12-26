@@ -261,6 +261,22 @@ impl InventoryWatch {
         }
     }
 
+    /// Read the list although no notice asked for it. The first question may only
+    /// find out that the connection died in the sleep, and the client then drops
+    /// it. So one that got no answer is asked once more, over a new connection.
+    pub(super) async fn refresh_after_sleep(
+        &mut self,
+        client: &VaultClient,
+    ) -> Option<Result<CompleteScopedListResult, VaultGetError>> {
+        self.dirty = true;
+        let answer = self.refresh(client).await;
+        if !matches!(answer, Some(Err(VaultGetError::Transient))) {
+            return answer;
+        }
+        self.dirty = true;
+        self.refresh(client).await
+    }
+
     pub(super) async fn refresh(
         &mut self,
         client: &VaultClient,
