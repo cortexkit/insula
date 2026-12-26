@@ -6,7 +6,7 @@
 //! the old one: nothing fails to compile, the test only stops exercising the
 //! vault.
 //!
-//! It also means the integration test cannot tell whether this value is
+//! Sharing them also means the integration test cannot tell whether this value is
 //! *correct*, only that both sides agree: change the string here and the stub
 //! registers under the new name too, so the test passes. That check has to come
 //! from outside the process, against the real daemon — `cargo run -p
