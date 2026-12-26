@@ -1,6 +1,6 @@
 # Usage Limits
 
-Usage Limits shows how much of each AI plan you have used, when each limit resets, and how much prepaid credit is left, for every account you use with CortexKit. It asks the providers in the background, so the apps, the command line and the other modules get an answer at once. It never sends a model request itself.
+Usage Limits shows how much of each AI plan you have used, when each limit resets, and how much prepaid credit is left, for every account you use with CortexKit. It asks the providers in the background, so the apps, the command line and the other modules get an answer at once. If Doubao is configured with only an Ark API key, Usage Limits reads the quota from the headers of a tiny model request that asks for one output token.
 
 ## What it does
 
