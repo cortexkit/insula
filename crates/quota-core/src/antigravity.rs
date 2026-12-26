@@ -5442,15 +5442,6 @@ mod plugin_lane_tests {
         );
     }
 
-    /// The plugin lane publishes `source: "oauth"`, the value consumers already
-    /// associate with the opencode plugin's login. Reading the sidebar file instead
-    /// of the account store doesn't change which login a consumer asks the user to
-    /// renew, so the published value stays the same.
-    #[test]
-    fn the_plugin_lane_uses_the_existing_oauth_source() {
-        assert_eq!(PLUGIN_SOURCE, "oauth");
-    }
-
     const LOCAL_MOCK_QUOTA: &str = r#"{
       "response": {
         "groups": [
@@ -5719,6 +5710,9 @@ mod plugin_lane_tests {
         let attempt = provider
             .fetch_handle(&CredentialHandle::new("plugin:a@example.test"))
             .await;
+        // The value consumers associate with the plugin's login, whichever of its
+        // files the reading comes from.
+        assert_eq!(attempt.source.as_deref(), Some("oauth"));
         let usage = attempt.usage.expect("sidebar reading");
         assert!(
             (super::tests::pool_window(&usage, "gemini-weekly").used_percent - 6.1696).abs()

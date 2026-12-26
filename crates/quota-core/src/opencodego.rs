@@ -1869,7 +1869,6 @@ pub(crate) mod tests {
             API_USAGE_URL,
             format!("https://opencode.ai{API_USAGE_PATH}")
         );
-        assert_eq!(API_KEY_FAMILY, "apikey:opencode-go");
     }
 
     /// Rolling only: one window, and the API's percent is already a percent.

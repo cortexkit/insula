@@ -705,18 +705,6 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Cursor)
     }
 
-    pub fn qwen_cloud_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::QwenCloud)
-    }
-
-    pub fn qoder_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::Qoder)
-    }
-
-    pub fn factory_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        self.provider_handles(ProviderKind::Factory)
-    }
-
     pub fn mimo_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Mimo)
     }
@@ -1434,6 +1422,10 @@ mod tests {
                     .any(|(family, _)| handle_id_names_family(id, family)),
                 "the retired {id} spelling must not route to any provider"
             );
+            assert!(!handle_id_names_family(
+                id,
+                crate::opencodego::API_KEY_FAMILY
+            ));
         }
     }
 
