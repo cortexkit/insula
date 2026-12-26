@@ -1091,7 +1091,7 @@ async fn scoped_inventory_routes_every_vault_backed_provider_family() {
 }
 
 #[tokio::test]
-async fn i8_vault_stub_two_accounts_fail_closed_without_handle_reap() {
+async fn i8_vault_stub_two_accounts_stay_named_with_their_error_when_the_vault_dies() {
     let daemon = start_daemon().await;
     let mut vault_stub = start_vault_stub(&daemon.connection_file_path).await;
     wait_for_registration(&daemon.registry, VAULT_MODULE_ID, SETUP_TIMEOUT).await;
@@ -1153,15 +1153,24 @@ async fn i8_vault_stub_two_accounts_fail_closed_without_handle_reap() {
             .iter()
             .filter(|entry| entry["provider"] == "codex")
             .collect::<Vec<_>>();
-        // A disconnected vault no longer verifies either label. Keep a
-        // failure verdict rather than silently removing every Codex row.
-        if !codex.is_empty()
-            && codex
-                .iter()
-                .all(|entry| entry["account"].is_null() && !entry["error"].is_null())
-            && codex
-                .iter()
-                .any(|entry| entry["errorClass"] != "credential_absent")
+        // The vault's last list still names both sign-ins, unchanged. So both rows
+        // keep their account and say that the vault can't be asked.
+        let vault_is_gone = |entry: &Value| {
+            entry["errorClass"] == "upstream_failed"
+                && entry["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("vault is not registered"))
+                && entry["usage"].is_null()
+        };
+        let accounts: std::collections::BTreeSet<_> = codex
+            .iter()
+            .filter(|entry| vault_is_gone(**entry))
+            .filter_map(|entry| entry["account"].as_str())
+            .collect();
+        if codex.len() == 2
+            && accounts
+                .into_iter()
+                .eq(["account-primary", "account-second"])
         {
             assert!(result
                 .iter()
@@ -1170,7 +1179,7 @@ async fn i8_vault_stub_two_accounts_fail_closed_without_handle_reap() {
         }
         assert!(
             Instant::now() < deadline,
-            "vault labels were stale-served after the stub died: {result:?}"
+            "the rows did not say that the vault is gone, each with its account: {result:?}"
         );
         sleep(Duration::from_millis(250)).await;
     }
