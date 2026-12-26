@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +20,7 @@ use super::{
     SavedResetOrder, SavedResetUse, Why, PROVIDERS,
 };
 use crate::codex_resets::{ResetCoordinator, Unfinished, SPEND_BOUND_SECS};
+use crate::moment::Moment;
 use crate::provider::CredentialHandle;
 use crate::refresh::{self, Incarnation, ProviderSlot};
 use crate::store::SlotKey;
@@ -49,32 +50,6 @@ const FAILED_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// The first repeat of an unanswered request; each later one waits twice as
 /// long, up to the bound for one account.
 const FIRST_REPEAT_SECS: i64 = 60;
-
-/// One moment on two clocks. The scheduler's clock can stand still while the
-/// computer sleeps, and the wall clock can be set, so neither alone says how
-/// old a reading is.
-#[derive(Clone, Copy)]
-pub(crate) struct Moment {
-    pub(crate) steady: Instant,
-    wall: DateTime<Utc>,
-}
-
-impl Moment {
-    pub(crate) fn now() -> Self {
-        Self {
-            steady: scheduler_now(),
-            wall: Utc::now(),
-        }
-    }
-
-    /// How long ago this was at `now`, by the clock that says longer. `None`
-    /// when the wall clock was set back to before it: a sleep in between would
-    /// go unseen.
-    fn age(self, now: Self) -> Option<Duration> {
-        let wall = (now.wall - self.wall).to_std().ok()?;
-        Some(wall.max(now.steady.saturating_duration_since(self.steady)))
-    }
-}
 
 /// The last poll of one sign-in that insula made itself.
 #[derive(Clone)]

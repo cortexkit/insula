@@ -12890,6 +12890,33 @@ async fn failing_sibling_without_fresh_reading_withholds_exhaustion() {
     }
 }
 
+/// The steady clock can stand still during a sleep, so an account that was at its
+/// limit before may have room again. Only a new reading says that it hasn't. The
+/// same goes for a clock that was set back.
+#[tokio::test]
+async fn a_siblings_reading_from_before_a_sleep_does_not_prove_its_wall() {
+    use crate::moment::Moment;
+
+    for (hours_ago, posts) in [(8, 0), (-1, 0), (0, 1)] {
+        let temp = ResetTempDir::new("sibling-before-sleep");
+        let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        let handles = reset_test_handles(&coordinator, 2);
+        let walled = reset_facts(100.0, true);
+        coordinator.observe_handle(&handles[0], "a", &walled, true, None, Instant::now());
+        let mut read = Moment::now();
+        read.wall -= chrono::Duration::hours(hours_ago);
+        coordinator.observe_handle(&handles[1], "b", &walled, false, None, read);
+        reset_test_tick(&coordinator, &transport, "a", false).await;
+        assert_eq!(
+            transport.posts.load(Ordering::SeqCst),
+            posts,
+            "sibling read {hours_ago} h ago"
+        );
+    }
+}
+
 #[tokio::test]
 async fn expiry_consumes_even_while_sibling_is_unknown() {
     let temp = ResetTempDir::new("expiry-unknown");

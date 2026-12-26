@@ -56,6 +56,7 @@ pub mod mimo;
 pub mod minimax;
 pub mod mistral;
 pub mod model;
+mod moment;
 pub mod money;
 pub mod morse;
 pub mod muse;
@@ -2126,7 +2127,7 @@ impl Registry {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
             async move {
-                let started = saved_resets::desk::Moment::now();
+                let started = moment::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
                 let mut task = tokio::spawn(credential_source::noting_served_version(

@@ -81,7 +81,8 @@ struct Fixture {
     config: LiveQuotaConfig,
     journal: RedemptionJournal,
     server: tokio::task::JoinHandle<()>,
-    _temp: crate::tests::ResetTempDir,
+    base: String,
+    temp: crate::tests::ResetTempDir,
 }
 
 impl Drop for Fixture {
@@ -145,7 +146,7 @@ impl Fixture {
             loader,
             home,
         )
-        .with_vault_base_for_test(base);
+        .with_vault_base_for_test(base.clone());
         let registry =
             Registry::new(vec![Box::new(provider)]).with_live_config_for_test(config.clone());
         registry.refresh_tick(&CancellationToken::new()).await;
@@ -155,7 +156,8 @@ impl Fixture {
             config,
             journal,
             server,
-            _temp: temp,
+            base,
+            temp,
         }
     }
 
@@ -336,4 +338,36 @@ async fn a_use_by_the_older_setting_is_announced() {
         records[0].get("automatic").is_none(),
         "its records stay as they were"
     );
+}
+
+/// The usage reply came, and then the computer slept before the use was sent. The
+/// reply no longer says what holds.
+#[tokio::test]
+async fn the_older_setting_uses_nothing_on_a_poll_that_slept() {
+    for (slept, uses) in [(8, 0), (-1, 0), (0, 1)] {
+        let fixture = Fixture::new(json!({}), usage(100.0, Some(true))).await;
+        let older = settings(json!({"auto_use_resets": 3600}));
+        fixture.config.apply_managed(Ok(older));
+        let loader = VaultHandleLoader::default();
+        loader.install_rows_for_test(&[(ID, "oauth")]);
+        let provider = CodexProvider::new_for_test(
+            fixture.config.clone(),
+            Some(Arc::new(Vault)),
+            fixture.transport.clone(),
+            Arc::new(ResetCoordinator::new(fixture.journal.clone()).unwrap()),
+            loader,
+            fixture.temp.path().join("codex-home"),
+        )
+        .with_vault_base_for_test(fixture.base.clone());
+        let handle = provider.handles().unwrap().remove(0);
+        let credential = Vault.get_scoped(ID, 0).await.unwrap();
+        let context = ServedCodexContext::vault(handle, credential).unwrap();
+        let mut started = Moment::now();
+        started.wall -= chrono::Duration::hours(slept);
+        let attempt = provider
+            .fetch_context(context, provider.vault_base(), started)
+            .await;
+        assert!(attempt.usage.is_ok(), "the reading itself is published");
+        assert_eq!(fixture.sent().len(), uses, "slept {slept} h");
+    }
 }
