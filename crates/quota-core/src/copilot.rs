@@ -297,7 +297,7 @@ impl CopilotProvider {
         }
     }
 
-    async fn fetch_vault(&self, id: &str) -> FetchAttempt {
+    async fn fetch_vault(&self, handle: &CredentialHandle, id: &str) -> FetchAttempt {
         let Some(source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(VaultGetError::FailClosed);
         };
@@ -311,7 +311,15 @@ impl CopilotProvider {
                 .filter(|id| !id.is_empty());
             AccountObservation::new(account.map(str::to_owned), Some(row.record_version))
         });
-        let reply = match source.copilot_usage(id).await {
+        let reply = source.copilot_usage(id).await;
+        crate::credential_source::note_vault_read(
+            handle,
+            match &reply {
+                Err(CopilotUsageError::Vault(error)) => Err(error),
+                _ => Ok(None),
+            },
+        );
+        let reply = match reply {
             Ok(reply) => reply,
             Err(CopilotUsageError::Unsupported) => return upgrade_vault(),
             Err(CopilotUsageError::Vault(error)) => {
@@ -432,7 +440,7 @@ impl UsageProvider for CopilotProvider {
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         if let Some(id) = handle.vault_credential_id() {
-            return self.fetch_vault(id).await;
+            return self.fetch_vault(handle, id).await;
         }
         self.fetch_local(USAGE_URL, env::first_env(API_KEY_ENV))
             .await

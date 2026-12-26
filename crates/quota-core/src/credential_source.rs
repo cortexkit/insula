@@ -356,6 +356,35 @@ pub(crate) async fn noting_vault_read<F: Future>(
         .await
 }
 
+/// Note what a question to the vault about `handle` came to. An answer carries
+/// the version of the record, where it names one.
+pub(crate) fn note_vault_read(
+    handle: &CredentialHandle,
+    result: Result<Option<u64>, &VaultGetError>,
+) {
+    // A read outside a scheduled fetch has nowhere to note this, and an extra
+    // credential the fetch reads is not the one it reports for.
+    let _ = RUNNING_FETCH.try_with(|running| {
+        if &running.handle == handle {
+            let before = running.read.get();
+            running.read.set(VaultRead {
+                served_version: result.ok().flatten().or(before.served_version),
+                unread: matches!(
+                    result,
+                    Err(VaultGetError::Unreachable | VaultGetError::Unavailable)
+                ),
+                withheld: matches!(
+                    result,
+                    Err(VaultGetError::Transient
+                        | VaultGetError::Unreachable
+                        | VaultGetError::Locked
+                        | VaultGetError::Unavailable)
+                ),
+            });
+        }
+    });
+}
+
 /// Fetch through the address actually carried by a vault handle.
 pub async fn get_vault_credential(
     source: &Arc<dyn CredentialSource>,
@@ -365,29 +394,10 @@ pub async fn get_vault_credential(
     match handle {
         CredentialHandle::Vault { credential_id, .. } => {
             let result = source.get_scoped(credential_id, min_ttl_ms).await;
-            // A read outside a scheduled fetch has nowhere to note this, and an
-            // extra credential the fetch reads is not the one it reports for.
-            let _ = RUNNING_FETCH.try_with(|running| {
-                if &running.handle == handle {
-                    let before = running.read.get();
-                    running.read.set(VaultRead {
-                        served_version: result
-                            .as_ref()
-                            .map_or(before.served_version, |served| Some(served.record_version)),
-                        unread: matches!(
-                            result,
-                            Err(VaultGetError::Unreachable | VaultGetError::Unavailable)
-                        ),
-                        withheld: matches!(
-                            result,
-                            Err(VaultGetError::Transient
-                                | VaultGetError::Unreachable
-                                | VaultGetError::Locked
-                                | VaultGetError::Unavailable)
-                        ),
-                    });
-                }
-            });
+            note_vault_read(
+                handle,
+                result.as_ref().map(|served| Some(served.record_version)),
+            );
             result
         }
         CredentialHandle::ImplicitLocal | CredentialHandle::Named(_) => {
