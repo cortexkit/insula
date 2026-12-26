@@ -242,21 +242,6 @@ fn credits(summary: &Value, field: &str) -> Result<Amount, FetchError> {
     crate::money::parse_amount(&text, CREDIT_UNIT).ok_or_else(invalid)
 }
 
-/// Restate two amounts at the larger exponent so they can be subtracted and
-/// compared. Scaling up by a power of ten is exact; an overflow is refused.
-fn same_exponent(a: Amount, b: Amount) -> Option<(Amount, Amount)> {
-    let exponent = a.exponent.max(b.exponent);
-    let rescale = |amount: Amount| -> Option<Amount> {
-        let factor = 10i64.checked_pow(u32::from(exponent - amount.exponent))?;
-        Some(Amount {
-            minor: amount.minor.checked_mul(factor)?,
-            exponent,
-            unit: amount.unit,
-        })
-    };
-    Some((rescale(a)?, rescale(b)?))
-}
-
 /// The membership pack's plan label: the first pack with `group_type` 0 whose
 /// `status` is absent or 1, as upstream selects it.
 fn plan_label(payload: &Value) -> Option<String> {
@@ -300,8 +285,8 @@ fn normalize(body: &[u8]) -> Result<Reading, FetchError> {
         .ok_or_else(|| decode_error("missing usage_summary"))?;
     let total = credits(summary, "total_amount")?;
     let used = credits(summary, "consumed_amount")?;
-    let (total, used) =
-        same_exponent(total, used).ok_or_else(|| decode_error("credit figures overflow"))?;
+    let (total, used) = crate::money::common_exponent(total, used)
+        .ok_or_else(|| decode_error("credit figures overflow"))?;
     // Clamped as upstream clamps it: consumption past the allowance leaves
     // nothing, not a negative balance.
     let remaining = Amount {

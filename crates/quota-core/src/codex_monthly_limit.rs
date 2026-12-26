@@ -34,11 +34,12 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    amount_from_json, common_exponent, unstated_individual_limit_pool, usage_request,
-    CodexCredentials, CREDIT_UNIT, REQUEST_TIMEOUT,
+    amount_from_json, unstated_individual_limit_pool, usage_request, CodexCredentials, CREDIT_UNIT,
+    REQUEST_TIMEOUT,
 };
 use crate::{
     model::{Amount, Pool, PoolBasis},
+    money::common_exponent,
     LOG_TAG,
 };
 

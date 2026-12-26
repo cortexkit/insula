@@ -61,12 +61,12 @@ use async_trait::async_trait;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 
-use crate::money::parse_amount;
+use crate::money::{common_exponent, parse_amount};
 use crate::provider::{CredentialHandle, FetchAttempt};
 use crate::{
     model::{
-        Amount, Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Regeneration,
-        RegenerationRate, Usage,
+        Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Regeneration, RegenerationRate,
+        Usage,
     },
     provider::{FetchError, UsageProvider},
 };
@@ -784,7 +784,7 @@ const TOP_UP_UNIT: &str = "jetbrains-ai-quota";
 fn top_up_pool(top_up: &SubQuota) -> Option<Pool> {
     let remaining = parse_amount(top_up.available.as_deref()?, TOP_UP_UNIT)?;
     let total = parse_amount(top_up.maximum.as_deref()?, TOP_UP_UNIT)?;
-    let (remaining, total) = same_exponent(remaining, total)?;
+    let (remaining, total) = common_exponent(remaining, total)?;
     Some(Pool {
         // The provider's own key for this part of the balance.
         id: "topUpQuota".to_string(),
@@ -805,22 +805,6 @@ fn top_up_pool(top_up: &SubQuota) -> Option<Pool> {
         expires_at: None,
         unlimited: None,
     })
-}
-
-/// Restate two amounts at the larger of their exponents, so a pool's remaining
-/// and total can be compared. Scaling up by a power of ten is exact; an overflow
-/// refuses the pair rather than publishing a wrong figure.
-fn same_exponent(a: Amount, b: Amount) -> Option<(Amount, Amount)> {
-    let exponent = a.exponent.max(b.exponent);
-    let rescale = |amount: Amount| -> Option<Amount> {
-        let factor = 10i64.checked_pow(u32::from(exponent - amount.exponent))?;
-        Some(Amount {
-            minor: amount.minor.checked_mul(factor)?,
-            exponent,
-            unit: amount.unit,
-        })
-    };
-    Some((rescale(a)?, rescale(b)?))
 }
 
 /// Parse `current`/`maximum` (string numbers) → used percent. CodexBar `:24-25`.
@@ -1479,6 +1463,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::model::Amount;
 
     // CodexBar v0.73.0 Tests/CodexBarTests/JetBrainsQuotaLogReaderTests.swift:
     // olderQuotaLine, latestQuotaLine and refillLine, kept verbatim.
