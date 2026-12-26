@@ -1850,6 +1850,13 @@ impl Registry {
             self.credential_source.as_ref(),
             self.vault_handle_loader.as_ref(),
         ) {
+            if slept {
+                // A connection to the vault can die in a sleep without a sign. One
+                // question finds that out and replaces it. Otherwise the first eight
+                // accounts would do so together, and all go unread. What the answer
+                // says comes from the watch below.
+                let _ = source.list_scoped().await;
+            }
             match source.refresh_scoped().await {
                 Some(Ok(snapshot)) => {
                     let installed = loader.install_snapshot(snapshot, turn_start);
@@ -1945,7 +1952,8 @@ impl Registry {
             }
             store.note_refused_deposits(refused_deposits);
             if slept {
-                store.mark_healthy_due(turn_start);
+                let due = turn_start + refresh::AFTER_SLEEP;
+                store.mark_healthy_due(turn_start, due, self.codex_resets_armed());
             }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {

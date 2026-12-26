@@ -81,6 +81,10 @@ pub(crate) fn is_billing_poll(provider: &str) -> bool {
 /// slept since the turn before. Small corrections of the wall clock stay below.
 pub(crate) const SLEPT: Duration = Duration::from_secs(60);
 
+/// How long after such a turn the healthy accounts are polled. There is only one
+/// extra round, and a computer that just woke often has no network yet.
+pub(crate) const AFTER_SLEEP: Duration = Duration::from_secs(10);
+
 /// A served window is `fresh` while its last success is within this horizon.
 ///
 /// **Must exceed [`BASE_INTERVAL`] + [`FETCH_DEADLINE`].** A healthy unit falls

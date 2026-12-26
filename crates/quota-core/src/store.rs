@@ -436,18 +436,26 @@ impl SlotStore {
         }
     }
 
-    /// After the computer slept, poll each slot whose last fetch worked at once.
-    /// Deadlines count on a clock that stands still during a sleep, so the slot
-    /// would otherwise wait out a time that has long passed.
+    /// After the computer slept, poll each slot whose last fetch worked at `due`,
+    /// unless it's due sooner anyway. Deadlines count on a clock that stands still
+    /// during a sleep, so the slot would otherwise wait out a time that has long
+    /// passed.
     ///
     /// A slot that waits after a failure keeps its wait, a 429's included: a
     /// clock that was only set forward must not cut it short. The slow balance
     /// polls keep theirs, too.
-    pub(crate) fn mark_healthy_due(&mut self, now: Instant) {
+    pub(crate) fn mark_healthy_due(
+        &mut self,
+        now: Instant,
+        due: Instant,
+        codex_resets_armed: bool,
+    ) {
         for (key, slot) in &mut self.slots {
-            if slot.last_failure_class.is_none() && !crate::refresh::is_billing_poll(&key.provider)
+            if slot.last_failure_class.is_none()
+                && !crate::refresh::is_billing_poll(&key.provider)
+                && slot.poll_due_at(&key.provider, now, codex_resets_armed) > due
             {
-                slot.next_due_at = slot.next_due_at.min(now);
+                slot.next_due_at = due;
                 // A reply from before the sleep doesn't put the poll off.
                 slot.last_call_observation_at = None;
             }
