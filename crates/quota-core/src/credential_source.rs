@@ -370,6 +370,70 @@ pub fn take_utf8_payload(payload: &mut Vec<u8>) -> Result<String, crate::provide
 }
 
 #[cfg(test)]
+pub(crate) mod testkit {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    pub(crate) type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
+
+    struct FixedCredentialSource {
+        get_result: Result<VaultCredential, VaultGetError>,
+        reports: Reports,
+    }
+
+    #[async_trait]
+    impl CredentialSource for FixedCredentialSource {
+        async fn get_scoped(
+            &self,
+            _credential_id: &str,
+            min_ttl_ms: u64,
+        ) -> Result<VaultCredential, VaultGetError> {
+            assert_eq!(min_ttl_ms, 120_000);
+            self.get_result.clone()
+        }
+
+        async fn report_auth_failure_scoped(
+            &self,
+            _credential_id: &str,
+            provider_status: u16,
+            record_version: u64,
+        ) {
+            self.reports
+                .lock()
+                .unwrap()
+                .push((provider_status, record_version));
+        }
+    }
+
+    pub(crate) fn fixed_read(
+        get_result: Result<VaultCredential, VaultGetError>,
+    ) -> (Arc<dyn CredentialSource>, Reports) {
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(FixedCredentialSource {
+                get_result,
+                reports: Arc::clone(&reports),
+            }),
+            reports,
+        )
+    }
+
+    pub(crate) fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
+        VaultCredential {
+            person_id: None,
+            payload: payload.to_vec(),
+            expires_at_ms: None,
+            record_version,
+            account_id: None,
+            email: None,
+            org_name: None,
+            project_id: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// The reports counted on this thread so far.

@@ -842,20 +842,6 @@ impl KimiForCodingProvider {
         Ok(usage)
     }
 
-    fn report_auth_failure(
-        &self,
-        handle: &CredentialHandle,
-        record_version: u64,
-        error: &FetchError,
-    ) {
-        crate::credential_source::report_vault_auth_failure(
-            self.credential_source.as_ref(),
-            handle,
-            record_version,
-            error,
-        );
-    }
-
     /// The web console session token, when a `cookie:kimi.com` deposit holds one.
     ///
     /// The subscription extras come from the web console, which authenticates with
@@ -962,7 +948,12 @@ impl KimiForCodingProvider {
             .map(|response| response.body)
             .and_then(|body| self.normalize_for_handle(handle.stable_id(), &body));
         if let Err(error) = &result {
-            self.report_auth_failure(handle, record_version, error);
+            crate::credential_source::report_vault_auth_failure(
+                self.credential_source.as_ref(),
+                handle,
+                record_version,
+                error,
+            );
         }
         let result = match result {
             Ok(usage) => self.with_subscription_extras(usage).await,
@@ -1037,6 +1028,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::credential_source::testkit::{credential, fixed_read as source};
     use crate::credential_source::{VaultCredential, VaultGetError};
     use crate::provider::CredentialResolution;
 
@@ -1051,63 +1043,6 @@ mod tests {
 
     fn parse_subscription_extras(body: &[u8]) -> Vec<crate::model::ExtraWindow> {
         super::parse_subscription_extras(body, at("2026-06-22T12:00:00Z"))
-    }
-
-    type Reports = Arc<Mutex<Vec<(u16, u64)>>>;
-
-    struct MockCredentialSource {
-        get_result: Result<VaultCredential, VaultGetError>,
-        reports: Reports,
-    }
-
-    #[async_trait]
-    impl CredentialSource for MockCredentialSource {
-        async fn get_scoped(
-            &self,
-            _credential_id: &str,
-            min_ttl_ms: u64,
-        ) -> Result<VaultCredential, VaultGetError> {
-            assert_eq!(min_ttl_ms, 120_000);
-            self.get_result.clone()
-        }
-
-        async fn report_auth_failure_scoped(
-            &self,
-            _credential_id: &str,
-            provider_status: u16,
-            record_version: u64,
-        ) {
-            self.reports
-                .lock()
-                .unwrap()
-                .push((provider_status, record_version));
-        }
-    }
-
-    fn source(
-        get_result: Result<VaultCredential, VaultGetError>,
-    ) -> (Arc<dyn CredentialSource>, Reports) {
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        (
-            Arc::new(MockCredentialSource {
-                get_result,
-                reports: Arc::clone(&reports),
-            }),
-            reports,
-        )
-    }
-
-    fn credential(payload: &[u8], record_version: u64) -> VaultCredential {
-        VaultCredential {
-            person_id: None,
-            payload: payload.to_vec(),
-            expires_at_ms: None,
-            record_version,
-            account_id: None,
-            email: None,
-            org_name: None,
-            project_id: None,
-        }
     }
 
     fn test_provider(
