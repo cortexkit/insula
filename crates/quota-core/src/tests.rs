@@ -10841,6 +10841,27 @@ fn scoped_snapshot(grants: u64, rows: Vec<ScopedRowState>) -> ScopedSnapshot {
     ScopedSnapshot { grants, rows }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_wake_probe_installs_a_new_list_without_a_watch_reply() {
+    let row = || scoped_row_for_account("oauth:anthropic:one", "oauth", "one");
+    let source = Arc::new(ScriptedScopedSource::new(vec![
+        Ok(scoped_snapshot(1, vec![])),
+        Ok(scoped_snapshot(1, vec![row()])),
+    ]));
+    let loader = Arc::new(VaultHandleLoader::default());
+    let registry = scoped_registry(vec![], loader.clone(), source.clone());
+    let cancel = CancellationToken::new();
+    registry.refresh_tick(&cancel).await;
+    assert!(loader.snapshot().unwrap().rows.is_empty());
+    registry.last_turn.lock().unwrap().as_mut().unwrap().wall -=
+        chrono::Duration::from_std(crate::refresh::SLEPT + Duration::from_secs(1)).unwrap();
+    registry.refresh_tick(&cancel).await;
+    let installed = loader.snapshot().unwrap();
+    assert_eq!(installed.rows.len(), 1);
+    assert_eq!(installed.rows[0].credential_id, row().credential_id);
+    assert_eq!(source.list_calls.load(Ordering::SeqCst), 2);
+}
+
 fn scoped_registry(
     providers: Vec<Box<dyn UsageProvider>>,
     loader: Arc<VaultHandleLoader>,

@@ -2062,14 +2062,13 @@ impl Registry {
             self.credential_source.as_ref(),
             self.vault_handle_loader.as_ref(),
         ) {
-            if slept {
-                // A connection to the vault can die in a sleep without a sign. One
-                // question finds that out and replaces it. Otherwise the first eight
-                // accounts would wait on it together, and none of them could be
-                // read. The answer isn't needed: the watch below reads the list.
-                let _ = source.list_scoped().await;
-            }
-            match source.refresh_scoped().await {
+            let listing = if slept {
+                // List credentials after waking even if the vault sent no watch notice.
+                Some(source.list_scoped().await)
+            } else {
+                source.refresh_scoped().await
+            };
+            match listing {
                 Some(Ok(snapshot)) => {
                     let installed = loader.install_snapshot(snapshot, turn_start);
                     authoritative_vault_install = installed.authoritative;
