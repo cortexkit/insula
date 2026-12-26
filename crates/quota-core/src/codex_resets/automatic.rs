@@ -141,13 +141,13 @@ impl RedemptionJournal {
     /// the journal lock.
     fn reserve_use(
         &self,
+        mut records: Vec<RedemptionRecord>,
         provider: &str,
         key: &str,
         reset: &HeldReset,
         why: Why,
         now: DateTime<Utc>,
     ) -> Result<Reserved, JournalError> {
-        let mut records = self.load()?;
         let bounds = bounds_of(records.iter(), provider, std::iter::once(key), now)?;
         if let Some(refusal) = bounds.refusal(key, now) {
             return Ok(Reserved::HeldBack(refusal));
@@ -238,13 +238,13 @@ impl RedemptionJournal {
     /// record stays as it is. The caller holds the journal lock.
     fn reserve_repeat(
         &self,
+        records: &[RedemptionRecord],
         provider: &str,
         key: &str,
         request_id: &str,
         may_use_reset: bool,
         now: DateTime<Utc>,
     ) -> Result<Reserved, JournalError> {
-        let records = self.load()?;
         let repeated = records.iter().enumerate().find_map(|(index, record)| {
             (record.is_for(provider, key)
                 && record.redeem_request_id == request_id
@@ -256,7 +256,7 @@ impl RedemptionJournal {
             return Ok(Reserved::Answered);
         };
         if may_use_reset {
-            if let Some(refusal) = bounds_of_repeat(&records, index, now)?.refusal(key, now) {
+            if let Some(refusal) = bounds_of_repeat(records, index, now)?.refusal(key, now) {
                 return Ok(Reserved::HeldBack(refusal));
             }
         }
@@ -357,26 +357,43 @@ impl ResetCoordinator {
             if !gate() || crate::scheduler_now() >= send_by {
                 return OrderResult::NotPermitted;
             }
-            let now = Utc::now();
-            match what {
-                OrderedUse::New { reset, why } => {
-                    self.journal.reserve_use(provider, key, reset, *why, now)
+            self.journal.load().and_then(|before| {
+                let now = Utc::now();
+                let reserved = match what {
+                    OrderedUse::New { reset, why } => {
+                        self.journal
+                            .reserve_use(before.clone(), provider, key, reset, *why, now)?
+                    }
+                    OrderedUse::Repeat {
+                        request_id,
+                        may_use_reset,
+                    } => self.journal.reserve_repeat(
+                        &before,
+                        provider,
+                        key,
+                        request_id,
+                        *may_use_reset,
+                        now,
+                    )?,
+                };
+                if matches!(reserved, Reserved::Send { .. })
+                    && (!gate() || crate::scheduler_now() >= send_by)
+                {
+                    // Nothing was sent. Restore the journal to its earlier state.
+                    self.journal.save(&before)?;
+                    return Ok(None);
                 }
-                OrderedUse::Repeat {
-                    request_id,
-                    may_use_reset,
-                } => self
-                    .journal
-                    .reserve_repeat(provider, key, request_id, *may_use_reset, now),
-            }
+                Ok(Some(reserved))
+            })
         };
         let (request_id, selector) = match reserved {
-            Ok(Reserved::Send {
+            Ok(Some(Reserved::Send {
                 request_id,
                 selector,
-            }) => (request_id, selector),
-            Ok(Reserved::HeldBack(refusal)) => return OrderResult::HeldBack(refusal),
-            Ok(Reserved::Answered) => return OrderResult::Failed,
+            })) => (request_id, selector),
+            Ok(Some(Reserved::HeldBack(refusal))) => return OrderResult::HeldBack(refusal),
+            Ok(Some(Reserved::Answered)) => return OrderResult::Failed,
+            Ok(None) => return OrderResult::NotPermitted,
             // The error isn't logged: it can quote the journal's text.
             Err(_) => {
                 eprintln!("{LOG_TAG} warning: {provider} reset journal unusable for account_id={key}; no saved reset is used");
@@ -417,5 +434,87 @@ impl ResetCoordinator {
             }
             Err(SendError::InDoubt) => OrderResult::InDoubt,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_gate_closed_after_reservation_sends_nothing_and_restores_the_journal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = crate::tests::ResetTempDir::with_prefix("ck-reset", "send-gate");
+        let path = directory.path().join("redemptions.json");
+        let coordinator = ResetCoordinator::new(RedemptionJournal::new(path.clone())).unwrap();
+        let new = OrderedUse::New {
+            reset: HeldReset {
+                id: "synthetic-credit".into(),
+                kind: None,
+                ends_at: None,
+                usable: true,
+                left: 1,
+                first_request_id: None,
+            },
+            why: Why::BeforeExpiry,
+        };
+        let deadline = || crate::scheduler_now() + std::time::Duration::from_secs(30);
+        let shut_after_reservation = || {
+            let called = AtomicUsize::new(0);
+            let gate: Gate = Arc::new(move || called.fetch_add(1, Ordering::SeqCst) == 0);
+            gate
+        };
+        async fn unexpected_post(_: String, _: String) -> Result<ConsumeOutcome, SendError> {
+            panic!("a reset was sent after its gate closed");
+        }
+        let result = coordinator
+            .send_automatic(
+                CODEX_PROVIDER,
+                "synthetic-account",
+                &new,
+                &shut_after_reservation(),
+                deadline(),
+                unexpected_post,
+            )
+            .await;
+        assert_eq!(result, OrderResult::NotPermitted);
+        assert!(coordinator.journal.records().unwrap().is_empty());
+
+        let open: Gate = Arc::new(|| true);
+        let result = coordinator
+            .send_automatic(
+                CODEX_PROVIDER,
+                "synthetic-account",
+                &new,
+                &open,
+                deadline(),
+                |_, _| async { Err(SendError::InDoubt) },
+            )
+            .await;
+        assert_eq!(result, OrderResult::InDoubt);
+        let before = std::fs::read(&path).unwrap();
+        let request_id = coordinator
+            .journal
+            .records()
+            .unwrap()
+            .remove(0)
+            .redeem_request_id;
+        let repeat = OrderedUse::Repeat {
+            request_id,
+            may_use_reset: false,
+        };
+        let result = coordinator
+            .send_automatic(
+                CODEX_PROVIDER,
+                "synthetic-account",
+                &repeat,
+                &shut_after_reservation(),
+                deadline(),
+                unexpected_post,
+            )
+            .await;
+        assert_eq!(result, OrderResult::NotPermitted);
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }
