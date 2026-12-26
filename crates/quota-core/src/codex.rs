@@ -373,7 +373,7 @@ struct UsageResponse {
     credits: Option<CreditDetails>,
     /// Workspace spend controls on team and enterprise accounts.
     ///
-    /// Held as raw JSON and read by hand in [`individual_limit_pool`] rather
+    /// Held as raw JSON and read by hand in [`normalize_usage_snapshot`] rather
     /// than through a typed struct. The only typed instance anyone holds comes
     /// from one account's historical records, so a field arriving in a shape we
     /// have not seen must drop this pool, never fail the decode and take the
@@ -547,7 +547,7 @@ fn credit_pools(credits: Option<&CreditDetails>) -> Vec<Pool> {
     }]
 }
 
-/// Build the workspace credit-limit pool from `spend_control`, when there is one.
+/// Build the workspace credit-limit pool from a stated `individual_limit`.
 ///
 /// Team and enterprise workspaces can cap each member's monthly credit spend.
 /// Upstream shape, as recorded from a team account (insula#28):
@@ -556,14 +556,13 @@ fn credit_pools(credits: Option<&CreditDetails>) -> Vec<Pool> {
 /// strings and `reset_at` in epoch seconds. Accounts without the control send
 /// `individual_limit: null`.
 ///
-/// Every unreadable case returns `None` and publishes nothing: a null or
-/// missing limit, a missing or unparseable `limit` or `remaining`, or a missing
-/// `unit`. A unit is never guessed, because a credit figure labelled with the
-/// wrong denomination looks authoritative. The rate windows never depend on
-/// this, so nothing here can fail the fetch.
-fn individual_limit_pool(spend_control: Option<&serde_json::Value>) -> Option<Pool> {
-    let control = spend_control?.as_object()?;
-    let limit = control.get("individual_limit")?.as_object()?;
+/// Every unreadable case returns `None`: a limit that isn't an object, a missing
+/// or unparseable `limit` or `remaining`, or a missing `unit`. A unit is never
+/// guessed, because a credit figure labelled with the wrong denomination looks
+/// authoritative. The rate windows never depend on this, so nothing here can
+/// fail the fetch.
+fn individual_limit_pool(limit: &serde_json::Value) -> Option<Pool> {
+    let limit = limit.as_object()?;
     let unit = limit
         .get("unit")?
         .as_str()
@@ -590,13 +589,8 @@ fn individual_limit_pool(spend_control: Option<&serde_json::Value>) -> Option<Po
         remaining: Some(remaining),
         total: Some(total),
         basis: PoolBasis::Reported,
-        // Same one-direction rule as `overage_limit_reached`: `reached: true`
-        // says further spend is refused, while false is not a promise that
-        // this pool may be drawn on.
-        spendable: match control.get("reached").and_then(serde_json::Value::as_bool) {
-            Some(true) => Some(false),
-            _ => None,
-        },
+        // `usage_attempt` applies the reply's own `reached`.
+        spendable: None,
         // The provider's own period end, rendered the same way as rate-window
         // resets. Absent or unreadable leaves it unstated, and the pool is
         // still published: the amounts stand on their own.
@@ -607,28 +601,6 @@ fn individual_limit_pool(spend_control: Option<&serde_json::Value>) -> Option<Po
         expires_at: None,
         unlimited: None,
     })
-}
-
-/// Whether `spend_control` states a budget this module couldn't read.
-///
-/// A null or missing `individual_limit` means the account has no budget, and an
-/// absent pool says exactly that to a consumer, which clears any budget it
-/// remembered. A limit that IS present but unreadable must not look the same:
-/// it would clear a real budget. The provider keeps the account's last readable
-/// pool in that case instead.
-fn spend_control_unreadable(spend_control: Option<&serde_json::Value>) -> bool {
-    let Some(control) = spend_control.filter(|value| !value.is_null()) else {
-        return false;
-    };
-    let limit = control
-        .as_object()
-        .and_then(|control| control.get("individual_limit"));
-    match limit {
-        Some(limit) if !limit.is_null() => individual_limit_pool(Some(control)).is_none(),
-        // A `spend_control` that isn't an object at all is unreadable too.
-        None => control.as_object().is_none(),
-        Some(_) => false,
-    }
 }
 
 /// The workspace credit-limit pool when wham states a budget this module can't
@@ -715,12 +687,19 @@ pub struct CodexUsageSnapshot {
     /// Prepaid credit and the workspace credit limit on this account. Empty
     /// when the account has neither, which is not the same as a spent pool.
     pub pools: Vec<Pool>,
-    /// `spend_control` stated a budget that couldn't be read, so `pools` holds
-    /// no `individual_limit` pool even though the account has a budget.
+    /// The reply stated a budget that couldn't be read, so `pools` holds no
+    /// `individual_limit` pool even though the person has a budget.
+    ///
+    /// A null or missing `individual_limit` means no budget, and an absent pool
+    /// says exactly that to a consumer, which clears any budget it remembered.
+    /// An unreadable limit must not look the same: it would clear a real one.
     pub spend_control_unreadable: bool,
-    /// Set when the workspace credit limit has to be asked for separately
-    /// because this reply doesn't state it.
-    pub monthly_limit_lookup: Option<monthly_limit::MonthlyLimitLookup>,
+    /// `spend_control.reached`: the workspace refuses further spend. It holds
+    /// whether or not the amounts could be read.
+    pub spend_limit_reached: bool,
+    /// The workspace credit limit has to be asked for separately because this
+    /// reply doesn't state it.
+    pub monthly_limit_wanted: bool,
 }
 
 /// Normalize a full `/wham/usage` JSON body without relaxing any percentages.
@@ -730,7 +709,20 @@ pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, Fetch
     let rate_limit = response
         .rate_limit
         .ok_or_else(|| FetchError::Decode("usage response missing rate_limit".to_string()))?;
-    let limit_pool = individual_limit_pool(response.spend_control.as_ref());
+    // The limit can stand in more places than the typed response names. A number
+    // that `Value` can't hold, in a field nobody reads, only fails this decode;
+    // then `spend_control` is still read from the typed response.
+    let root: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body)
+        .unwrap_or_else(|_| {
+            let control = response.spend_control.into_iter();
+            control
+                .map(|control| ("spend_control".to_string(), control))
+                .collect()
+        });
+    let controls = monthly_limit::spend_controls(&root);
+    let limits = monthly_limit::stated_limits(&root);
+    let limit_pool = limits.iter().copied().find_map(individual_limit_pool);
+    let budget_stated = !limits.is_empty() || controls.iter().any(|control| !control.is_object());
     Ok(CodexUsageSnapshot {
         plan_type: canonical_label(response.plan_type),
         usage: Usage {
@@ -747,16 +739,16 @@ pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, Fetch
             extra_rate_windows: None,
         },
         limit_reached: rate_limit.limit_reached,
-        spend_control_unreadable: spend_control_unreadable(response.spend_control.as_ref()),
+        spend_control_unreadable: budget_stated && limit_pool.is_none(),
+        spend_limit_reached: controls.iter().any(|control| {
+            control.get("reached").and_then(serde_json::Value::as_bool) == Some(true)
+        }),
+        // A limit published from this reply is never asked for again.
+        monthly_limit_wanted: limit_pool.is_none() && monthly_limit::lookup_wanted(&root),
         pools: credit_pools(response.credits.as_ref())
             .into_iter()
-            .chain(limit_pool.clone())
+            .chain(limit_pool)
             .collect(),
-        // A limit published from this reply is never asked for again.
-        monthly_limit_lookup: match limit_pool {
-            Some(_) => None,
-            None => monthly_limit::lookup_wanted(body),
-        },
     })
 }
 
@@ -878,10 +870,21 @@ pub(crate) fn usage_attempt(
 ) -> FetchAttempt {
     let mut attempt =
         FetchAttempt::success(observed, source, snapshot.usage).with_value_observed_at(read_at);
+    let mut pools = snapshot.pools;
+    // This reply's word about the limit, whichever pool stands for it by now: its
+    // own, a remembered one, the monthly endpoint's or one without amounts. Same
+    // one-direction rule as `overage_limit_reached`: `reached: true` says that
+    // further spend is refused, while false is not a promise that the pool may be
+    // drawn on.
+    if snapshot.spend_limit_reached {
+        for pool in pools.iter_mut().filter(|p| p.id == "individual_limit") {
+            pool.spendable = Some(false);
+        }
+    }
     // Always Some, never None: this provider asks about credit on every fetch,
     // so an empty list is the honest answer for an account with no credit
     // product. None would say the question was not asked.
-    attempt.pools = Some(snapshot.pools);
+    attempt.pools = Some(pools);
     attempt
 }
 
@@ -921,10 +924,10 @@ pub struct CodexProvider {
     #[cfg(test)]
     vault_base_override: Option<String>,
     reset_tick_logger: ResetTickLogger,
-    /// Each account's last readable workspace credit-limit pool, so a reading
+    /// Each person's last readable workspace credit-limit pool, so a reading
     /// whose limit couldn't be parsed keeps it rather than dropping it (see
-    /// [`spend_control_unreadable`]). Process memory only.
-    last_budget: std::sync::Mutex<std::collections::HashMap<String, Pool>>,
+    /// [`CodexUsageSnapshot::spend_control_unreadable`]). Process memory only.
+    last_budget: std::sync::Mutex<std::collections::HashMap<monthly_limit::SeatPerson, Pool>>,
     /// Monthly credit limits read from their own endpoint.
     monthly_limits: Arc<monthly_limit::MonthlyLimits>,
     /// Uses by the older settings, until the registry takes them.
@@ -994,7 +997,7 @@ impl CodexProvider {
         }
     }
 
-    /// Keep an account's workspace credit-limit pool consistent across readings.
+    /// Keep a person's workspace credit-limit pool consistent across readings.
     ///
     /// A readable pool is remembered. A reading that states a budget but can't
     /// be read gets the remembered pool back, so a consumer doesn't take its
@@ -1002,7 +1005,7 @@ impl CodexProvider {
     /// forgets it.
     fn settle_budget(
         &self,
-        account_id: &str,
+        person: &monthly_limit::SeatPerson,
         mut snapshot: CodexUsageSnapshot,
     ) -> CodexUsageSnapshot {
         let Ok(mut last) = self.last_budget.lock() else {
@@ -1015,7 +1018,7 @@ impl CodexProvider {
             .cloned();
         match (current, snapshot.spend_control_unreadable) {
             (Some(pool), _) => {
-                last.insert(account_id.to_string(), pool);
+                last.insert(person.clone(), pool);
             }
             (None, true) => {
                 // With nothing remembered (a first reading, or after a restart),
@@ -1024,13 +1027,13 @@ impl CodexProvider {
                 // it holds; `basis: unstated` with no amounts means "a budget
                 // exists, amount unknown", which is what this reading says.
                 snapshot.pools.push(
-                    last.get(account_id)
+                    last.get(person)
                         .cloned()
                         .unwrap_or_else(unstated_individual_limit_pool),
                 );
             }
             (None, false) => {
-                last.remove(account_id);
+                last.remove(person);
             }
         }
         snapshot
@@ -1333,9 +1336,17 @@ impl CodexProvider {
             reset_request.report_auth_failure(error);
         }
 
+        // The person comes from the served credential, not from the seat: a
+        // workspace published as one row has no seat person, yet each of its
+        // sign-ins has its own credit limit.
+        let budget_person = monthly_limit::SeatPerson::new(
+            account_id,
+            context.person_id.as_deref(),
+            &context.bearer,
+        );
         let usage_snapshot = usage_http
             .and_then(|body| normalize_usage_snapshot(&body))
-            .map(|snapshot| self.settle_budget(seat, snapshot));
+            .map(|snapshot| self.settle_budget(&budget_person, snapshot));
         let local_now = Utc::now();
         let credits_snapshot = normalize_credits_tick(credits_http, local_now);
 
@@ -1356,20 +1367,15 @@ impl CodexProvider {
                 return FetchAttempt::failure(observed, Some(source.to_string()), error);
             }
         };
-        if let (Some(lookup), Some(url)) = (usage_snapshot.monthly_limit_lookup, monthly_limit_url)
-        {
-            // The person comes from the served credential, not from the seat: a
-            // workspace published as one row has no seat person, yet each of its
-            // sign-ins has its own limit.
-            let person = monthly_limit::SeatPerson::new(
-                account_id,
-                context.person_id.as_deref(),
-                &context.bearer,
+        if let Some(url) = monthly_limit_url.filter(|_| usage_snapshot.monthly_limit_wanted) {
+            let (limit, _refresh) = self.monthly_limits.read(
+                budget_person,
+                url,
+                &credentials,
+                &self.http,
+                Instant::now(),
             );
-            let (limit, _refresh) =
-                self.monthly_limits
-                    .read(person, url, &credentials, &self.http, Instant::now());
-            monthly_limit::publish(&mut usage_snapshot.pools, lookup, limit);
+            monthly_limit::publish(&mut usage_snapshot.pools, limit);
         }
         let facts = UsageFacts::from_usage(&usage_snapshot.usage, usage_snapshot.limit_reached);
         let reading =
@@ -3185,14 +3191,20 @@ mod individual_limit_tests {
     }
 
     /// `reached: true` is the workspace refusing further spend, so the pool is
-    /// marked unspendable.
+    /// marked unspendable, also when its amounts can't be read.
     #[test]
     fn a_reached_limit_marks_the_pool_unspendable() {
         let reached = POPULATED_LIMIT.replace(r#""reached": false"#, r#""reached": true"#);
-        let snapshot =
-            normalize_usage_snapshot(&body_with_spend_control(&reached)).expect("parses");
-        let pool = limit_pool(&snapshot).expect("the limit is published");
-        assert_eq!(pool.spendable, Some(false));
+        let unreadable = reached.replace(r#", "remaining": "749.5""#, "");
+        for (spend_control, left) in [(reached, Some(credit(7495, 1))), (unreadable, None)] {
+            let snapshot = settle(&budget_provider(), "acct-a", &spend_control);
+            let attempt = usage_attempt(None, "vault", snapshot, Utc::now());
+            let pools = attempt.pools.unwrap();
+            let pool = pools.iter().find(|pool| pool.id == "individual_limit");
+            let pool = pool.expect("the limit is published");
+            assert_eq!(pool.spendable, Some(false), "{spend_control}");
+            assert_eq!(pool.remaining, left);
+        }
     }
 
     /// The live sample from the reporter's account after it left the team plan
@@ -3278,7 +3290,8 @@ mod individual_limit_tests {
     fn settle(provider: &CodexProvider, account: &str, spend_control: &str) -> CodexUsageSnapshot {
         let snapshot =
             normalize_usage_snapshot(&body_with_spend_control(spend_control)).expect("parses");
-        provider.settle_budget(account, snapshot)
+        let person = monthly_limit::SeatPerson::new(account, Some("person-a"), "");
+        provider.settle_budget(&person, snapshot)
     }
 
     /// An unreadable budget keeps the account's last readable pool, so a
