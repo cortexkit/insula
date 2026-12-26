@@ -60,8 +60,17 @@ async fn without_a_vault_the_local_sign_ins_are_all_there_are() {
         let (accounts, complete) = after(&registry, seconds).await;
         assert_eq!(accounts, ["a"]);
         assert!(complete.is_empty(), "a vault may still be starting");
+        // An app keeps its request then, because the vault may have the account.
+        assert!(matches!(
+            registry.missing_account("codex"),
+            crate::codex_resets::SavedResetError::ProviderUnavailable(_)
+        ));
     }
     assert_eq!(after(&registry, 1).await.1, ["codex"]);
+    assert_eq!(
+        registry.missing_account("codex"),
+        crate::codex_resets::SavedResetError::UnknownAccount
+    );
 
     *login.lock().unwrap() = "b";
     let (accounts, complete) = after(&registry, 120).await;

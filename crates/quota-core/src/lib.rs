@@ -1454,10 +1454,12 @@ impl Registry {
         use vault_handles::VaultHandleState;
         let loader = self.vault_handle_loader.as_deref();
         // `NoVault` with a failure is a vault that has only refused so far, or that
-        // isn't running.
+        // isn't running, unless this is a computer without one.
         let vault_answered = loader.is_none_or(|loader| match loader.handle_state() {
             VaultHandleState::Answered => true,
-            VaultHandleState::NoVault => loader.enumeration_failure().is_none(),
+            VaultHandleState::NoVault => {
+                loader.no_vault_here() || loader.enumeration_failure().is_none()
+            }
             VaultHandleState::Awaiting => false,
         });
         let named_by_vault: HashSet<String> = loader
