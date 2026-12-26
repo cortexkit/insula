@@ -2936,9 +2936,10 @@ means the date was not stated.
 An unavailable or unreadable organization balance or a failed optional request
 leaves `spend` absent without affecting the member reading or the cookie's
 status. **One exception:** if the zero-cap window would read 100% used and the
-request for the organization's credits failed or was skipped, nobody knows whether
-there are any. The poll then fails as `upstream_failed`, and the last reading stays,
-marked as stale. Verified against
+request for the organization's credits got no answer, a 429 or a 5xx, or was skipped,
+nobody knows whether there are any. The poll then fails as `upstream_failed`, and the
+last reading stays, marked as stale. Any other status, such as 403 or 404 for a person
+without an organization, means that there are none. Verified against
 [CodexBar v0.88.0's organization balance fixtures](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
 and local mock servers, not a live account.
 
