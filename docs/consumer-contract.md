@@ -1198,6 +1198,11 @@ its scope alone does not tell you which models draw on it.
 Other registered providers publish no rate windows. Spend and credit pools are
 unchanged and do not carry `modelScope`.
 
+For `minimax`, the vault's `apikey:minimax-code` is the International Token
+Plan key and is sent only to that region. A listed `apikey:minimax-coding-plan`
+takes precedence, even if it is unreadable. The ordinary inference keys are not
+used to read the plan.
+
 **Proven by:** `scoped_weekly_limits_become_named_extra_windows`,
 `every_bucket_is_published_as_its_own_named_window`,
 `a_versioned_gemini_group_title_does_not_repeat_its_name_or_cadence`,

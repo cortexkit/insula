@@ -64,6 +64,9 @@ DELIBERATELY_UNCLAIMED = {
     "apikey:cerebras": "declined: the endpoint is Cloudflare-blocked and exposes "
     "no usage API",
     "apikey:fireworks-ai": "declined: no structured usage endpoint",
+    "apikey:minimax": "an inference key is not a Token Plan key",
+    "apikey:minimax-cn": "an inference key is not a Token Plan key",
+    "apikey:minimax-code-cn": "the catalogue and quota reader name different mainland hosts",
 }
 
 
@@ -231,6 +234,11 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:vercel", "apikey:vercel-ai-gateway:fixture", "apikey:vercel-budget")]
     [['vercel'], ['vercel'], ['vercel-budget']]
+
+    MiniMax reads Token Plan keys, not pay-as-you-go keys:
+
+    >>> [claims(cid, fams) for cid in ("apikey:minimax-code:fixture", "apikey:minimax-coding-plan", "apikey:minimax")]
+    [['minimax'], ['minimax'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

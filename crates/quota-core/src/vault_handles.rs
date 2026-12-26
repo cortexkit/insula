@@ -66,14 +66,10 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
     ("apikey:openai-session", "openai-platform"),
-    // Named after OpenCode's `minimax-coding-plan` provider id, as
-    // `apikey:kimi-for-coding` is: the record is the Coding Plan key OpenCode
-    // sends, and the vault cannot rename it (insula#29). There is deliberately
-    // no second, bare `apikey:minimax` family. Each family refuses a second
-    // deposit on its own, so two families mapping here would let one key under
-    // each through as two identity-less minimax slots, which the emission gate
-    // collapses into one unlabelled row.
+    // Both names hold Token Plan keys. The ordinary inference key is not a
+    // Token Plan credential and is not sent to the plan's endpoint.
     ("apikey:minimax-coding-plan", "minimax"),
+    ("apikey:minimax-code", "minimax"),
     // The Muse CLI's device-code login token (`dca:…`), deposited by hand: the
     // CLI keeps it in the macOS Keychain, which insula doesn't read.
     ("apikey:muse", "muse"),
@@ -124,6 +120,11 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// families named last. A deposit that is listed but can't be used still counts:
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    (
+        "apikey:minimax-code",
+        "minimax",
+        &["apikey:minimax-coding-plan"],
+    ),
     ("apikey:vercel-ai-gateway", "vercel", &["apikey:vercel"]),
     ("cookie:cursor.com", "cursor", &["oauth:cursor"]),
     (
@@ -1540,14 +1541,14 @@ mod tests {
         }));
     }
 
-    /// `apikey:minimax-coding-plan`, bare or labelled, routes to minimax; ids that
-    /// merely share its spelling or belong to another vendor do not. The bare
-    /// `apikey:minimax` is one of them: it is not a family here.
+    /// Only the Token Plan families route to MiniMax, with or without a suffix.
     #[test]
     fn the_minimax_api_key_routes_to_minimax_and_nothing_else_does() {
         for id in [
             "apikey:minimax-coding-plan",
             "apikey:minimax-coding-plan:main",
+            "apikey:minimax-code",
+            "apikey:minimax-code:main",
         ] {
             let loader = VaultHandleLoader::default();
             install(&loader, vec![row(id, "apikey")]);
@@ -1561,6 +1562,8 @@ mod tests {
         for id in [
             "apikey:minimax",
             "apikey:minimax:main",
+            "apikey:minimax-code-cn",
+            "apikey:minimax-cn",
             "apikey:minimax-coding-planx",
             "apikey:deepseek",
             "apikey:openai",

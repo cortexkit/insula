@@ -84,6 +84,15 @@ const ENUMERATED_UNSUPPORTED: &[(&str, &str)] = &[
         "apikey:fireworks-ai",
         "declined: no structured usage endpoint",
     ),
+    ("apikey:minimax", "an inference key is not a Token Plan key"),
+    (
+        "apikey:minimax-cn",
+        "an inference key is not a Token Plan key",
+    ),
+    (
+        "apikey:minimax-code-cn",
+        "the catalogue and quota reader name different mainland hosts",
+    ),
 ];
 
 #[path = "support/connection.rs"]
@@ -1145,17 +1154,22 @@ mod tests {
     /// is clean, so the checker reports neither an unmapped id nor a dark lane.
     #[test]
     fn the_minimax_api_key_routes_and_a_serving_row_is_clean() {
-        let report = evaluate(
-            granted(&["apikey:minimax-coding-plan:main"]),
-            usage(vec![healthy("minimax", "vault")]),
-            quota_core::vault_handles::CREDENTIAL_FAMILIES,
-            DUAL_LANE,
-            ENUMERATED_UNSUPPORTED,
-        );
-        let counts = report.counts.expect("a checked report has counts");
-        assert_eq!(counts.routed, 1, "{report:?}");
-        assert_eq!(counts.checked, 1, "{report:?}");
-        assert_eq!(report.exit_code, 0, "{report:?}");
+        for id in [
+            "apikey:minimax-coding-plan:main",
+            "apikey:minimax-code:fixture",
+        ] {
+            let report = evaluate(
+                granted(&[id]),
+                usage(vec![healthy("minimax", "vault")]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            );
+            assert_eq!(report.exit_code, 0, "{report:?}");
+            let counts = report.counts.expect("a checked report has counts");
+            assert_eq!(counts.routed, 1);
+            assert_eq!(counts.checked, 1);
+        }
     }
 
     #[test]

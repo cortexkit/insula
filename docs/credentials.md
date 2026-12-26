@@ -72,7 +72,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:synthetic` | `synthetic` |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
-| `apikey:minimax-coding-plan` | `minimax` |
+| `apikey:minimax-coding-plan`, `apikey:minimax-code` | `minimax` (the older `apikey:minimax-coding-plan` takes precedence; `apikey:minimax-code` is for the International Token Plan only) |
 | `apikey:muse` | `muse` |
 | `cookie:dev.meta.ai` | `muse` (idle-window enrichment only; `llama_dev_sess`) |
 | `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |

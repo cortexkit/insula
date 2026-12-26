@@ -1,7 +1,7 @@
 //! MiniMax coding-plan usage — API key from the credential vault or the environment.
 //!
-//! Credential: an `apikey:minimax-coding-plan` vault handle when one is granted (it replaces
-//! the environment lane), otherwise `MINIMAX_CODING_API_KEY` then
+//! Credential: `apikey:minimax-coding-plan`, then `apikey:minimax-code` from the
+//! vault. Without either, use `MINIMAX_CODING_API_KEY` then
 //! `MINIMAX_API_KEY` (`env::first_env`).
 //! Request: `GET {apiHost}/v1/api/openplatform/coding_plan/remains` with
 //! `Authorization: Bearer`, `accept`/`Content-Type: application/json`, and
@@ -52,6 +52,7 @@ pub const PROVIDER_NAME: &str = "minimax";
 
 const API_KEY_ENV: &[&str] = &["MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"];
 const REGION_ENV: &[&str] = &["MINIMAX_API_REGION"];
+const INTERNATIONAL_PLAN_FAMILY: &str = "apikey:minimax-code";
 
 const REMAINS_PATH: &str = "/v1/api/openplatform/coding_plan/remains";
 /// The account wallet, which reports prepaid balances rather than rate windows.
@@ -697,8 +698,7 @@ impl MinimaxProvider {
         }
     }
 
-    /// The host `MINIMAX_API_REGION` selects. Applies to both lanes: the region
-    /// is a property of where the account lives, not of where its key is kept.
+    /// The host `MINIMAX_API_REGION` selects for a key without a specified region.
     fn configured_base(&self, lookup: &impl Fn(&str) -> Option<OsString>) -> String {
         if region_is_china(lookup) {
             self.china_base.clone()
@@ -718,21 +718,30 @@ impl MinimaxProvider {
         api_key: &str,
         configured: String,
         lane: Lane,
+        try_china: bool,
     ) -> Result<(Usage, String), FetchError> {
         let (body, base) = match fetch_remains_once(&self.http, api_key, &configured, lane).await {
             Ok(body) => (body, configured),
-            Err(error) if may_be_wrong_region(&error) && configured == self.global_base => (
-                fetch_remains_once(&self.http, api_key, &self.china_base, lane).await?,
-                self.china_base.clone(),
-            ),
+            Err(error)
+                if try_china && may_be_wrong_region(&error) && configured == self.global_base =>
+            {
+                (
+                    fetch_remains_once(&self.http, api_key, &self.china_base, lane).await?,
+                    self.china_base.clone(),
+                )
+            }
             Err(error) => return Err(error),
         };
         Ok((normalize_usage(&body)?, base))
     }
 
-    async fn fetch_vault(&self, handle: &CredentialHandle, configured: String) -> FetchAttempt {
+    async fn fetch_vault(
+        &self,
+        handle: &CredentialHandle,
+        configured: String,
+        try_china: bool,
+    ) -> FetchAttempt {
         let started = Instant::now();
-        let handle_id = handle.stable_id();
         let Some(credential_source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(
                 crate::credential_source::VaultGetError::Permanent,
@@ -747,9 +756,7 @@ impl MinimaxProvider {
         {
             Ok(credential) => credential,
             Err(error) => {
-                eprintln!(
-                    "{LOG_TAG} warning: minimax vault credential.get failed ({handle_id}): {error:?}"
-                );
+                eprintln!("{LOG_TAG} warning: minimax vault credential.get failed: {error:?}");
                 return FetchAttempt::unverified_vault_failure(error);
             }
         };
@@ -759,7 +766,10 @@ impl MinimaxProvider {
             Err(error) => return FetchAttempt::failure(None, None, error),
         };
 
-        let (usage, base) = match self.fetch_usage(&api_key, configured, Lane::Vault).await {
+        let (usage, base) = match self
+            .fetch_usage(&api_key, configured, Lane::Vault, try_china)
+            .await
+        {
             Ok(value) => value,
             Err(error) => {
                 // Only a 401 is reported, and only the final answer's: a global
@@ -771,6 +781,26 @@ impl MinimaxProvider {
                     record_version,
                     &error,
                 );
+                let error = if try_china {
+                    error
+                } else {
+                    // Report what the refusal means without quoting the reply.
+                    match error {
+                        FetchError::ProviderStatus(status, _) => {
+                            FetchError::ProviderStatus(status, String::new())
+                        }
+                        FetchError::Unauthorized(_) => FetchError::Unauthorized(
+                            "MiniMax did not accept the Token Plan key".to_string(),
+                        ),
+                        FetchError::Upstream(_) => {
+                            FetchError::Upstream("MiniMax did not return quota".to_string())
+                        }
+                        FetchError::Decode(_) => {
+                            FetchError::Decode("MiniMax quota reply was not usable".to_string())
+                        }
+                        other => other,
+                    }
+                };
                 return FetchAttempt::failure(None, Some("vault".to_string()), error);
             }
         };
@@ -794,9 +824,17 @@ impl MinimaxProvider {
         handle: &CredentialHandle,
         lookup: impl Fn(&str) -> Option<OsString> + Send + Sync,
     ) -> FetchAttempt {
-        let configured = self.configured_base(&lookup);
         if handle.is_vault() {
-            return self.fetch_vault(handle, configured).await;
+            let international = handle.vault_credential_id().is_some_and(|id| {
+                crate::vault_handles::handle_id_names_family(id, INTERNATIONAL_PLAN_FAMILY)
+            });
+            // The catalogue's international plan key is bound to the global host.
+            let base = if international {
+                self.global_base.clone()
+            } else {
+                self.configured_base(&lookup)
+            };
+            return self.fetch_vault(handle, base, !international).await;
         }
         let started = Instant::now();
 
@@ -804,7 +842,9 @@ impl MinimaxProvider {
             let api_key = env::first_env_from(API_KEY_ENV, &lookup)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
 
-            let (usage, base) = self.fetch_usage(&api_key, configured, Lane::Local).await?;
+            let (usage, base) = self
+                .fetch_usage(&api_key, self.configured_base(&lookup), Lane::Local, true)
+                .await?;
             Ok((
                 ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage),
                 api_key,
@@ -1718,6 +1758,38 @@ mod vault_lane_tests {
                 "apikey"
             )],
             "only the vault lane may be enumerated once a vault key exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_catalogue_token_plan_key_stays_on_the_international_host() {
+        let id = "apikey:minimax-code:fixture";
+        let (base, request) = crate::loopback::serve_once(200, REMAINS.to_vec()).await;
+        let (source, _) = source(Ok(credential(b"stored-plan-key", 7)));
+        let provider = provider_at(Some(source), &base, UNREACHABLE);
+        provider
+            .handle_loader
+            .install_rows_for_test(&[(id, "apikey")]);
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider
+            .fetch_handle_from(
+                &handles[0],
+                env_of(&[("MINIMAX_API_REGION", "cn"), ("MINIMAX_API_KEY", "env-key")]),
+            )
+            .await;
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        assert!(attempt.usage.is_ok(), "{:?}", attempt.usage);
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("authorization: bearer stored-plan-key"));
+
+        let existing = "apikey:minimax-coding-plan";
+        provider
+            .handle_loader
+            .install_rows_for_test(&[(id, "apikey"), (existing, "apikey")]);
+        assert_eq!(
+            provider.handles().unwrap(),
+            [CredentialHandle::scoped(existing, "apikey")]
         );
     }
 
