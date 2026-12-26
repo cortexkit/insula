@@ -22,9 +22,11 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use crate::provider::{CredentialHandle, FetchAttempt};
+use crate::credential_source::{self, CredentialSource, VaultGetError};
+use crate::provider::{CredentialHandle, FetchAttempt, HandlesError};
+use crate::vault_handles::VaultHandleLoader;
 use crate::{
     env,
     http::JsonRequest,
@@ -413,20 +415,78 @@ fn normalize_response(body: &[u8]) -> Result<ProviderUsage, FetchError> {
 /// The NeuralWatt usage provider.
 pub struct NeuralWattProvider {
     http: reqwest::Client,
+    credential_source: Option<Arc<dyn CredentialSource>>,
+    handle_loader: Arc<VaultHandleLoader>,
+    vault_url: String,
 }
 
 impl NeuralWattProvider {
     pub fn new() -> Self {
+        Self::new_with_handle_loader(None, Arc::new(VaultHandleLoader::default()))
+    }
+
+    pub(crate) fn new_with_handle_loader(
+        credential_source: Option<Arc<dyn CredentialSource>>,
+        handle_loader: Arc<VaultHandleLoader>,
+    ) -> Self {
         Self {
             http: crate::http::provider_client(),
+            credential_source,
+            handle_loader,
+            vault_url: quota_url(url::Url::parse(DEFAULT_BASE).unwrap()).to_string(),
+        }
+    }
+
+    async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let Some(source) = self.credential_source.as_ref() else {
+            return FetchAttempt::unverified_vault_failure(VaultGetError::Permanent);
+        };
+        let mut credential = match credential_source::get_vault_credential(
+            source,
+            handle,
+            credential_source::VAULT_READ_MIN_TTL_MS,
+        )
+        .await
+        {
+            Ok(credential) => credential,
+            Err(error) => return FetchAttempt::unverified_vault_failure(error),
+        };
+        let api_key = match credential_source::take_utf8_payload(&mut credential.payload) {
+            Ok(key) => key,
+            Err(error) => return FetchAttempt::failure(None, Some("vault".to_string()), error),
+        };
+        // A local URL override may point to a proxy. Only the local key can use it.
+        let result = JsonRequest::get(&self.vault_url)
+            .bearer(&api_key)
+            .timeout(Duration::from_secs(15))
+            .send_provider_status_first(&self.http, PROVIDER_NAME)
+            .await
+            .and_then(|response| normalize_response(&response.body));
+        match result {
+            Ok(mut entry) => {
+                entry.source = Some("vault".to_string());
+                FetchAttempt::from_provider_usage(Ok(entry))
+            }
+            Err(error) => {
+                credential_source::report_vault_auth_failure(
+                    Some(source),
+                    handle,
+                    credential.record_version,
+                    &error,
+                );
+                FetchAttempt::failure(None, Some("vault".to_string()), error)
+            }
         }
     }
 
     async fn fetch_handle_from(
         &self,
-        _handle: &CredentialHandle,
+        handle: &CredentialHandle,
         lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> FetchAttempt {
+        if handle.is_vault() {
+            return self.fetch_vault(handle).await;
+        }
         let result: Result<ProviderUsage, FetchError> = async {
             let api_key = env::first_env_from(API_KEY_ENV, &lookup)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
@@ -469,6 +529,16 @@ impl UsageProvider for NeuralWattProvider {
         PROVIDER_NAME
     }
 
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        if self.credential_source.is_some() {
+            let handles = self.handle_loader.neuralwatt_handles()?;
+            if !handles.is_empty() {
+                return Ok(handles);
+            }
+        }
+        Ok(vec![CredentialHandle::implicit()])
+    }
+
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         self.fetch_handle_from(handle, |key| std::env::var_os(key))
             .await
@@ -478,6 +548,38 @@ impl UsageProvider for NeuralWattProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_stored_neuralwatt_key_reads_quota_without_using_local_settings() {
+        use crate::credential_source::testkit::{credential, fixed_read};
+
+        let id = "apikey:neuralwatt:fixture";
+        let (base, request) = crate::loopback::serve_once(200, PREPAID_WITH_WINDOWS.to_vec()).await;
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(id, "apikey")]);
+        let (source, _) = fixed_read(Ok(credential(b"stored-quota-key", 4)));
+        let mut provider = NeuralWattProvider::new_with_handle_loader(Some(source), loader);
+        provider.vault_url = format!("{base}/v1/quota");
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider
+            .fetch_handle_from(&handles[0], |_| {
+                panic!("a vault read must not consult the environment")
+            })
+            .await;
+        assert!(attempt.usage.is_ok());
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/quota "));
+        assert!(request.contains("authorization: bearer stored-quota-key"));
+
+        let (refusing_source, _) = fixed_read(Err(VaultGetError::Locked));
+        provider.credential_source = Some(refusing_source);
+        let attempt = provider
+            .fetch_handle_from(&handles[0], |_| panic!("a withheld key must not fall back"))
+            .await;
+        assert!(attempt.usage.is_err());
+    }
 
     // CodexBar v0.84.0, TestsPlugin/NeuralWattPluginTests.swift, first fixture.
     const PREPAID_WITH_WINDOWS: &[u8] = br#"{

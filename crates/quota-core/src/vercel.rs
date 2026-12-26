@@ -41,7 +41,7 @@
 //! provider's entries into a single unlabelled one, so one lane's reading would
 //! hide the other's.
 //!
-//! Credential: a vault deposit under `apikey:vercel` when one exists, otherwise
+//! Credential: a vault deposit under `apikey:vercel` or `apikey:vercel-ai-gateway`, otherwise
 //! `AI_GATEWAY_API_KEY`, the variable upstream and models.dev both document.
 
 use async_trait::async_trait;
@@ -484,7 +484,7 @@ impl VercelProvider {
                 None,
                 Some("vault".to_string()),
                 FetchError::CredentialUnusable(
-                    "the apikey:vercel deposit holds no AI Gateway key".to_string(),
+                    "the vault deposit holds no AI Gateway key".to_string(),
                 ),
             );
         }
@@ -512,7 +512,9 @@ impl VercelProvider {
             return FetchAttempt::failure(
                 None,
                 None,
-                FetchError::NoSession(format!("no {KEY_ENV} and no apikey:vercel vault deposit")),
+                FetchError::NoSession(format!(
+                    "no {KEY_ENV} and no apikey:vercel or apikey:vercel-ai-gateway vault deposit"
+                )),
             );
         };
         let result = JsonRequest::get(self.credits_url())
@@ -719,6 +721,49 @@ mod tests {
         assert_eq!(requests[0].path, "/v1/credits");
         assert_eq!(requests[0].authorization.as_deref(), Some("Bearer gw-key"));
         assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_catalogue_gateway_key_reads_credits_unless_the_existing_key_is_listed() {
+        let id = "apikey:vercel-ai-gateway:fixture";
+        let (base, served) = routes(|_, _| (200, CREDITS.as_bytes().to_vec())).await;
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(id, "apikey")]);
+        let (source, _) = MockSource::serving(&[(id, credential("stored-gateway-key", 4))]);
+        let provider = provider(
+            Some(source),
+            Arc::clone(&loader),
+            &base,
+            &[(KEY_ENV, "env-gateway-key")],
+        );
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider.fetch_handle(&handles[0]).await;
+        assert!(attempt.usage.is_ok());
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        {
+            let requests = served.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].path, "/v1/credits");
+            assert_eq!(
+                requests[0].authorization.as_deref(),
+                Some("Bearer stored-gateway-key")
+            );
+        }
+
+        let second = "apikey:vercel-ai-gateway:second";
+        loader.install_rows_for_test(&[(id, "apikey"), (second, "apikey")]);
+        assert!(loader.refused_deposits(PROVIDER_NAME).is_some());
+        loader.install_rows_for_test(&[
+            (id, "apikey"),
+            (second, "apikey"),
+            ("apikey:vercel", "apikey"),
+        ]);
+        assert_eq!(provider.handles().unwrap(), [vault_handle()]);
+        assert!(loader.refused_deposits(PROVIDER_NAME).is_none());
+        let warning = loader.warning().unwrap();
+        assert!(warning.contains("skipped 2 `apikey:vercel-ai-gateway` deposits"));
+        assert!(!warning.contains(id) && !warning.contains(second));
     }
 
     #[tokio::test]

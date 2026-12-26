@@ -1198,6 +1198,11 @@ its scope alone does not tell you which models draw on it.
 Other registered providers publish no rate windows. Spend and credit pools are
 unchanged and do not carry `modelScope`.
 
+For `minimax`, the vault's `apikey:minimax-code` is the International Token
+Plan key and is sent only to that region. A listed `apikey:minimax-coding-plan`
+takes precedence, even if it is unreadable. The ordinary inference keys are not
+used to read the plan.
+
 **Proven by:** `scoped_weekly_limits_become_named_extra_windows`,
 `every_bucket_is_published_as_its_own_named_window`,
 `a_versioned_gemini_group_title_does_not_repeat_its_name_or_cadence`,
@@ -1291,12 +1296,18 @@ unchanged and do not carry `modelScope`.
   as `secondary`, or as `primary` when it is the only kind. Any further limit is
   a named extra whose id is made of its kind and length in minutes, such as
   `tokens-1440m` or `tools-1440m`.
+  The vault's `apikey:zai` and `apikey:zhipu-coding-plan` keys are read only at
+  their respective international and mainland quota endpoints. If both families
+  are listed, the international key takes precedence. URL and team overrides and
+  the separate personal balance request apply only to the environment key.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
 - **`kimi-for-coding`** publishes a weekly window only when the plan has one. Kimi
   still sends an old weekly counter at 0% for a plan without it, and that isn't
   published: `primary` is then absent, and the 5-hour window stays in `secondary`.
+  The vault's `apikey:kimi-code-plan-cn` key reads these same windows when neither
+  of the older Kimi coding key families is listed. The Kimi OAuth login is not used.
 - **`kimi-for-coding`** and **`kimi`** publish the membership's monthly total as
   the named extra `kimi-monthly`, with `windowKind: "monthly"` and no
   `windowMinutes`, whether an API key or a web session supplied it. For
@@ -2270,8 +2281,10 @@ provider, the identity-less one would collapse both into one unlabelled entry
 ([9.1](#an-absent-account-is-never-a-statement-that-the-account-is-gone)).
 Each entry fails, goes stale and recovers on its own.
 
-**`vercel`**, from the AI Gateway key (`apikey:vercel` or
-`AI_GATEWAY_API_KEY`), sent only to `ai-gateway.vercel.sh`:
+**`vercel`**, from the AI Gateway key, sent only to `ai-gateway.vercel.sh`.
+The vault reads `apikey:vercel` before `apikey:vercel-ai-gateway`; it reads
+`AI_GATEWAY_API_KEY` only when neither family is listed. An unreadable or
+rejected preferred key does not switch the reading to another key:
 
 ```json
 "usage": {},
@@ -2653,8 +2666,9 @@ fixtures and local loopback transport, not a live Tripo account.
 
 ### 7.18 `neuralwatt`: reported prepaid USD beside kWh and key allowances
 
-`neuralwatt` reads `GET https://api.neuralwatt.com/v1/quota` once with
-`NEURALWATT_API_KEY`. Alongside the existing subscription kWh window and
+`neuralwatt` reads `GET https://api.neuralwatt.com/v1/quota` once with the
+stored `apikey:neuralwatt`. It uses `NEURALWATT_API_KEY` only when there is no
+vault deposit. A URL override applies only to the environment key. Alongside the subscription kWh window and
 key-allowance extra window, a reported `balance.credits_remaining_usd`
 publishes:
 

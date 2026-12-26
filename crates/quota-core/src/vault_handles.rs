@@ -4,7 +4,7 @@
 //! scoped-list call and installs its result here before asking any provider for
 //! handles. Reads never perform I/O and never clear the retained snapshot.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("antigravity:google", "antigravity"),
     ("kimi-for-coding", "kimi-for-coding"),
     ("apikey:kimi-for-coding", "kimi-for-coding"),
+    ("apikey:kimi-code-plan-cn", "kimi-for-coding"),
     ("cookie:ampcode.com", "amp"),
     ("oauth:cursor", "cursor"),
     ("cookie:cursor.com", "cursor"),
@@ -62,18 +63,17 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("apikey:siliconflow-cn", "siliconflow-cn"),
     ("cookie:cloud.siliconflow.cn", "siliconflow-cn"),
     ("apikey:synthetic", "synthetic"),
+    ("apikey:neuralwatt", "neuralwatt"),
+    ("apikey:zai", "zai"),
+    ("apikey:zhipu-coding-plan", "zai"),
     ("apikey:openrouter", "openrouter"),
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
     ("apikey:openai-session", "openai-platform"),
-    // Named after OpenCode's `minimax-coding-plan` provider id, as
-    // `apikey:kimi-for-coding` is: the record is the Coding Plan key OpenCode
-    // sends, and the vault cannot rename it (insula#29). There is deliberately
-    // no second, bare `apikey:minimax` family. Each family refuses a second
-    // deposit on its own, so two families mapping here would let one key under
-    // each through as two identity-less minimax slots, which the emission gate
-    // collapses into one unlabelled row.
+    // Both names hold Token Plan keys. The ordinary inference key is not a
+    // Token Plan credential and is not sent to the plan's endpoint.
     ("apikey:minimax-coding-plan", "minimax"),
+    ("apikey:minimax-code", "minimax"),
     // The Muse CLI's device-code login token (`dca:…`), deposited by hand: the
     // CLI keeps it in the macOS Keychain, which insula doesn't read.
     ("apikey:muse", "muse"),
@@ -83,6 +83,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // team id for the personal budget: the two credentials go to different
     // hosts and are read by different providers.
     ("apikey:vercel", "vercel"),
+    ("apikey:vercel-ai-gateway", "vercel"),
     ("apikey:vercel-budget", "vercel-budget"),
     // A Soniox organization API key. Project keys cannot read organization
     // billing, so a project key deposited here reads as credential_rejected.
@@ -123,6 +124,18 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// families named last. A deposit that is listed but can't be used still counts:
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    (
+        "apikey:kimi-code-plan-cn",
+        "kimi-for-coding",
+        &["apikey:kimi-for-coding", "kimi-for-coding"],
+    ),
+    ("apikey:zhipu-coding-plan", "zai", &["apikey:zai"]),
+    (
+        "apikey:minimax-code",
+        "minimax",
+        &["apikey:minimax-coding-plan"],
+    ),
+    ("apikey:vercel-ai-gateway", "vercel", &["apikey:vercel"]),
     ("cookie:cursor.com", "cursor", &["oauth:cursor"]),
     (
         SILICONFLOW_CN_COOKIE,
@@ -137,6 +150,17 @@ const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
     (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", MIMO_TOKEN_PLANS),
     (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", &[MIMO_CONSOLE_COOKIE]),
 ];
+
+/// Whether a different family takes precedence for this reader. The listing,
+/// not the ability to fetch a key, decides which family owns the lane.
+pub fn family_is_outranked(family: &str, provider: &str, present: impl Fn(&str) -> bool) -> bool {
+    OUTRANKED_FAMILIES
+        .iter()
+        .filter(|(lower, reader, _)| *lower == family && *reader == provider)
+        .flat_map(|(_, _, better)| *better)
+        .copied()
+        .any(present)
+}
 
 /// Several deposits of one family whose owners can't be told apart. None of
 /// them is read, which is not the same as none being stored.
@@ -272,6 +296,8 @@ enum ProviderKind {
     SiliconFlow,
     SiliconFlowCn,
     Synthetic,
+    NeuralWatt,
+    Zai,
     OpenRouter,
     OpenAIPlatform,
     MiniMax,
@@ -298,6 +324,7 @@ struct ProviderHandleSnapshot {
     /// The providers whose own lane is refused. A family that a provider ignores
     /// because of a better one isn't among them.
     refused: HashMap<ProviderKind, RefusedDeposits>,
+    outranked: BTreeMap<(&'static str, &'static str), usize>,
 }
 
 impl ProviderHandleSnapshot {
@@ -526,6 +553,15 @@ impl VaultHandleLoader {
             .map(|row| row.credential_id.clone())
             .collect();
         let (mapped, mapping_warning) = map_handles(&snapshot.rows);
+        for (&(family, provider), &count) in &mapped.outranked {
+            if state.mapped.outranked.get(&(family, provider)) != Some(&count) {
+                eprintln!(
+                    "{} {}",
+                    crate::LOG_TAG,
+                    skipped_family(family, provider, count)
+                );
+            }
+        }
         state.warning = if snapshot.rows.is_empty() {
             Some("scoped grant is empty".to_string())
         } else {
@@ -796,6 +832,14 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Synthetic)
     }
 
+    pub fn neuralwatt_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::NeuralWatt)
+    }
+
+    pub fn zai_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Zai)
+    }
+
     pub fn openai_platform_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::OpenAIPlatform)
     }
@@ -968,6 +1012,8 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "siliconflow" => Some(ProviderKind::SiliconFlow),
         "siliconflow-cn" => Some(ProviderKind::SiliconFlowCn),
         "synthetic" => Some(ProviderKind::Synthetic),
+        "neuralwatt" => Some(ProviderKind::NeuralWatt),
+        "zai" => Some(ProviderKind::Zai),
         "openrouter" => Some(ProviderKind::OpenRouter),
         "openai-platform" => Some(ProviderKind::OpenAIPlatform),
         "minimax" => Some(ProviderKind::MiniMax),
@@ -1006,9 +1052,16 @@ pub fn handle_id_names_family(id: &str, prefix: &str) -> bool {
 }
 
 fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<String>) {
+    let outranked = |family: &str, provider: &str| {
+        family_is_outranked(family, provider, |better| {
+            rows.iter()
+                .any(|row| handle_id_names_family(&row.credential_id, better))
+        })
+    };
     let mut refused_families: Vec<(&'static str, Vec<&str>)> = CREDENTIAL_FAMILIES
         .iter()
         .filter(|(prefix, _)| prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
+        .filter(|(prefix, provider)| !outranked(prefix, provider))
         // Console sessions resolve an organization UUID before publishing. Other
         // cookie/key lanes cannot distinguish two deposits from the same owner.
         .filter(|(prefix, _)| *prefix != "cookie:platform.claude.com")
@@ -1046,17 +1099,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
-    let outranked = |family: &str, provider: &str| {
-        OUTRANKED_FAMILIES
-            .iter()
-            .filter(|(lower, reader, _)| *lower == family && *reader == provider)
-            .flat_map(|(_, _, better)| *better)
-            .any(|better| {
-                rows.iter()
-                    .any(|row| handle_id_names_family(&row.credential_id, better))
-            })
-    };
-
     let mut mapped = ProviderHandleSnapshot::default();
     for (family, provider) in CREDENTIAL_FAMILIES {
         let refused = refused_families.iter().find(|(name, _)| name == family);
@@ -1074,7 +1116,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     refused_families.dedup_by(|later, earlier| later.1 == earlier.1);
 
     let mut unsupported = Vec::new();
-    let mut ignored_cursor_cookie = Vec::new();
     for row in rows {
         // Enrichment deposits are read from the snapshot by the matching usage
         // lane. Enumerating one would collapse labelled Claude usage into an
@@ -1084,9 +1125,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
             .iter()
             .any(|(family, _)| handle_id_names_family(&row.credential_id, family))
         {
-            continue;
-        }
-        if refused_ids.contains(row.credential_id.as_str()) {
             continue;
         }
         let readers: Vec<_> = CREDENTIAL_FAMILIES
@@ -1099,9 +1137,12 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         }
         for (family, provider) in readers {
             if outranked(family, provider) {
-                if *provider == "cursor" {
-                    ignored_cursor_cookie.push(row.credential_id.clone());
+                if family.starts_with("apikey:") || *provider == "cursor" {
+                    *mapped.outranked.entry((family, provider)).or_default() += 1;
                 }
+                continue;
+            }
+            if refused_ids.contains(row.credential_id.as_str()) {
                 continue;
             }
             if let Some(kind) = provider_kind(provider) {
@@ -1121,12 +1162,8 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
             ids.join(",")
         ));
     }
-    if !ignored_cursor_cookie.is_empty() {
-        ignored_cursor_cookie.sort();
-        warnings.push(format!(
-            "ignored cursor cookie deposits because oauth:cursor is present [{}]",
-            ignored_cursor_cookie.join(",")
-        ));
+    for (&(family, provider), &count) in &mapped.outranked {
+        warnings.push(skipped_family(family, provider, count));
     }
     if !unsupported.is_empty() {
         unsupported.sort();
@@ -1137,6 +1174,15 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     }
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     (mapped, warning)
+}
+
+fn skipped_family(family: &str, provider: &str, count: usize) -> String {
+    if provider == "cursor" {
+        return format!(
+            "ignored cursor cookie deposits (`{family}`, {count}) because oauth:cursor is present"
+        );
+    }
+    format!("{provider}: skipped {count} `{family}` deposits because a preferred family is present")
 }
 
 #[cfg(test)]
@@ -1517,14 +1563,14 @@ mod tests {
         }));
     }
 
-    /// `apikey:minimax-coding-plan`, bare or labelled, routes to minimax; ids that
-    /// merely share its spelling or belong to another vendor do not. The bare
-    /// `apikey:minimax` is one of them: it is not a family here.
+    /// Only the Token Plan families route to MiniMax, with or without a suffix.
     #[test]
     fn the_minimax_api_key_routes_to_minimax_and_nothing_else_does() {
         for id in [
             "apikey:minimax-coding-plan",
             "apikey:minimax-coding-plan:main",
+            "apikey:minimax-code",
+            "apikey:minimax-code:main",
         ] {
             let loader = VaultHandleLoader::default();
             install(&loader, vec![row(id, "apikey")]);
@@ -1538,6 +1584,8 @@ mod tests {
         for id in [
             "apikey:minimax",
             "apikey:minimax:main",
+            "apikey:minimax-code-cn",
+            "apikey:minimax-cn",
             "apikey:minimax-coding-planx",
             "apikey:deepseek",
             "apikey:openai",

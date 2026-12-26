@@ -64,6 +64,14 @@ DELIBERATELY_UNCLAIMED = {
     "apikey:cerebras": "declined: the endpoint is Cloudflare-blocked and exposes "
     "no usage API",
     "apikey:fireworks-ai": "declined: no structured usage endpoint",
+    "apikey:minimax": "an inference key is not a Token Plan key",
+    "apikey:minimax-cn": "an inference key is not a Token Plan key",
+    "apikey:minimax-code-cn": "the catalogue and quota reader name different mainland hosts",
+    "apikey:zai-api": "a standard inference key is not a Coding Plan key",
+    "apikey:zhipuai": "the personal balance host is not listed for this key",
+    "oauth:kimi": "quota endpoint support for the OAuth token is not established",
+    "apikey:moonshot": "an inference key is not a Kimi Coding Plan key",
+    "apikey:moonshotai-cn": "an inference key is not a Kimi Coding Plan key",
 }
 
 
@@ -226,6 +234,25 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:sakana", "apikey:sakana:fixture", "apikey:sakana-other", "cookie:console.sakana.ai")]
     [['sakana'], ['sakana'], [], []]
+
+    Vercel Gateway keys and personal budget tokens have separate readers:
+
+    >>> [claims(cid, fams) for cid in ("apikey:vercel", "apikey:vercel-ai-gateway:fixture", "apikey:vercel-budget")]
+    [['vercel'], ['vercel'], ['vercel-budget']]
+
+    MiniMax reads Token Plan keys, not pay-as-you-go keys:
+
+    >>> [claims(cid, fams) for cid in ("apikey:minimax-code:fixture", "apikey:minimax-coding-plan", "apikey:minimax")]
+    [['minimax'], ['minimax'], []]
+
+    >>> claims("apikey:neuralwatt:fixture", fams)
+    ['neuralwatt']
+
+    >>> [claims(cid, fams) for cid in ("apikey:zai:fixture", "apikey:zhipu-coding-plan", "apikey:zai-api")]
+    [['zai'], ['zai'], []]
+
+    >>> [claims(cid, fams) for cid in ("apikey:kimi-code-plan-cn:fixture", "oauth:kimi")]
+    [['kimi-for-coding'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

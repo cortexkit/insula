@@ -48,7 +48,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:platform.claude.com` | `claude-console` |
 | `oauth:xai` | `grok` |
 | `antigravity:google` | `antigravity` |
-| `kimi-for-coding`, `apikey:kimi-for-coding` | `kimi-for-coding` |
+| `kimi-for-coding`, `apikey:kimi-for-coding`, `apikey:kimi-code-plan-cn` | `kimi-for-coding` (either older family takes precedence over `apikey:kimi-code-plan-cn`) |
 | `cookie:kimi.com` | `kimi-for-coding` (subscription extras only) |
 | `oauth:cursor`, `cookie:cursor.com` | `cursor` |
 | `cookie:ampcode.com` | `amp` |
@@ -70,12 +70,14 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:siliconflow-cn` | `siliconflow-cn` (China API key, `.cn`, CNY) |
 | `cookie:cloud.siliconflow.cn` | `siliconflow-cn` (China console session, only when no China API key is present) |
 | `apikey:synthetic` | `synthetic` |
+| `apikey:neuralwatt` | `neuralwatt` (the NeuralWatt API key) |
+| `apikey:zai`, `apikey:zhipu-coding-plan` | `zai` (international and mainland Coding Plan keys respectively; `apikey:zai` takes precedence) |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
-| `apikey:minimax-coding-plan` | `minimax` |
+| `apikey:minimax-coding-plan`, `apikey:minimax-code` | `minimax` (the older `apikey:minimax-coding-plan` takes precedence; `apikey:minimax-code` is for the International Token Plan only) |
 | `apikey:muse` | `muse` |
 | `cookie:dev.meta.ai` | `muse` (idle-window enrichment only; `llama_dev_sess`) |
-| `apikey:vercel` | `vercel` (the AI Gateway key) |
+| `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |
 | `apikey:vercel-budget` | `vercel-budget` (an access token and team id) |
 | `apikey:soniox` | `soniox` (an organization API key) |
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
@@ -297,7 +299,9 @@ or file below.
 The Vercel personal budget needs an access token and the team whose budget it
 reads, so its deposit under `apikey:vercel-budget` is a JSON object,
 `{"token": "<access token>", "team_id": "<team id or slug>"}`. The AI Gateway
-key for the team's credit balance is a separate deposit under `apikey:vercel`.
+key for the team's credit balance is a separate deposit. `ck auth login` stores
+it as `apikey:vercel-ai-gateway`. If the older `apikey:vercel` family is also
+listed, that one is read instead, even if the vault can't serve it.
 They are separate families, never one id with an account suffix: each
 credential is sent only to its own host.
 
