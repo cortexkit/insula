@@ -401,6 +401,21 @@ impl SlotStore {
             .collect()
     }
 
+    /// Clone the slots of one vault credential, of whatever type it is listed as.
+    pub(crate) fn slots_for_credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+    ) -> Vec<(SlotKey, ProviderSlot)> {
+        self.slots
+            .iter()
+            .filter(|(key, _)| {
+                key.provider == provider && key.handle.vault_credential_id() == Some(credential_id)
+            })
+            .map(|(key, slot)| (key.clone(), slot.clone()))
+            .collect()
+    }
+
     /// Refresh every lane for the redeemed identity, not only the chosen handle:
     /// a duplicate lane must not keep serving its pre-reset credit count.
     ///
@@ -1238,6 +1253,35 @@ mod redeem_due_tests {
     use super::*;
     use crate::provider::AccountObservation;
     use std::time::Duration;
+
+    /// The type isn't part of what a reply names, so every type matches. Another
+    /// provider's record and a local lane of the same name don't.
+    #[test]
+    fn a_credential_finds_its_slots_of_every_type_and_no_others() {
+        let mut store = SlotStore::new(Instant::now());
+        let wanted = [
+            CredentialHandle::scoped("oauth:anthropic", "apikey"),
+            CredentialHandle::scoped("oauth:anthropic", "oauth"),
+        ];
+        let others = [
+            CredentialHandle::scoped("oauth:anthropic:second", "oauth"),
+            CredentialHandle::new("oauth:anthropic"),
+        ];
+        let handles = [wanted.clone(), others].concat();
+        store.reconcile("claude", &handles, Instant::now());
+        store.reconcile("codex", &wanted, Instant::now());
+
+        let mut found: Vec<_> = store
+            .slots_for_credential("claude", "oauth:anthropic")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        found.sort_by_key(|key| key.handle.vault_credential_type().map(str::to_string));
+        assert_eq!(found, wanted.map(|handle| SlotKey::new("claude", handle)));
+        assert!(store
+            .slots_for_credential("claude", "oauth:absent")
+            .is_empty());
+    }
 
     /// A redeemed account is polled on the next tick even while reply readings
     /// are deferring its poll. Seen live: a phone redeem at 17:19:38Z left the

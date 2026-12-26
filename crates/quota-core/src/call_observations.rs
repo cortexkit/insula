@@ -164,14 +164,7 @@ impl Registry {
         }
         let now = scheduler_now();
         let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-        let slots: Vec<_> = store
-            .snapshot()
-            .into_iter()
-            .filter(|(key, _)| {
-                key.provider == observation.provider
-                    && key.handle.vault_credential_id() == Some(observation.credential_id.as_str())
-            })
-            .collect();
+        let slots = store.slots_for_credential(&observation.provider, &observation.credential_id);
         if slots.is_empty() {
             return Err("unknown_credential");
         }
