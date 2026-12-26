@@ -1232,9 +1232,9 @@ impl Registry {
     /// account's rows don't carry is an unknown account: a named person is
     /// never widened to the whole workspace. Ignored for Claude.
     ///
-    /// Callers give a request up when the account is unknown, so that is said
-    /// only when every sign-in of the provider is known; see
-    /// [`Self::missing_account`].
+    /// The apps drop a request whose account is unknown, so that is said only
+    /// once the owner of every sign-in of the provider is known. Before that the
+    /// answer is `ProviderUnavailable`, and they send the same request again.
     pub async fn use_saved_reset(
         &self,
         provider: &str,
@@ -1364,9 +1364,9 @@ impl Registry {
                 .any(|(key, slot)| key.provider == provider && slot.account_id() == Some(account))
     }
 
-    /// The refusal for an account that no sign-in was found for. The account is
-    /// unknown only when it's known whose each of the provider's sign-ins is.
-    /// Until then it may be one of them, and the caller has to keep its request.
+    /// The refusal for an account that no sign-in was found for. While the owner
+    /// of one of the provider's sign-ins isn't known, it may be this account, and
+    /// the caller has to keep its request.
     fn missing_account(&self, provider: &str) -> codex_resets::SavedResetError {
         use vault_handles::VaultHandleState;
         let loader = self.vault_handle_loader.as_deref();
