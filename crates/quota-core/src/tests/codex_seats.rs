@@ -230,6 +230,46 @@ async fn an_ended_sign_in_keeps_its_account_and_person() {
     assert_eq!(ended.credential_ref.as_deref(), Some(OTHER_SEAT));
 }
 
+/// Both seats were read before their sign-ins ended. Each keeps its own row, now
+/// with the verdict.
+#[tokio::test]
+async fn seats_that_end_after_a_reading_keep_their_people() {
+    let seats = |state| {
+        vec![
+            seat_row(ORIGINAL, Some(FIRST), state),
+            seat_row(OTHER_SEAT, Some(SECOND), state),
+        ]
+    };
+    let loader = listed(seats("active"));
+    let registry = seat_registry(SeatProvider::new(Arc::clone(&loader)));
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)], "{rows:?}");
+    assert!(complete);
+
+    loader.install_snapshot(
+        ScopedSnapshot {
+            grants: 1,
+            rows: seats("needs_reauth"),
+        },
+        Instant::now(),
+    );
+    for turn in 1..=2 {
+        let (rows, complete) = published(&registry).await;
+        assert_eq!(
+            persons(&rows),
+            [Some(FIRST), Some(SECOND)],
+            "turn {turn}: {rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.0 == WORKSPACE));
+        assert!(complete, "turn {turn}");
+        let entries = registry.usage_snapshot(Some("codex")).await.entries;
+        for entry in entries {
+            assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
+            assert!(entry.usage.is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_retired_row_without_a_person_does_not_block_the_split() {
     let loader = listed(vec![

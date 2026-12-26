@@ -1,0 +1,141 @@
+//! A sign-in that the vault lists as ended shows the vault's verdict, whatever
+//! its slot showed before.
+
+use super::*;
+
+const ID: &str = "oauth:anthropic";
+
+/// Claude with one sign-in, which fails every fetch with `error`.
+struct FailingSignIn {
+    error: fn() -> FetchError,
+    fetches: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl UsageProvider for FailingSignIn {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok(vec![CredentialHandle::scoped(ID, "oauth")])
+    }
+
+    async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        FetchAttempt::failure(
+            Some(AccountObservation::new(Some("account-a".into()), Some(1))),
+            Some("vault".into()),
+            (self.error)(),
+        )
+    }
+}
+
+fn listing(
+    version: u64,
+    state: &str,
+    account: Option<&str>,
+) -> Result<ScopedSnapshot, VaultGetError> {
+    Ok(scoped_snapshot(
+        1,
+        vec![ScopedRowState {
+            account_id: account.map(str::to_string),
+            ..scoped_row(ID, "oauth", version, state)
+        }],
+    ))
+}
+
+#[tokio::test]
+async fn an_ended_sign_in_replaces_an_earlier_failure() {
+    let failures: [(fn() -> FetchError, &str); 2] = [
+        (
+            || FetchError::ProviderStatus(401, String::new()),
+            "credential_rejected",
+        ),
+        (|| FetchError::Decode("no windows".into()), "decode_failed"),
+    ];
+    for (error, class) in failures {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let provider = FailingSignIn {
+            error,
+            fetches: Arc::clone(&fetches),
+        };
+        let source = ScriptedScopedSource::new(vec![
+            listing(1, "active", Some("account-a")),
+            listing(1, "needs_reauth", Some("account-a")),
+            listing(1, "needs_reauth", Some("account-a")),
+            // Somebody else signs in under the same id, and that ends as well.
+            listing(2, "needs_reauth", Some("account-b")),
+            listing(2, "needs_reauth", Some("account-b")),
+        ]);
+        let registry = scoped_registry(
+            vec![Box::new(provider)],
+            Arc::new(VaultHandleLoader::default()),
+            Arc::new(source),
+        );
+        let handle = CredentialHandle::scoped(ID, "oauth");
+
+        tick(&registry).await;
+        let entries = registry.get_usage(None).await;
+        assert_eq!(entries[0].error_class.as_deref(), Some(class));
+        let backoff_ends = slot_for(&registry, &handle).next_due_at;
+
+        for account in ["account-a", "account-b"] {
+            let mut failures = Vec::new();
+            for _ in 0..2 {
+                tick(&registry).await;
+                let snapshot = registry.usage_snapshot(None).await;
+                assert_eq!(snapshot.entries.len(), 1);
+                let entry = &snapshot.entries[0];
+                assert_eq!(
+                    entry.error_class.as_deref(),
+                    Some("credential_unusable"),
+                    "after {class}"
+                );
+                assert_eq!(entry.account.as_deref(), Some(account));
+                assert_eq!(complete_set(&snapshot), ["claude"]);
+                failures.push(slot_for(&registry, &handle).retry_count);
+            }
+            assert_eq!(
+                failures[0], failures[1],
+                "the same listing again is not another failure"
+            );
+        }
+        assert_eq!(slot_for(&registry, &handle).next_due_at, backoff_ends);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Where the listing names no account, an earlier label isn't kept: the ended
+/// sign-in could be somebody else's.
+#[tokio::test]
+async fn an_ended_sign_in_without_a_listed_account_is_shown_once_without_a_label() {
+    let provider = FailingSignIn {
+        error: || FetchError::ProviderStatus(401, String::new()),
+        fetches: Arc::new(AtomicUsize::new(0)),
+    };
+    let source = ScriptedScopedSource::new(vec![
+        listing(1, "active", None),
+        listing(1, "needs_reauth", None),
+        listing(1, "needs_reauth", None),
+    ]);
+    let registry = scoped_registry(
+        vec![Box::new(provider)],
+        Arc::new(VaultHandleLoader::default()),
+        Arc::new(source),
+    );
+    tick(&registry).await;
+    let handle = CredentialHandle::scoped(ID, "oauth");
+    let mut failures = Vec::new();
+    for _ in 0..2 {
+        tick(&registry).await;
+        let snapshot = registry.usage_snapshot(None).await;
+        assert_eq!(snapshot.entries.len(), 1);
+        let entry = &snapshot.entries[0];
+        assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
+        assert!(entry.account.is_none());
+        assert!(snapshot.complete_providers.is_empty());
+        failures.push(slot_for(&registry, &handle).retry_count);
+    }
+    assert_eq!(failures[0], failures[1]);
+}

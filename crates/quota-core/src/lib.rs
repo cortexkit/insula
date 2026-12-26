@@ -1998,10 +1998,11 @@ impl Registry {
     ///
     /// These are never fetched, so no fetch would report them: one that had ended
     /// before this process started would have no entry at all, and one that ended
-    /// later would keep showing its last good reading. The slot takes the same
-    /// state as if the vault had refused the fetch, and the account is the one
-    /// that the listing names. So an ended sign-in of an account that another
-    /// sign-in still reads folds into that account's entry.
+    /// later would keep showing its last good reading or an earlier failure. The
+    /// slot takes the same state as if the vault had refused the fetch, and the
+    /// account and person are the ones that the listing names. So an ended sign-in
+    /// of an account that another sign-in still reads folds into that account's
+    /// entry.
     fn show_ended_sign_ins(
         &self,
         slots: &[(SlotKey, ProviderSlot)],
@@ -2013,28 +2014,52 @@ impl Registry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (key, slot) in slots {
-            let row = key
+            let Some(row) = key
                 .handle
                 .vault_credential_id()
                 .and_then(|id| listing.get(id))
-                .filter(|row| row.state == "needs_reauth");
-            let shows_a_failure =
-                slot.last_failure_class == Some(refresh::FetchClass::NonTransient);
-            let Some(row) = row.filter(|_| !shows_a_failure) else {
+                .filter(|row| row.state == "needs_reauth")
+            else {
                 continue;
+            };
+            let account = row
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|account| !account.is_empty());
+            let listed = provider::AccountObservation {
+                account_id: account.map(str::to_string),
+                person_id: account.and_then(|account| self.codex_seat_person(key, account)),
+                record_version: Some(row.record_version),
             };
             let mut refused = FetchAttempt::unverified_vault_failure(
                 credential_source::VaultGetError::AuthRequired,
             );
-            let account = row.account_id.as_deref().map(str::trim);
-            if let Some(account) = account.filter(|account| !account.is_empty()) {
-                refused.observed = Some(provider::AccountObservation::new(
-                    Some(account.to_string()),
-                    Some(row.record_version),
-                ));
+            // Publishing the same verdict every turn would count as another
+            // failure each time. Any other failure isn't this verdict.
+            let verdict = refused
+                .usage
+                .as_ref()
+                .err()
+                .map(provider::FetchError::error_class);
+            if slot.error_class == verdict
+                && slot.observation.as_ref() == Some(&listed)
+                && !(slot.label_in_flux && account.is_some())
+            {
+                continue;
+            }
+            refused.observed = Some(listed);
+            if account.is_some() {
                 refused.credential_resolution = provider::CredentialResolution::Verified;
             }
-            let next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            let mut next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            // The listing itself says whose sign-in ended, so nothing is left to
+            // confirm, and the entry holds no reading that could be another's.
+            next.label_in_flux &= account.is_none();
+            // Nothing was fetched, so a backoff that is already running goes on.
+            if slot.last_failure_class == Some(refresh::FetchClass::NonTransient) {
+                next.next_due_at = slot.next_due_at;
+            }
             self.publish_reading(&mut store, key, slot, next, now);
         }
     }

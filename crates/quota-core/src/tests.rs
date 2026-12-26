@@ -32,6 +32,7 @@ use crate::refresh::{
 use crate::vault_handles::VaultHandleLoader;
 
 mod codex_seats;
+mod ended_sign_ins;
 mod replaced_records;
 
 fn handle(id: &str) -> CredentialHandle {
