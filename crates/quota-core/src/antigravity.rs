@@ -479,10 +479,12 @@ fn read_sidebar(lookup: &EnvLookup, now: DateTime<Utc>) -> Result<SidebarRoster,
     // rewriting a frozen snapshot must not keep its roster alive.
     let newest_checked_at = accounts
         .iter()
+        .filter(|account| account.enabled != Some(false))
         .flat_map(|account| [&account.quota.gemini, &account.quota.non_gemini])
         .flatten()
         .filter_map(|pool| pool.checked_at)
         .filter_map(DateTime::<Utc>::from_timestamp_millis)
+        .filter(|checked_at| checked_at.signed_duration_since(now) <= chrono::Duration::minutes(5))
         .max();
     if newest_checked_at
         .is_none_or(|checked_at| now.signed_duration_since(checked_at) > SIDEBAR_ROSTER_MAX_AGE)
@@ -6178,6 +6180,28 @@ mod plugin_lane_tests {
     }
 
     #[test]
+    fn only_enabled_nonfuture_groups_can_keep_a_sidebar_roster_current() {
+        let now = DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let old = now - chrono::Duration::hours(25);
+        let ahead = now + chrono::Duration::minutes(5);
+        let account = sidebar_account_json("a@example.test", old.timestamp_millis());
+        let mut disabled = sidebar_account_json("b@example.test", now.timestamp_millis());
+        disabled["enabled"] = serde_json::json!(false);
+        let future = sidebar_account_json("c@example.test", ahead.timestamp_millis() + 1);
+        for other in [disabled, future] {
+            let (mut provider, _home) =
+                sidebar_fixture("roster-clock", serde_json::json!([account.clone(), other]));
+            provider.now = Arc::new(move || now);
+            assert!(provider.stored_accounts().unwrap().is_empty());
+        }
+        let allowed = sidebar_account_json("c@example.test", ahead.timestamp_millis());
+        let (mut provider, _home) =
+            sidebar_fixture("roster-skew", serde_json::json!([account, allowed]));
+        provider.now = Arc::new(move || now);
+        assert_eq!(provider.stored_accounts().unwrap().len(), 2);
+    }
+
+    #[test]
     fn sidebar_accounts_without_nonempty_email_are_skipped() {
         let (provider, home) = sidebar_fixture(
             "no-email",
@@ -6200,7 +6224,7 @@ mod plugin_lane_tests {
             "disabled",
             serde_json::json!([
                 { "id": "acct-0", "email": "off@example.test", "enabled": false, "quota": {"gemini": {"checkedAt": Utc::now().timestamp_millis()}} },
-                { "id": "acct-1", "email": "on@example.test", "enabled": true, "quota": {} }
+                { "id": "acct-1", "email": "on@example.test", "enabled": true, "quota": {"gemini": {"checkedAt": Utc::now().timestamp_millis()}} }
             ]),
         );
         assert_eq!(

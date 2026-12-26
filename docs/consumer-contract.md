@@ -752,6 +752,8 @@ that are still recent enough. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
 Sidebar versions other than v2 (including v1) need a plugin update.
+Only enabled accounts can keep the sidebar roster current. Quota observations
+more than five minutes ahead of insula's clock do not count for that decision.
 Changing `CACHED_QUOTA_MAX_AGE` is a contract change: consumers
 (astrocyte's `window_sample` insert) rely on over-age readings being withheld.
 
