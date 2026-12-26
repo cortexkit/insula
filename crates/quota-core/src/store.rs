@@ -176,7 +176,6 @@ pub struct SlotStore {
     /// has none. Both leave the provider with no fresh handle list, so without
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
-    /// Providers whose stored deposits can't be told apart, as of the last turn.
     created_at: Instant,
     last_tick_at: Option<Instant>,
     next_incarnation: u128,
