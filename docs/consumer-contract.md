@@ -3924,7 +3924,9 @@ and the weekly figure stays unchanged until its reset passes (then 0% without
 a known next reset). This memory is per process, not durable. It counts only
 while polls follow each other: an idle answer says that the 5-hour window is idle
 now, not that nothing was used since. After more than 10 minutes without an
-answered poll, for example a sleep, the reading is no longer remembered.
+answered poll, for example a sleep, the reading is no longer remembered. If the
+next answer is idle and no web session supplies the quota, the figures from before
+are withheld, as right after a start.
 
 Without a remembered reading, a deposited dev.meta.ai session can supply the
 quota of the team that holds the login's subscription. With no team configured,
@@ -3986,7 +3988,8 @@ rows of their own.
 `team_selection_reloads_on_the_existing_provider`,
 `another_team_is_read_anew_and_only_once`,
 `an_unverified_team_shows_no_figures_of_the_team_before`,
-`a_pause_between_polls_ends_the_remembered_week` (`muse/web_tests.rs`).
+`a_pause_between_polls_ends_the_remembered_week`,
+`after_a_pause_the_figures_from_before_are_withheld` (`muse/web_tests.rs`).
 
 **Anthropic five-hour windows reset at a boundary; they do not slide.** Polling
 one account repeatedly within an active window shows its `resetsAt` constant

@@ -1119,8 +1119,15 @@ fn next_slot_after_attempt_inner(
         },
         Err(error) => {
             // Another allowance of the same account ends the held reading as a new
-            // account does, but the name stays: it is still the same account.
-            let retry_base = if account_changed || allowance_changed {
+            // account does, but the name stays: it is still the same account. So
+            // does an attempt that withdraws it. Without figures there is nothing
+            // to withdraw, and the run of failures goes on.
+            let withdrawn = attempt.withdraws_held
+                && prev
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.usage.is_some());
+            let retry_base = if account_changed || allowance_changed || withdrawn {
                 ProviderSlot::due_now(completed, prev.incarnation)
             } else {
                 prev.clone()
@@ -1856,6 +1863,7 @@ mod tests {
             limit_reading: None,
             sign_in_rejected: false,
             allowance: None,
+            withdraws_held: false,
         }
     }
 

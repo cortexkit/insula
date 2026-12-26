@@ -364,16 +364,12 @@ impl MuseProvider {
 
     /// The usage behind an idle answer, and the allowance it's for: the
     /// remembered reading while that still holds, otherwise the web session's.
-    /// Without usage, an allowance says that the figures shown so far are another
-    /// team's and must go.
+    /// `None` when neither says anything.
     async fn idle_reading(
         &self,
-        email: Option<&str>,
+        email: &str,
         plan: Option<&str>,
-    ) -> (Option<Usage>, Option<String>) {
-        let Some(email) = email else {
-            return (None, None);
-        };
+    ) -> Option<(Usage, Option<String>)> {
         let now = Moment::now();
         let selected = self.web.selection();
         let held = self
@@ -391,13 +387,10 @@ impl MuseProvider {
             if let Some(usage) = idle_usage(&held.usage, now.wall) {
                 let team = held.web.as_ref().map(|web| web.team.clone());
                 self.remember(email, Remembered { seen: now, ..held });
-                return (Some(usage), team);
+                return Some((usage, team));
             }
         }
-        let Some(web::TeamReading { team, usage }) = self.web.fetch(email, plan, &selected).await
-        else {
-            return (None, reselected.then_some(selected));
-        };
+        let web::TeamReading { team, usage } = self.web.fetch(email, plan, &selected).await?;
         // A verified team reading is a full reading: with it, the next idle answer
         // doesn't have to call dev.meta.ai again.
         let origin = WebOrigin {
@@ -413,7 +406,7 @@ impl MuseProvider {
                 seen: now,
             },
         );
-        (Some(usage), Some(team))
+        Some((usage, Some(team)))
     }
 
     fn auth_path(&self) -> Result<PathBuf, FetchError> {
@@ -544,12 +537,17 @@ impl MuseProvider {
                         (usage, None)
                     }
                     (None, email) => {
-                        let (idle, allowance) =
-                            self.idle_reading(email, reading.plan.as_deref()).await;
-                        let Some(idle) = idle else {
-                            // Nothing to build from, so keep the last served
-                            // reading (if any) with a transient class, rather
-                            // than publish a weekly figure nobody sent.
+                        let idle = match email {
+                            Some(email) => self.idle_reading(email, reading.plan.as_deref()).await,
+                            None => None,
+                        };
+                        let Some((idle, allowance)) = idle else {
+                            // Nothing to build from, so publish no weekly figure
+                            // that nobody sent. Figures shown so far are from
+                            // before a pause or from another team. Kept as stale,
+                            // a full 5-hour window would stay, although this
+                            // answer says that it's idle, and work that avoids a
+                            // full account would never end that.
                             let error = FetchError::Upstream(
                                 "Muse Code omitted usage, which Meta does while the 5-hour \
                                  window is idle, and neither a remembered reading nor a verified \
@@ -559,7 +557,7 @@ impl MuseProvider {
                             return (
                                 FetchAttempt::failure(observed, Some(source.to_string()), error)
                                     .with_account_info(info)
-                                    .with_allowance(allowance),
+                                    .withdrawing_held(email.is_some()),
                                 None,
                             );
                         };
