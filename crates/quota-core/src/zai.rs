@@ -733,7 +733,7 @@ mod tests {
         for (set, read) in cases {
             provider.env = Arc::new(move |name| set.contains(&name).then(|| "fixture".into()));
             let handles = provider.handles().unwrap();
-            assert_eq!(handles, [read.clone()], "{set:?}");
+            assert_eq!(handles, std::slice::from_ref(read), "{set:?}");
             // Two stored keys that can't be told apart don't matter to it either.
             assert_eq!(provider.own_key_replaces("apikey:zai"), read == &own);
         }
