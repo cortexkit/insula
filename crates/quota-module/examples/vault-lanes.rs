@@ -102,10 +102,6 @@ const ENUMERATED_UNSUPPORTED: &[(&str, &str)] = &[
         "the personal balance host is not listed for this key",
     ),
     (
-        "oauth:kimi",
-        "quota endpoint support for the OAuth token is not established",
-    ),
-    (
         "apikey:moonshot",
         "an inference key is not a Kimi Coding Plan key",
     ),

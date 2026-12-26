@@ -32,6 +32,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("antigravity:google", "antigravity"),
     ("kimi-for-coding", "kimi-for-coding"),
     ("apikey:kimi-for-coding", "kimi-for-coding"),
+    ("oauth:kimi", "kimi-for-coding"),
     ("apikey:kimi-code-plan-cn", "kimi-for-coding"),
     ("cookie:ampcode.com", "amp"),
     ("oauth:cursor", "cursor"),
@@ -125,9 +126,14 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
     (
-        "apikey:kimi-code-plan-cn",
+        "oauth:kimi",
         "kimi-for-coding",
         &["apikey:kimi-for-coding", "kimi-for-coding"],
+    ),
+    (
+        "apikey:kimi-code-plan-cn",
+        "kimi-for-coding",
+        &["apikey:kimi-for-coding", "kimi-for-coding", "oauth:kimi"],
     ),
     ("apikey:zhipu-coding-plan", "zai", &["apikey:zai"]),
     (

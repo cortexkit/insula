@@ -10654,6 +10654,8 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:kimi-for-coding",
         "apikey:kimi-code-plan-cn",
         "kimi-for-coding",
+        "oauth:kimi",
+        "oauth:kimi:fixture",
         "oauth:anthropic",
         "oauth:anthropic:ufuk2",
         "chatgpt:openai",

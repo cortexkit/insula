@@ -1,11 +1,11 @@
-//! Kimi $19 coding-plan usage fetcher — API-key lane, bare `Bearer` token.
+//! Kimi Code usage fetcher for API keys and vault sign-ins.
 //!
-//! This is the third provider in the OAuth/API-key fork group. Unlike Kimi
-//! (`kimi.rs`, which uses the JWT-driven web protocol and a browser fingerprint),
-//! this lane is a clean Bearer-key GET against the dedicated coding-plan
-//! endpoint, and the credential source is the same `CredentialSource` vault the
-//! other API-key providers use (anthropic/grok use OAuth; kimi-for-coding uses an
-//! API key).
+//! Unlike `kimi.rs`, this uses the dedicated coding-plan endpoint rather than
+//! the web protocol. MoonshotAI/kimi-cli's `src/kimi_cli/ui/shell/usage.py`
+//! sends a Bearer GET to `{base}/usages`; `src/kimi_cli/auth/platforms.py`
+//! defines the Kimi Code base as `https://api.kimi.com/coding/v1`. The CLI's
+//! `resolve_api_key` uses the access token for a signed-in user, so the
+//! vault's `oauth:kimi` access token can read the same windows as an API key.
 //!
 //! VERIFICATION: fixture-verified from CodexBar v0.43.0
 //! `Sources/CodexBarCore/Providers/Kimi/`:
@@ -73,6 +73,7 @@ use crate::{
 };
 
 pub const PROVIDER_NAME: &str = "kimi-for-coding";
+const OAUTH_FAMILY: &str = "oauth:kimi";
 const CHINA_PLAN_FAMILY: &str = "apikey:kimi-code-plan-cn";
 const USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
 const SUBSCRIPTION_STATS_URL: &str =
@@ -750,22 +751,21 @@ fn subscription_stats_request(url: &str, web_token: &str) -> JsonRequest {
         .header(Header::new("Referer", "https://www.kimi.com/code/console"))
 }
 
-/// Which `cookie:kimi.com` deposit belongs to a coding key.
+/// Which `cookie:kimi.com` deposit goes with a coding credential.
 #[derive(Debug, PartialEq, Eq)]
 enum WebLogin<'a> {
     None,
     One(&'a str),
-    /// Several are stored and none has the key's own name.
+    /// Several are stored and none has the coding credential's own name.
     Unclear,
 }
 
-/// The web login to read beside the key `key_id` (`None` for a key from the
-/// environment).
+/// The web login to read beside `coding_id` (`None` for an environment key).
 ///
-/// Neither credential says whose membership it is, and another membership's
-/// monthly total would make this key look full or free. So a login counts only
-/// when it is the only one, or carries the same name as the key.
-fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, key_id: Option<&str>) -> WebLogin<'a> {
+/// The web deposit does not verify which membership it belongs to. Another
+/// membership's total would make the coding plan look full or free, so a web
+/// login counts only when it is the only one or when the deposit names match.
+fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, coding_id: Option<&str>) -> WebLogin<'a> {
     let logins: Vec<&str> = snapshot
         .rows
         .iter()
@@ -777,10 +777,15 @@ fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, key_id: Option<&str>) ->
         [only] => return WebLogin::One(only),
         _ => {}
     }
-    let key_name = key_id.and_then(|id| {
-        [CHINA_PLAN_FAMILY, "apikey:kimi-for-coding", PROVIDER_NAME]
-            .into_iter()
-            .find_map(|family| id.strip_prefix(family)?.strip_prefix(':'))
+    let coding_name = coding_id.and_then(|id| {
+        [
+            CHINA_PLAN_FAMILY,
+            OAUTH_FAMILY,
+            "apikey:kimi-for-coding",
+            PROVIDER_NAME,
+        ]
+        .into_iter()
+        .find_map(|family| id.strip_prefix(family)?.strip_prefix(':'))
     });
     logins
         .into_iter()
@@ -788,7 +793,7 @@ fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, key_id: Option<&str>) ->
             let name = id
                 .strip_prefix(WEB_COOKIE_FAMILY)
                 .and_then(|rest| rest.strip_prefix(':'));
-            name.is_some() && name == key_name
+            name.is_some() && name == coding_name
         })
         .map_or(WebLogin::Unclear, WebLogin::One)
 }
@@ -888,7 +893,7 @@ impl KimiForCodingProvider {
                 if !self.unclear_login_logged.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "{} warning: kimi-for-coding: several {WEB_COOKIE_FAMILY} logins are \
-                         stored and none has the coding key's name; their extra limits are left out",
+                         stored and none has the coding credential's name; their extra limits are left out",
                         crate::LOG_TAG
                     );
                 }
@@ -969,14 +974,22 @@ impl KimiForCodingProvider {
             Ok(credential) => credential,
             Err(error) => return FetchAttempt::unverified_vault_failure(error),
         };
-        // API-key credential records carry no account identity by contract — they
-        // have no refresh adapter and nothing that resolves an account — so the
-        // served observation is structurally None here, and this provider emits a
-        // single unlabeled entry rather than a per-account one.
         let record_version = credential.record_version;
         let account_info = credential.account_info();
+        let sign_in = handle
+            .vault_credential_id()
+            .filter(|id| crate::vault_handles::handle_id_names_family(id, OAUTH_FAMILY));
+        let account_id = if let Some(id) = sign_in {
+            // A listing newer than the served token may name a replacement sign-in.
+            self.handle_loader
+                .listed_row(id)
+                .filter(|row| row.record_version <= record_version)
+                .and_then(|row| row.account_id)
+        } else {
+            credential.account_id.clone()
+        };
         let observed = Some(AccountObservation::new(
-            canonical_account_id(credential.account_id.clone()),
+            canonical_account_id(account_id),
             Some(record_version),
         ));
         let bearer = match crate::credential_source::take_utf8_payload(&mut credential.payload) {
@@ -984,7 +997,14 @@ impl KimiForCodingProvider {
             Err(error) => return FetchAttempt::failure(observed, None, error),
         };
 
-        let result = usage_request(&self.usage_url, &bearer)
+        let request = if sign_in.is_some() {
+            JsonRequest::get(&self.usage_url)
+                .timeout(REQUEST_TIMEOUT)
+                .bearer(&bearer)
+        } else {
+            usage_request(&self.usage_url, &bearer)
+        };
+        let result = request
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
             .map(|response| response.body)
@@ -1023,18 +1043,8 @@ impl UsageProvider for KimiForCodingProvider {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
-        // VAULT-ONLY CUSTODY. Third member of the class reported on insula#19,
-        // and the one my hand sweep missed -- found by the fence written to stop
-        // a fourth, on its first run.
-        //
-        // The local lane resolves no identity: its success builds
-        // `AccountObservation::new(None, None)` explicitly. So an implicit lane
-        // beside a vault one is a second slot for the same account that
-        // deduplicates ONLY while the vault side is unlabelled too. Labelling the
-        // vault record splits the row and publishes the local lane beside it.
-        //
-        // Latent here rather than visible: the `kimi-for-coding` vault record on
-        // this host carries no label, so there is nothing yet to split.
+        // An environment key cannot identify its owner, so it may be a second
+        // credential for the account already read by a vault sign-in.
         if self.credential_source.is_some() {
             let vault = self.handle_loader.kimi_for_coding_handles()?;
             if !vault.is_empty() {
@@ -1955,6 +1965,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_kimi_sign_in_uses_the_served_token_and_publishes_only_the_listed_account() {
+        let id = "oauth:kimi:fixture";
+        let plan_key = ("apikey:kimi-code-plan-cn:fixture", "apikey");
+        let mut token = credential(b"served-kimi-access-token", 4);
+        token.account_id = Some("not-listed".to_string());
+        let (source, _) = source(Ok(token));
+        let mut provider = test_provider(source, String::new());
+
+        for listed in [Some(" fixture-account "), None] {
+            provider
+                .handle_loader
+                .install_rows_for_test(&[(id, "oauth"), plan_key]);
+            let mut snapshot = provider.handle_loader.snapshot().unwrap();
+            let row = snapshot
+                .rows
+                .iter_mut()
+                .find(|row| row.credential_id == id)
+                .unwrap();
+            row.account_id = listed.map(str::to_string);
+            provider
+                .handle_loader
+                .install_snapshot(snapshot, Instant::now());
+
+            let handles = provider.handles().unwrap();
+            assert_eq!(handles, [CredentialHandle::scoped(id, "oauth")]);
+            let body = br#"{"usage":{"limit":"100","used":"30"}}"#;
+            let (base, request) = crate::loopback::serve_once(200, body.to_vec()).await;
+            provider.usage_url = format!("{base}/coding/v1/usages");
+            let attempt = provider.fetch_handle(&handles[0]).await;
+            assert_eq!(attempt.source.as_deref(), Some("vault"));
+            assert_eq!(
+                attempt.observed.unwrap(),
+                AccountObservation::new(listed.map(|id| id.trim().to_string()), Some(4))
+            );
+            assert_eq!(attempt.usage.unwrap().primary.unwrap().used_percent, 30.0);
+            let request = request.await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /coding/v1/usages "));
+            assert!(request.contains("authorization: bearer served-kimi-access-token"));
+            assert!(!request.contains("cookie:"));
+        }
+
+        for existing in ["kimi-for-coding", "apikey:kimi-for-coding"] {
+            provider.handle_loader.install_rows_for_test(&[
+                (id, "oauth"),
+                plan_key,
+                (existing, "apikey"),
+            ]);
+            assert_eq!(
+                provider.handles().unwrap(),
+                [CredentialHandle::scoped(existing, "apikey")]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_get_leaves_the_account_unverified() {
         // A failed `credential.get` doesn't say whose account is behind the
         // handle now. The scheduler keeps the reading only if the vault's listing
@@ -1975,25 +2040,28 @@ mod tests {
         // Vault 401 → `ProviderStatus(401)` + `report_auth_failure` carries
         // the served `record_version`. Local 401 → byte-identical
         // `Unauthorized("HTTP 401")` legacy string.
-        let (vault_url, _) = serve_once(401, Vec::new()).await;
         let (source, reports) = source(Ok(credential(b"kimi-coding-vault-token", 44)));
-        let mut provider = test_provider(Arc::clone(&source), vault_url);
-        let vault = provider
-            .fetch_handle(&CredentialHandle::scoped("kimi-for-coding", "oauth"))
-            .await;
-        assert!(matches!(
-            vault.usage,
-            Err(FetchError::ProviderStatus(401, _))
-        ));
-        for _ in 0..20 {
-            if !reports.lock().unwrap().is_empty() {
-                break;
+        let mut provider = test_provider(source, String::new());
+        for id in ["kimi-for-coding", "oauth:kimi:fixture"] {
+            let (vault_url, _) = serve_once(401, Vec::new()).await;
+            provider.usage_url = vault_url;
+            let vault = provider
+                .fetch_handle(&CredentialHandle::scoped(id, "oauth"))
+                .await;
+            assert!(matches!(
+                vault.usage,
+                Err(FetchError::ProviderStatus(401, _))
+            ));
+            for _ in 0..20 {
+                if !reports.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
+            assert_eq!(*reports.lock().unwrap(), vec![(401, 44)]);
+            reports.lock().unwrap().clear();
         }
-        assert_eq!(*reports.lock().unwrap(), vec![(401, 44)]);
 
-        reports.lock().unwrap().clear();
         let (local_url, _) = serve_once(401, Vec::new()).await;
         provider.usage_url = local_url;
         let local = provider.fetch_local_bearer("kimi-coding-local-token").await;
@@ -2094,14 +2162,15 @@ mod tests {
         let usage_body = br#"{"usage":{"limit":"100","used":"30"}}"#;
         let stats_body =
             br#"{"subscriptionBalance":{"amountUsedRatio":1},"ratelimitCode7d":{"ratio":0.1}}"#;
-        for key in [
-            "apikey:kimi-for-coding:work",
-            "kimi-for-coding:work",
-            "apikey:kimi-code-plan-cn:work",
+        for (key, kind) in [
+            ("apikey:kimi-for-coding:work", "apikey"),
+            ("kimi-for-coding:work", "apikey"),
+            ("apikey:kimi-code-plan-cn:work", "apikey"),
+            ("oauth:kimi:work", "oauth"),
         ] {
             for logins in [[HOME, WORK], [WORK, HOME]] {
                 let (mut provider, source) = enrichment_provider(&[
-                    (key, "apikey"),
+                    (key, kind),
                     (logins[0], "cookie"),
                     (logins[1], "cookie"),
                 ]);
@@ -2109,7 +2178,7 @@ mod tests {
                 let (stats_url, _) = serve_once(200, stats_body.to_vec()).await;
                 provider.usage_url = usage_url;
                 provider.stats_url = stats_url;
-                let handle = CredentialHandle::scoped(key, "apikey");
+                let handle = CredentialHandle::scoped(key, kind);
                 let usage = provider.fetch_handle(&handle).await.usage.unwrap();
                 assert_eq!(extra_ids(&usage), ["kimi-monthly", "kimi-code-7d"]);
                 assert_eq!(*source.read.lock().unwrap(), [key, WORK]);
