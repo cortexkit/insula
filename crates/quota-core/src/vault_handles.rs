@@ -32,6 +32,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("antigravity:google", "antigravity"),
     ("kimi-for-coding", "kimi-for-coding"),
     ("apikey:kimi-for-coding", "kimi-for-coding"),
+    ("oauth:kimi", "kimi-for-coding"),
     ("apikey:kimi-code-plan-cn", "kimi-for-coding"),
     ("cookie:ampcode.com", "amp"),
     ("oauth:cursor", "cursor"),
@@ -70,10 +71,11 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
     ("apikey:openai-session", "openai-platform"),
-    // Both names hold Token Plan keys. The ordinary inference key is not a
+    // These names hold Token Plan keys. The ordinary inference key is not a
     // Token Plan credential and is not sent to the plan's endpoint.
     ("apikey:minimax-coding-plan", "minimax"),
     ("apikey:minimax-code", "minimax"),
+    ("apikey:minimax-code-cn", "minimax"),
     // The Muse CLI's device-code login token (`dca:…`), deposited by hand: the
     // CLI keeps it in the macOS Keychain, which insula doesn't read.
     ("apikey:muse", "muse"),
@@ -125,15 +127,25 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
     (
-        "apikey:kimi-code-plan-cn",
+        "oauth:kimi",
         "kimi-for-coding",
         &["apikey:kimi-for-coding", "kimi-for-coding"],
+    ),
+    (
+        "apikey:kimi-code-plan-cn",
+        "kimi-for-coding",
+        &["apikey:kimi-for-coding", "kimi-for-coding", "oauth:kimi"],
     ),
     ("apikey:zhipu-coding-plan", "zai", &["apikey:zai"]),
     (
         "apikey:minimax-code",
         "minimax",
         &["apikey:minimax-coding-plan"],
+    ),
+    (
+        "apikey:minimax-code-cn",
+        "minimax",
+        &["apikey:minimax-coding-plan", "apikey:minimax-code"],
     ),
     ("apikey:vercel-ai-gateway", "vercel", &["apikey:vercel"]),
     ("cookie:cursor.com", "cursor", &["oauth:cursor"]),
@@ -1571,6 +1583,8 @@ mod tests {
             "apikey:minimax-coding-plan:main",
             "apikey:minimax-code",
             "apikey:minimax-code:main",
+            "apikey:minimax-code-cn",
+            "apikey:minimax-code-cn:main",
         ] {
             let loader = VaultHandleLoader::default();
             install(&loader, vec![row(id, "apikey")]);
@@ -1584,7 +1598,6 @@ mod tests {
         for id in [
             "apikey:minimax",
             "apikey:minimax:main",
-            "apikey:minimax-code-cn",
             "apikey:minimax-cn",
             "apikey:minimax-coding-planx",
             "apikey:deepseek",

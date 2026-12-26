@@ -1,11 +1,15 @@
 //! MiniMax coding-plan usage — API key from the credential vault or the environment.
 //!
-//! Credential: `apikey:minimax-coding-plan`, then `apikey:minimax-code` from the
-//! vault. Without either, use `MINIMAX_CODING_API_KEY` then
-//! `MINIMAX_API_KEY` (`env::first_env`).
+//! Credential: `apikey:minimax-coding-plan`, then `apikey:minimax-code`, then
+//! `apikey:minimax-code-cn` from the vault. Without one, use
+//! `MINIMAX_CODING_API_KEY` then `MINIMAX_API_KEY` (`env::first_env`).
 //! Request: `GET {apiHost}/v1/api/openplatform/coding_plan/remains` with
 //! `Authorization: Bearer`, `accept`/`Content-Type: application/json`, and
 //! `MM-API-Source: CodexBar` (ported from CodexBar's API-token path).
+//! The mainland catalogue key uses a separate Bearer GET, documented at
+//! <https://platform.minimax.cn/docs/token-plan/usage-rules.md>. That endpoint
+//! reports the 5-hour and weekly percentages for the `general` pool and uses
+//! status 3 for a window the plan does not have.
 //!
 //! Window mapping: the `general` Token Plan model supplies the primary interval
 //! and secondary weekly percent windows; the first available non-text model is
@@ -25,11 +29,12 @@
 //! `MiniMaxTokenPlanChangeTests.swift:76-116,175-242`. See also
 //! `MiniMaxAPIRegion.swift:9,30-37,56-58` (URLs), `MiniMaxAPISettingsReader.swift:17-24`
 //! (env vars); cross-checked with OmniRoute `usage.ts:296-310`, `465-518`, `395`.
-//! Region defaults to global; optional `MINIMAX_API_REGION=cn` selects China API
-//! host. On global-only fetch, 401/403 retries China mainland (CodexBar
+//! For a key without a fixed region, `MINIMAX_API_REGION=cn` selects the older
+//! China host. The default global request retries there on 401/403 (CodexBar
 //! `MiniMaxUsageFetcher.swift:86-99`).
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -53,6 +58,9 @@ pub const PROVIDER_NAME: &str = "minimax";
 const API_KEY_ENV: &[&str] = &["MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"];
 const REGION_ENV: &[&str] = &["MINIMAX_API_REGION"];
 const INTERNATIONAL_PLAN_FAMILY: &str = "apikey:minimax-code";
+const MAINLAND_PLAN_FAMILY: &str = "apikey:minimax-code-cn";
+const MAINLAND_PLAN_BASE: &str = "https://api.minimax.cn";
+const MAINLAND_PLAN_PATH: &str = "/backend/account/token_plan/remains_percent";
 
 const REMAINS_PATH: &str = "/v1/api/openplatform/coding_plan/remains";
 /// The account wallet, which reports prepaid balances rather than rate windows.
@@ -132,6 +140,30 @@ struct CodingPlanPayload {
     data: Option<CodingPlanData>,
     #[serde(rename = "model_remains", default)]
     model_remains_root: Vec<ModelRemains>,
+}
+
+#[derive(Deserialize)]
+struct MainlandPlanStatus {
+    status_code: i64,
+    status_msg: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MainlandPlanRemains {
+    model_name: String,
+    current_interval_status: Option<i64>,
+    current_interval_used_percent: Option<serde_json::Value>,
+    end_time: Option<i64>,
+    current_weekly_status: Option<i64>,
+    current_weekly_used_percent: Option<serde_json::Value>,
+    weekly_end_time: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MainlandPlanPayload {
+    base_resp: MainlandPlanStatus,
+    #[serde(default)]
+    model_remains: Vec<MainlandPlanRemains>,
 }
 
 fn decode_int(value: &serde_json::Value) -> Option<i64> {
@@ -528,6 +560,82 @@ fn normalize_usage_at(body: &[u8], now_secs: i64) -> Result<Usage, FetchError> {
     })
 }
 
+fn mainland_plan_window(
+    status: Option<i64>,
+    percent: &Option<serde_json::Value>,
+    end_ms: Option<i64>,
+    minutes: i64,
+    now: DateTime<Utc>,
+) -> Option<RateWindow> {
+    let used_percent = match status? {
+        1 => percent_value(percent)?.clamp(0.0, 100.0),
+        2 => 100.0,
+        // Status 3 says this cadence does not apply to the plan, not that it is empty.
+        _ => return None,
+    };
+    Some(RateWindow {
+        window_kind: None,
+        used_percent,
+        raw_used_percent: None,
+        resets_at: end_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .filter(|reset| *reset > now)
+            .map(crate::rfc3339_canonical),
+        window_minutes: Some(minutes),
+        used_count: None,
+        total_count: None,
+        regeneration: None,
+        breakdown: None,
+        model_scope: None,
+    })
+}
+
+fn normalize_mainland_plan(body: &[u8], now: DateTime<Utc>) -> Result<Usage, FetchError> {
+    let payload: MainlandPlanPayload = serde_json::from_slice(body).map_err(|_| {
+        FetchError::Decode("MiniMax mainland plan response is not decodable".into())
+    })?;
+    let MainlandPlanStatus {
+        status_code,
+        status_msg,
+    } = payload.base_resp;
+    if status_code != 0 {
+        let message = status_msg.unwrap_or_else(|| format!("status_code {status_code}"));
+        return Err(match status_code {
+            1016 => FetchError::Unauthorized(message),
+            1003 => FetchError::CredentialUnusable(format!(
+                "This key has no MiniMax plan access: {message}"
+            )),
+            _ => FetchError::Upstream(message),
+        });
+    }
+    let model = payload
+        .model_remains
+        .iter()
+        .find(|model| model.model_name == "general")
+        .ok_or_else(|| {
+            FetchError::Decode("MiniMax mainland plan response has no general pool".into())
+        })?;
+    Ok(Usage {
+        primary: mainland_plan_window(
+            model.current_interval_status,
+            &model.current_interval_used_percent,
+            model.end_time,
+            5 * 60,
+            now,
+        ),
+        secondary: mainland_plan_window(
+            model.current_weekly_status,
+            &model.current_weekly_used_percent,
+            model.weekly_end_time,
+            7 * 24 * 60,
+            now,
+        ),
+        tertiary: None,
+        extra_rate_windows: None,
+        unmetered_pools: None,
+    })
+}
+
 /// Build the pools MiniMax's wallet reports.
 ///
 /// Every pool is published under MiniMax's own field name and with
@@ -653,6 +761,11 @@ enum Lane {
     Vault,
 }
 
+enum VaultPlanEndpoint {
+    Remains { base: String, try_china: bool },
+    MainlandPlan,
+}
+
 async fn fetch_remains_once(
     client: &reqwest::Client,
     api_key: &str,
@@ -674,14 +787,27 @@ async fn fetch_remains_once(
     }
 }
 
+/// A plan refusal in an HTTP 200 response still needs the HTTP error scrubber.
+fn scrub_plan_refusal(error: FetchError, key: &str) -> FetchError {
+    let scrub = |message: String| crate::http::scrubbed_refusal_excerpt(message.as_bytes(), [key]);
+    match error {
+        FetchError::Unauthorized(message) => FetchError::Unauthorized(scrub(message)),
+        FetchError::CredentialUnusable(message) => FetchError::CredentialUnusable(scrub(message)),
+        FetchError::Upstream(message) => FetchError::Upstream(scrub(message)),
+        other => other,
+    }
+}
+
 pub struct MinimaxProvider {
     http: reqwest::Client,
+    // The mainland catalogue key must stay on its documented host, even on a redirect.
+    mainland_http: Result<reqwest::Client, FetchError>,
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
-    /// The two regional hosts. Fields rather than the constants so tests can
-    /// point both at loopback servers and still exercise the region fallback.
+    /// The plan hosts can point to loopback servers in tests.
     global_base: String,
     china_base: String,
+    mainland_plan_base: String,
 }
 
 impl MinimaxProvider {
@@ -691,10 +817,12 @@ impl MinimaxProvider {
     ) -> Self {
         Self {
             http: crate::http::provider_client(),
+            mainland_http: crate::http::provider_client_without_redirects(),
             credential_source,
             handle_loader,
             global_base: GLOBAL_API_BASE.to_string(),
             china_base: CHINA_API_BASE.to_string(),
+            mainland_plan_base: MAINLAND_PLAN_BASE.to_string(),
         }
     }
 
@@ -732,30 +860,30 @@ impl MinimaxProvider {
             }
             Err(error) => return Err(error),
         };
-        // MiniMax can refuse a key in a successful HTTP response. Its status
-        // message bypasses the HTTP refusal scrubber, so scrub it after the
-        // parser has classified it and preserve the rest of the diagnosis.
         let usage = normalize_usage(&body).map_err(|error| {
-            if lane != Lane::Vault {
-                return error;
-            }
-            let scrub = |message: String| {
-                crate::http::scrubbed_refusal_excerpt(message.as_bytes(), [api_key])
-            };
-            match error {
-                FetchError::Unauthorized(message) => FetchError::Unauthorized(scrub(message)),
-                FetchError::Upstream(message) => FetchError::Upstream(scrub(message)),
-                other => other,
+            if lane == Lane::Vault {
+                scrub_plan_refusal(error, api_key)
+            } else {
+                error
             }
         })?;
         Ok((usage, base))
     }
 
+    async fn fetch_mainland_plan(&self, api_key: &str) -> Result<Usage, FetchError> {
+        let client = self.mainland_http.as_ref().map_err(FetchError::clone)?;
+        let response = JsonRequest::get(format!("{}{MAINLAND_PLAN_PATH}", self.mainland_plan_base))
+            .bearer(api_key)
+            .send_provider_status_first(client, PROVIDER_NAME)
+            .await?;
+        normalize_mainland_plan(&response.body, Utc::now())
+            .map_err(|error| scrub_plan_refusal(error, api_key))
+    }
+
     async fn fetch_vault(
         &self,
         handle: &CredentialHandle,
-        configured: String,
-        try_china: bool,
+        endpoint: VaultPlanEndpoint,
     ) -> FetchAttempt {
         let started = Instant::now();
         let handle_id = handle.stable_id();
@@ -785,10 +913,17 @@ impl MinimaxProvider {
             Err(error) => return FetchAttempt::failure(None, None, error),
         };
 
-        let (usage, base) = match self
-            .fetch_usage(&api_key, configured, Lane::Vault, try_china)
-            .await
-        {
+        let result = match endpoint {
+            VaultPlanEndpoint::Remains { base, try_china } => self
+                .fetch_usage(&api_key, base, Lane::Vault, try_china)
+                .await
+                .map(|(usage, base)| (usage, Some(base))),
+            VaultPlanEndpoint::MainlandPlan => self
+                .fetch_mainland_plan(&api_key)
+                .await
+                .map(|usage| (usage, None)),
+        };
+        let (usage, wallet_base) = match result {
             Ok(value) => value,
             Err(error) => {
                 // Only a 401 is reported, and only the final answer's: a global
@@ -805,14 +940,15 @@ impl MinimaxProvider {
         };
 
         let entry = ProviderUsage::healthy(PROVIDER_NAME, None, "vault", usage);
-        // Same wallet rule as the environment lane below: fetched after the
-        // windows, failure discarded, and never reported to the vault -- the
-        // endpoint is undocumented, so its refusal is no verdict on the key.
-        let pools = optional_within_fetch(started, fetch_wallet(&self.http, &api_key, &base))
-            .await
-            .flatten();
         let mut attempt = FetchAttempt::from_provider_usage(Ok(entry));
-        attempt.pools = pools;
+        // The wallet applies only to the older endpoint. Its failure says
+        // nothing about the key or the windows already read.
+        if let Some(base) = wallet_base {
+            attempt.pools =
+                optional_within_fetch(started, fetch_wallet(&self.http, &api_key, &base))
+                    .await
+                    .flatten();
+        }
         attempt
     }
 
@@ -824,16 +960,25 @@ impl MinimaxProvider {
         lookup: impl Fn(&str) -> Option<OsString> + Send + Sync,
     ) -> FetchAttempt {
         if handle.is_vault() {
-            let international = handle.vault_credential_id().is_some_and(|id| {
-                crate::vault_handles::handle_id_names_family(id, INTERNATIONAL_PLAN_FAMILY)
-            });
-            // The catalogue's international plan key is bound to the global host.
-            let base = if international {
-                self.global_base.clone()
-            } else {
-                self.configured_base(&lookup)
+            let names_family = |family| {
+                handle
+                    .vault_credential_id()
+                    .is_some_and(|id| crate::vault_handles::handle_id_names_family(id, family))
             };
-            return self.fetch_vault(handle, base, !international).await;
+            let endpoint = if names_family(MAINLAND_PLAN_FAMILY) {
+                VaultPlanEndpoint::MainlandPlan
+            } else if names_family(INTERNATIONAL_PLAN_FAMILY) {
+                VaultPlanEndpoint::Remains {
+                    base: self.global_base.clone(),
+                    try_china: false,
+                }
+            } else {
+                VaultPlanEndpoint::Remains {
+                    base: self.configured_base(&lookup),
+                    try_china: true,
+                }
+            };
+            return self.fetch_vault(handle, endpoint).await;
         }
         let started = Instant::now();
 
@@ -911,6 +1056,65 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000;
+
+    const MAINLAND_PLAN: &[u8] = br#"{
+      "base_resp": { "status_code": 0, "status_msg": "success" },
+      "model_remains": [{
+        "model_name": "general",
+        "current_interval_used_percent": "8%", "current_interval_total_percent": "100%",
+        "current_interval_status": 1, "end_time": 1700000001123, "remains_time": 1123,
+        "current_weekly_used_percent": "19%", "current_weekly_total_percent": "100%",
+        "current_weekly_status": 1, "weekly_end_time": 1700604800456,
+        "weekly_remains_time": 604800456
+      }]
+    }"#;
+
+    #[test]
+    fn mainland_plan_reports_used_percent_and_millisecond_resets_in_fixed_slots() {
+        let usage =
+            normalize_mainland_plan(MAINLAND_PLAN, DateTime::from_timestamp(NOW, 0).unwrap())
+                .unwrap();
+        let short = usage.primary.unwrap();
+        assert_eq!(short.used_percent, 8.0);
+        assert_eq!(short.window_minutes, Some(300));
+        assert_eq!(
+            short.resets_at.as_deref(),
+            Some("2023-11-14T22:13:21.123000000+00:00")
+        );
+        let week = usage.secondary.unwrap();
+        assert_eq!(week.used_percent, 19.0);
+        assert_eq!(week.window_minutes, Some(10080));
+        assert_eq!(
+            week.resets_at.as_deref(),
+            Some("2023-11-21T22:13:20.456000000+00:00")
+        );
+        assert!(usage.tertiary.is_none());
+    }
+
+    #[test]
+    fn mainland_plan_omits_a_missing_window_and_marks_an_exhausted_one_full() {
+        let now = DateTime::from_timestamp(NOW, 0).unwrap();
+        for (short_status, week_status) in [(3, 2), (2, 3)] {
+            let body = serde_json::json!({
+                "base_resp": {"status_code": 0},
+                "model_remains": [{
+                    "model_name": "general",
+                    "current_interval_status": short_status,
+                    "current_interval_used_percent": "8%",
+                    "current_weekly_status": week_status,
+                    "current_weekly_used_percent": "19%"
+                }]
+            });
+            let usage = normalize_mainland_plan(body.to_string().as_bytes(), now).unwrap();
+            if short_status == 3 {
+                assert!(usage.primary.is_none());
+                assert_eq!(usage.secondary.unwrap().used_percent, 100.0);
+            } else {
+                assert_eq!(usage.primary.unwrap().used_percent, 100.0);
+                assert!(usage.secondary.is_none());
+            }
+        }
+    }
 
     // Fixtures ported from CodexBar v0.83.0:
     // Tests/CodexBarTests/MiniMaxCurrentTokenPlanResponseTests.swift (8–58).
@@ -1790,6 +1994,89 @@ mod vault_lane_tests {
             provider.handles().unwrap(),
             [CredentialHandle::scoped(existing, "apikey")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_mainland_plan_key_reads_only_its_percent_endpoint_and_yields_to_older_keys() {
+        let id = "apikey:minimax-code-cn:fixture";
+        let body = br#"{"base_resp":{"status_code":0},"model_remains":[{
+            "model_name":"general","current_interval_status":3,
+            "current_interval_used_percent":"8%","current_weekly_status":2,
+            "current_weekly_used_percent":"19%"
+        }]}"#;
+        let (base, request) = crate::loopback::serve_once(200, body.to_vec()).await;
+        let (source, _) = source(Ok(credential(b"stored-mainland-plan-key", 7)));
+        let mut provider = provider_at(Some(source), UNREACHABLE, UNREACHABLE);
+        provider.mainland_plan_base = base;
+        provider
+            .handle_loader
+            .install_rows_for_test(&[(id, "apikey")]);
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider
+            .fetch_handle_from(
+                &handles[0],
+                env_of(&[("MINIMAX_API_REGION", "cn"), ("MINIMAX_API_KEY", "env-key")]),
+            )
+            .await;
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        assert!(attempt.pools.is_none());
+        let usage = attempt.usage.unwrap();
+        assert!(usage.primary.is_none());
+        assert_eq!(usage.secondary.unwrap().used_percent, 100.0);
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /backend/account/token_plan/remains_percent "));
+        assert!(request.contains("authorization: bearer stored-mainland-plan-key"));
+
+        for existing in ["apikey:minimax-coding-plan", "apikey:minimax-code:fixture"] {
+            provider
+                .handle_loader
+                .install_rows_for_test(&[(id, "apikey"), (existing, "apikey")]);
+            assert_eq!(
+                provider.handles().unwrap(),
+                [CredentialHandle::scoped(existing, "apikey")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mainland_plan_body_refusals_are_scrubbed_and_only_http_401_is_reported() {
+        let (source, reports) = source(Ok(credential(b"fixture-key", 7)));
+        let mut provider = provider_at(Some(source), UNREACHABLE, UNREACHABLE);
+        let handle = CredentialHandle::scoped("apikey:minimax-code-cn", "apikey");
+        for (code, class, expected) in [
+            (1016, "credential_rejected", "refused [redacted]"),
+            (
+                1003,
+                "credential_unusable",
+                "This key has no MiniMax plan access: refused [redacted]",
+            ),
+        ] {
+            let body = format!(
+                r#"{{"base_resp":{{"status_code":{code},"status_msg":"refused fixture-key"}}}}"#
+            );
+            let (base, _) = crate::loopback::serve_once(200, body.into_bytes()).await;
+            provider.mainland_plan_base = base;
+            let error = provider
+                .fetch_handle_from(&handle, env_of(&[]))
+                .await
+                .usage
+                .unwrap_err();
+            assert_eq!(error.error_class(), class);
+            assert!(
+                matches!(error, FetchError::Unauthorized(message) | FetchError::CredentialUnusable(message) if message == expected)
+            );
+            assert!(settled(&reports).await.is_empty());
+        }
+
+        let (base, _) = crate::loopback::serve_once(401, Vec::new()).await;
+        provider.mainland_plan_base = base;
+        let attempt = provider.fetch_handle_from(&handle, env_of(&[])).await;
+        assert!(matches!(
+            attempt.usage,
+            Err(FetchError::ProviderStatus(401, _))
+        ));
+        assert_eq!(settled(&reports).await, [(401, 7)]);
     }
 
     #[tokio::test]

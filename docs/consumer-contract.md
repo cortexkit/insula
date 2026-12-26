@@ -1198,10 +1198,18 @@ its scope alone does not tell you which models draw on it.
 Other registered providers publish no rate windows. Spend and credit pools are
 unchanged and do not carry `modelScope`.
 
-For `minimax`, the vault's `apikey:minimax-code` is the International Token
-Plan key and is sent only to that region. A listed `apikey:minimax-coding-plan`
-takes precedence, even if it is unreadable. The ordinary inference keys are not
-used to read the plan.
+For `minimax`, the vault's `apikey:minimax-code` and `apikey:minimax-code-cn`
+are the International and mainland Token Plan keys. Each is sent only to its
+own region. A listed `apikey:minimax-coding-plan` takes precedence over either,
+and the International key takes precedence over the mainland key, even if the
+preferred key is unreadable. The ordinary inference keys are not used to read
+the plan.
+
+The mainland plan reports the 5-hour and weekly windows in `primary` and
+`secondary`, respectively, with reset times taken from the reported Unix
+milliseconds. A window the plan does not have is absent; the other window stays
+in its usual slot. An exhausted window reports 100% used even when the response's
+percentage is lower. This lane does not publish a non-text window or wallet pools.
 
 **Proven by:** `scoped_weekly_limits_become_named_extra_windows`,
 `every_bucket_is_published_as_its_own_named_window`,
@@ -1306,19 +1314,21 @@ used to read the plan.
 - **`kimi-for-coding`** publishes a weekly window only when the plan has one. Kimi
   still sends an old weekly counter at 0% for a plan without it, and that isn't
   published: `primary` is then absent, and the 5-hour window stays in `secondary`.
-  The vault's `apikey:kimi-code-plan-cn` key reads these same windows when neither
-  of the older Kimi coding key families is listed. The Kimi OAuth login is not used.
+  The vault's `oauth:kimi` sign-in and `apikey:kimi-code-plan-cn` key read these
+  same windows. Either older Kimi coding key family takes precedence over the
+  sign-in, which takes precedence over `apikey:kimi-code-plan-cn`. The sign-in's
+  entry names the account only when the vault listing does.
 - **`kimi-for-coding`** and **`kimi`** publish the membership's monthly total as
   the named extra `kimi-monthly`, with `windowKind: "monthly"` and no
-  `windowMinutes`, whether an API key or a web session supplied it. For
-  `kimi-for-coding`, the API key's reading wins when both have one.
+  `windowMinutes`, whether the coding usage API or a web session supplied it.
+  For `kimi-for-coding`, the usage API's reading wins when both have one.
   **A missing `kimi-monthly` means the monthly total is unknown, not free.** With
-  only an API key, Kimi can leave the monthly total out of its reply while it
-  refuses calls because that limit is reached, so the five-hour and weekly
+  only the coding credential, Kimi can leave the monthly total out of its reply
+  while it refuses calls because that limit is reached, so the five-hour and weekly
   windows can show room that is not usable. A `cookie:kimi.com` deposit can
   supply the total; when that optional request fails, or several deposits leave
-  open which one belongs to the key, the total is missing again and the entry
-  carries no error. A month whose stated end has passed is not
+  open which one belongs to the coding credential, the total is missing again
+  and the entry carries no error. A month whose stated end has passed is not
   published either, from any of the three replies that can state one, so a full
   month that is over never reads as a stop. If it was the only window, the entry
   is `no_quota_reported`.

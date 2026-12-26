@@ -48,7 +48,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:platform.claude.com` | `claude-console` |
 | `oauth:xai` | `grok` |
 | `antigravity:google` | `antigravity` |
-| `kimi-for-coding`, `apikey:kimi-for-coding`, `apikey:kimi-code-plan-cn` | `kimi-for-coding` (either older family takes precedence over `apikey:kimi-code-plan-cn`) |
+| `kimi-for-coding`, `apikey:kimi-for-coding`, `oauth:kimi`, `apikey:kimi-code-plan-cn` | `kimi-for-coding` (either older key family takes precedence over the Kimi Code sign-in, which takes precedence over `apikey:kimi-code-plan-cn`) |
 | `cookie:kimi.com` | `kimi-for-coding` (subscription extras only) |
 | `oauth:cursor`, `cookie:cursor.com` | `cursor` |
 | `cookie:ampcode.com` | `amp` |
@@ -74,7 +74,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:zai`, `apikey:zhipu-coding-plan` | `zai` (international and mainland Coding Plan keys respectively; `apikey:zai` takes precedence) |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
-| `apikey:minimax-coding-plan`, `apikey:minimax-code` | `minimax` (the older `apikey:minimax-coding-plan` takes precedence; `apikey:minimax-code` is for the International Token Plan only) |
+| `apikey:minimax-coding-plan`, `apikey:minimax-code`, `apikey:minimax-code-cn` | `minimax` (in that order of precedence; `apikey:minimax-code` is for the International Token Plan and `apikey:minimax-code-cn` is for the mainland plan) |
 | `apikey:muse` | `muse` |
 | `cookie:dev.meta.ai` | `muse` (idle-window enrichment only; `llama_dev_sess`) |
 | `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |
@@ -97,8 +97,8 @@ The authoritative list is `CREDENTIAL_FAMILIES` in
 suffix after the family (`oauth:anthropic:<account>`).
 
 A sign-in with any other id isn't read, also when `ck auth login` offers it. For
-example, insula doesn't read the Meta Muse sign-in (`oauth:meta`) or the Kimi Code
-one (`oauth:kimi`). `ck auth list` shows the ids in your vault.
+example, insula doesn't read the Meta Muse sign-in (`oauth:meta`). `ck auth list`
+shows the ids in your vault.
 
 Most API keys and web sessions don't say whose they are, and the suffix is only a
 label. Keep one deposit in such a family. With several, insula reads none of them
@@ -251,9 +251,9 @@ Rules that follow from how those lanes read identity:
   `ck auth login --provider anthropic --id oauth:anthropic:private`, and store the
   session as `cookie:claude.ai:private`;
 - a `cookie:kimi.com` deposit only adds subscription extras to
-  `kimi-for-coding`; usage comes from the API key. It can supply the monthly
-  total that Kimi may leave out of the API key's reply. Keep one, or give it the
-  same suffix as the key it belongs to.
+  `kimi-for-coding`; usage comes from the coding key or sign-in. The deposit can
+  supply the monthly total that Kimi may leave out of the usage reply. Keep one,
+  or give it the same suffix as the coding credential it belongs to.
 
 When a captured session expires, the entry degrades with
 `credential_rejected` and the provider is listed in the `cookieLoginsStale`

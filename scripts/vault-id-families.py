@@ -66,10 +66,8 @@ DELIBERATELY_UNCLAIMED = {
     "apikey:fireworks-ai": "declined: no structured usage endpoint",
     "apikey:minimax": "an inference key is not a Token Plan key",
     "apikey:minimax-cn": "an inference key is not a Token Plan key",
-    "apikey:minimax-code-cn": "the catalogue and quota reader name different mainland hosts",
     "apikey:zai-api": "a standard inference key is not a Coding Plan key",
     "apikey:zhipuai": "the personal balance host is not listed for this key",
-    "oauth:kimi": "quota endpoint support for the OAuth token is not established",
     "apikey:moonshot": "an inference key is not a Kimi Coding Plan key",
     "apikey:moonshotai-cn": "an inference key is not a Kimi Coding Plan key",
 }
@@ -242,8 +240,8 @@ def claims(cid, fams):
 
     MiniMax reads Token Plan keys, not pay-as-you-go keys:
 
-    >>> [claims(cid, fams) for cid in ("apikey:minimax-code:fixture", "apikey:minimax-coding-plan", "apikey:minimax")]
-    [['minimax'], ['minimax'], []]
+    >>> [claims(cid, fams) for cid in ("apikey:minimax-code:fixture", "apikey:minimax-code-cn:fixture", "apikey:minimax-coding-plan", "apikey:minimax")]
+    [['minimax'], ['minimax'], ['minimax'], []]
 
     >>> claims("apikey:neuralwatt:fixture", fams)
     ['neuralwatt']
@@ -251,8 +249,8 @@ def claims(cid, fams):
     >>> [claims(cid, fams) for cid in ("apikey:zai:fixture", "apikey:zhipu-coding-plan", "apikey:zai-api")]
     [['zai'], ['zai'], []]
 
-    >>> [claims(cid, fams) for cid in ("apikey:kimi-code-plan-cn:fixture", "oauth:kimi")]
-    [['kimi-for-coding'], []]
+    >>> [claims(cid, fams) for cid in ("apikey:kimi-code-plan-cn:fixture", "oauth:kimi", "oauth:kimi:fixture")]
+    [['kimi-for-coding'], ['kimi-for-coding'], ['kimi-for-coding']]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 
