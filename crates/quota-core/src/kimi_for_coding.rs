@@ -1986,7 +1986,7 @@ mod tests {
             row.account_id = listed.map(str::to_string);
             provider
                 .handle_loader
-                .install_snapshot(snapshot, Instant::now());
+                .install_snapshot(snapshot, crate::scheduler_now());
 
             let handles = provider.handles().unwrap();
             assert_eq!(handles, [CredentialHandle::scoped(id, "oauth")]);

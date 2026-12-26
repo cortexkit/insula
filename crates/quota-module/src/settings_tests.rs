@@ -62,7 +62,11 @@ impl Wire {
             write_frame(&mut writer, &hello_frame(MODULE, None, false)?)
                 .await
                 .unwrap();
-            let ack = expect_hello_ack(&mut reader).await?;
+            let ack = expect_hello_ack(
+                &mut reader,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await?;
             let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
             let (live, reload, delivery) =
                 start_quota_settings(&ack, MODULE, Some(&path), &tx).await?;

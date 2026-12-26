@@ -62,7 +62,11 @@ impl Wire {
         let loop_serve = Arc::clone(&serve);
         let frame_loop = tokio::spawn(async move {
             send(&tx, hello_frame("insula", None, false)?).await?;
-            expect_hello_ack(&mut read).await?;
+            expect_hello_ack(
+                &mut read,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await?;
             module_loop(
                 &mut read,
                 tx,

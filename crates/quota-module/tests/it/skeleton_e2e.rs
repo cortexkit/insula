@@ -1164,7 +1164,7 @@ async fn i8_vault_stub_two_accounts_stay_named_with_their_error_when_the_vault_d
         };
         let accounts: std::collections::BTreeSet<_> = codex
             .iter()
-            .filter(|entry| vault_is_gone(**entry))
+            .filter(|entry| vault_is_gone(entry))
             .filter_map(|entry| entry["account"].as_str())
             .collect();
         if codex.len() == 2
