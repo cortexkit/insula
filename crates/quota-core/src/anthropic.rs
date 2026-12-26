@@ -626,8 +626,7 @@ pub fn call_windows(headers: &std::collections::BTreeMap<String, String>) -> Usa
         let resets_at = headers
             .get(&format!("{prefix}-reset"))
             .and_then(|s| s.parse::<i64>().ok())
-            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .and_then(crate::env::epoch_to_iso8601);
         to_window(
             Some(&OAuthWindow {
                 utilization: Some(fraction_to_percent(fraction)),

@@ -1,5 +1,5 @@
 use crate::model::{RateWindow, Usage};
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 
 /// Parse only the default Codex quota family. Other named limits, credits and
 /// turn state describe different resources and must not override these periods.
@@ -39,19 +39,14 @@ pub fn call_windows(
         let used = used.filter(|v| v.is_finite() && (0.0..=100.0).contains(v))?;
         let minutes = minutes.filter(|v| *v > 0);
         let reset = reset.and_then(|value| {
-            DateTime::parse_from_rfc3339(&value)
-                .ok()
-                .map(|v| v.with_timezone(&Utc))
-                .or_else(|| {
-                    value.parse::<i64>().ok().and_then(|v| {
-                        if v > 100_000_000_000 {
-                            DateTime::from_timestamp_millis(v)
-                        } else {
-                            DateTime::from_timestamp(v, 0)
-                        }
-                    })
-                })
-                .map(|v| v.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            let seconds = match DateTime::parse_from_rfc3339(&value) {
+                Ok(at) => at.timestamp(),
+                Err(_) => match value.parse::<i64>().ok()? {
+                    millis if millis > 100_000_000_000 => millis / 1000,
+                    seconds => seconds,
+                },
+            };
+            crate::env::epoch_to_iso8601(seconds)
         });
         if used == 0.0 && minutes.is_none() && reset.is_none() {
             return None;

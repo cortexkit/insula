@@ -2145,8 +2145,7 @@ fn parse_cached_quota(cache: &CachedQuota, now: DateTime<Utc>) -> Option<(Usage,
                 resolved.window.used_percent = (1.0 - remaining) * 100.0;
                 resolved.window.resets_at = window
                     .reset_at
-                    .and_then(DateTime::<Utc>::from_timestamp_millis)
-                    .map(|reset| reset.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                    .and_then(|millis| env::epoch_to_iso8601(millis / 1000));
                 Some(ExtraWindow {
                     title: Some(resolved.title),
                     id: Some(resolved.id),
@@ -3888,6 +3887,7 @@ mod tests {
         assert_eq!(mock.preflight_requests.load(Ordering::Relaxed), 0);
         assert_eq!(mock.quota_requests.load(Ordering::Relaxed), 0);
     }
+
     /// The sidebar and the vault can spell one address differently. Its allowance
     /// is published once, and each lane still shows its own spelling.
     #[tokio::test]
@@ -3948,6 +3948,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_sidebar_reset_that_is_no_time_is_left_out() {
+        for (reset, expected) in [
+            (0, None),
+            (-1, None),
+            (1789670497000_i64, Some("2026-09-17T18:41:37Z")),
+        ] {
+            let cached: CachedQuota = serde_json::from_value(serde_json::json!({
+                "gemini": {"checkedAt": 1000, "windows": [
+                    {"window": "weekly", "remainingFraction": 0.5, "resetAt": reset}
+                ]}
+            }))
+            .unwrap();
+            let (usage, _) =
+                parse_cached_quota(&cached, DateTime::from_timestamp_millis(2000).unwrap())
+                    .unwrap();
+            let window = pool_window(&usage, "gemini-weekly");
+            assert_eq!(window.used_percent, 50.0);
+            assert_eq!(window.resets_at.as_deref(), expected, "{reset}");
+        }
+    }
 
     async fn assert_sidebar_tier_reaches_vault_cloud(label: &str, tier: Option<Value>) {
         let mut account = super::plugin_lane_tests::sidebar_account_json(

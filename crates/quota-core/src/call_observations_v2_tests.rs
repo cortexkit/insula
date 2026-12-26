@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 const AT: i64 = 1_790_394_000_000;
 const CREDENTIAL: &str = "chatgpt:openai:synthetic";
 
-struct Poll(&'static str);
+/// A poll whose windows state a reset, or state none.
+struct Poll(&'static str, bool);
 #[async_trait::async_trait]
 impl UsageProvider for Poll {
     fn name(&self) -> &str {
@@ -18,19 +19,28 @@ impl UsageProvider for Poll {
         Ok(vec![CredentialHandle::scoped(CREDENTIAL, "oauth")])
     }
     async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
-        let entry: ProviderUsage = serde_json::from_value(json!({
+        let mut entry: ProviderUsage = serde_json::from_value(json!({
             "provider":self.0,"account":"synthetic-account","source":"oauth",
             "accountInfo":{"email":"synthetic@example.invalid"},
             "usage":{"primary":{"usedPercent":40,"windowMinutes":300,"resetsAt":"2026-09-26T06:00:00Z"},
                 "secondary":{"usedPercent":70,"windowMinutes":10080,"resetsAt":"2026-09-30T04:00:00Z"}}
         })).unwrap();
+        if !self.1 {
+            for window in crate::model::windows_mut(entry.usage.as_mut().unwrap()) {
+                window.resets_at = None;
+            }
+        }
         FetchAttempt::from_provider_usage(Ok(entry))
             .with_value_observed_at(DateTime::from_timestamp_millis(AT - 1000).unwrap())
     }
 }
 
 async fn registry(provider: &'static str) -> Registry {
-    let registry = Registry::new(vec![Box::new(Poll(provider))]);
+    registry_polling(Poll(provider, true)).await
+}
+
+async fn registry_polling(poll: Poll) -> Registry {
+    let registry = Registry::new(vec![Box::new(poll)]);
     registry.refresh_tick(&CancellationToken::new()).await;
     registry
 }
@@ -239,6 +249,38 @@ async fn a_reply_without_a_reset_keeps_the_period_and_cannot_lower_usage() {
     assert_eq!(weekly.resets_at.as_deref(), Some("2026-09-30T04:00:00Z"));
 }
 
+/// After a poll without a reset, only a reply that states a real one shows that
+/// a new period began. Zero and negative numbers mean that none is set.
+#[tokio::test]
+async fn a_reset_that_is_no_time_cannot_lower_an_undated_poll() {
+    let lower = |provider: &str, reset: &str| {
+        let mut lower = row(provider);
+        lower["headers"] = json!({
+            "anthropic-ratelimit-unified-5h-utilization":"0.05",
+            "anthropic-ratelimit-unified-5h-reset":reset,
+            "x-codex-primary-used-percent":"5","x-codex-primary-window-minutes":"300",
+            "x-codex-primary-reset-at":reset});
+        lower
+    };
+    for provider in ["claude", "codex"] {
+        for reset in ["0", "-1", ""] {
+            let registry = registry_polling(Poll(provider, false)).await;
+            ignored(
+                &registry,
+                ObservationWriter::Broca,
+                lower(provider, reset),
+                "window_regressed",
+            );
+        }
+        let registry = registry_polling(Poll(provider, false)).await;
+        let result = registry.observe_calls(
+            ObservationWriter::Broca,
+            vec![lower(provider, "1790412000")],
+        );
+        assert_eq!(result.accepted, 1, "{provider}");
+    }
+}
+
 #[tokio::test]
 async fn codex_matches_length_not_primary_slot_and_never_adds_periods() {
     let registry = registry("codex").await;
@@ -413,7 +455,7 @@ async fn a_replaced_record_is_polled_although_replies_keep_arriving() {
     let vault = Arc::new(Vault(AtomicU64::new(1)));
     let polls = Arc::new(AtomicUsize::new(0));
     let mut registry = Registry::new(vec![Box::new(VaultPoll {
-        poll: Poll("claude"),
+        poll: Poll("claude", true),
         vault: vault.clone(),
         polls: Arc::clone(&polls),
     })]);
