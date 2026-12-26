@@ -14647,6 +14647,50 @@ async fn an_unreadable_config_file_never_arms_redemption() {
         .unwrap();
 }
 
+/// The daemon goes on delivering the approved settings when somebody breaks the
+/// file by hand. Nobody has looked at the file since, so the tick has to.
+#[tokio::test]
+async fn a_broken_settings_file_stops_the_older_chatgpt_setting() {
+    let temp = ResetTempDir::new("managed-broken-file");
+    let (broken, check) = crate::config::breakable_file();
+    let live = crate::config::LiveQuotaConfig::daemon_managed().with_user_file(check);
+    let armed = serde_json::json!({"codex": {"auto_use_resets": 3600}});
+    live.apply_managed(Ok(serde_json::from_value(armed).unwrap()));
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let http_server = spawn_walled_usage_server(listener, 2);
+    let transport = Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
+        ConsumeOutcome::Reset,
+    )));
+    let reset_transport: Arc<dyn ResetTransport> = transport.clone();
+    let provider = crate::codex::CodexProvider::new_for_test(
+        live.clone(),
+        None,
+        reset_transport,
+        Arc::new(ResetCoordinator::new(temp.journal()).unwrap()),
+        VaultHandleLoader::default(),
+        live_config_codex_home(&temp, address),
+    );
+    let registry = Registry::new(vec![Box::new(provider)]);
+
+    broken.store(true, Ordering::SeqCst);
+    tick(&registry).await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+
+    broken.store(false, Ordering::SeqCst);
+    live.check_user_file();
+    force_due(&registry, "codex");
+    tick(&registry).await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(10), http_server)
+        .await
+        .expect("one usage read per tick")
+        .unwrap();
+}
+
 /// insula reads other programs' SQLite stores (OpenCode's `opencode.db`,
 /// Cursor's `state.vscdb`) with the bundled library. SQLite 3.7.0 through 3.51.2
 /// can lose part of a committed WAL transaction when two connections write or

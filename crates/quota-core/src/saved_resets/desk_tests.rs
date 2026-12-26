@@ -930,6 +930,37 @@ async fn switched_to_by_hand_after_the_decision_nothing_is_sent() {
     }
 }
 
+/// The file breaks after the decision, and nobody has looked at it since.
+#[tokio::test(start_paused = true)]
+async fn a_settings_file_broken_after_the_decision_stops_the_use() {
+    for provider in PROVIDERS {
+        let mut account = at_limit(provider, "ra");
+        account.resets = vec![held(provider, "ra", 1)];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &[(A, account)]).await;
+        let (broken, check) = crate::config::breakable_file();
+        fixture.config = fixture.config.clone().with_user_file(check);
+        fixture.start().await;
+        let break_it = || {
+            let broken = Arc::clone(&broken);
+            let change = move || broken.store(true, Ordering::SeqCst);
+            *lock(&fixture.stand.before_sending) = Some(Box::new(change));
+        };
+        break_it();
+        assert_eq!(fixture.word().await, "switched_off", "{provider}");
+        broken.store(false, Ordering::SeqCst);
+        fixture.config.check_user_file();
+        break_it();
+        fixture.registry.apply_saved_reset_rule(provider).await;
+        assert!(lock(&fixture.stand.before_sending).is_none());
+        assert!(fixture.sent().is_empty(), "{provider}");
+        assert!(fixture.journal().is_empty(), "{provider}");
+
+        broken.store(false, Ordering::SeqCst);
+        fixture.config.check_user_file();
+        assert_eq!(fixture.word().await, "used", "{provider}");
+    }
+}
+
 /// Routing calls for the first time just after insula has decided by itself.
 #[tokio::test(start_paused = true)]
 async fn when_routing_calls_after_insulas_own_decision_nothing_is_sent() {

@@ -39,7 +39,7 @@ use std::{
 };
 
 use quota_core::{
-    config::{ConfigReloader, ConfigSource, LiveQuotaConfig, QuotaConfig},
+    config::{ConfigReloader, ConfigSource, LiveQuotaConfig, QuotaConfig, UserFileCheck},
     credential_source::CredentialSource,
     Registry, LOG_TAG,
 };
@@ -346,6 +346,7 @@ async fn start_quota_settings(
             eprintln!("{LOG_TAG} warning: {NO_PATH}");
             return Ok((live, None, None));
         };
+        let live = live.with_user_file(user_file_check(PathBuf::from(user_file)));
         let mut delivery =
             managed_settings::Delivery::new(module, live.clone(), ack.negotiated_ver);
         delivery.declare(user_file, writer).await?;
@@ -358,6 +359,34 @@ async fn start_quota_settings(
         let reloader = path.map(|path| start_file_config(path, live.clone()));
         Ok((live, reloader, None))
     }
+}
+
+/// Whether the file that the daemon takes the settings from can be read.
+fn user_file_check(file: PathBuf) -> UserFileCheck {
+    Arc::new(move || match doctor::settings_problem(&file) {
+        None => Ok(()),
+        Some("not_jsonc") => Err("the settings file isn't valid JSONC".to_owned()),
+        Some(_) => Err("the settings file can't be read".to_owned()),
+    })
+}
+
+/// Look at the person's settings file every [`CONFIG_RELOAD_INTERVAL`] until
+/// `cancel`, so that health and the published choice say in time that automatic
+/// resets are off. Each use looks at the file itself, too.
+fn spawn_user_file_check(
+    live: LiveQuotaConfig,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(CONFIG_RELOAD_INTERVAL) => {}
+            }
+            let live = live.clone();
+            let _ = tokio::task::spawn_blocking(move || live.check_user_file()).await;
+        }
+    })
 }
 
 /// Check the config file every [`CONFIG_RELOAD_INTERVAL`] until `cancel`.
@@ -451,6 +480,7 @@ async fn run(
     // totals for an operator: a fresh process legitimately shows zero served.
 
     let credential_source: Arc<dyn CredentialSource> = vault.clone();
+    let managed_config = delivery.is_some().then(|| quota_config.clone());
     let registry = Arc::new(Registry::with_defaults(
         quota_config,
         Some(credential_source),
@@ -467,7 +497,12 @@ async fn run(
     // (usage.get) only ever reads the slot store, so route reads never block on
     // the network. Cancelled when the frame loop ends so the task never leaks.
     let refresher_cancel = CancellationToken::new();
-    let reload = spawn_config_reloader(config_reloader, refresher_cancel.clone());
+    let reload = spawn_config_reloader(config_reloader, refresher_cancel.clone()).or_else(|| {
+        Some(spawn_user_file_check(
+            managed_config?,
+            refresher_cancel.clone(),
+        ))
+    });
     let publisher = samples.spawn_with_claims(
         config.connection_file_path.clone(),
         refresher_cancel.clone(),
@@ -1072,6 +1107,12 @@ fn health_report(
         )
     } else if snapshot.vault_silent {
         Some("The Credential Vault doesn't answer, so limits are missing.".to_string())
+    } else if live_config.is_some_and(|live| live.status().held_back_by_user_file) {
+        Some(
+            "The settings file can't be read, so no saved reset is used by itself. \
+             `ck doctor` names the file."
+                .to_string(),
+        )
     } else if !snapshot.degraded.is_empty() || snapshot.serving() < snapshot.providers_total {
         // Serving first, then the number an operator should act on, then the
         // ones that are merely not set up here. Leading with degraded made the
@@ -4147,6 +4188,50 @@ mod tests {
         assert_eq!(disarmed["codexResetsArmed"], false);
         assert_eq!(disarmed["lastError"], serde_json::Value::Null);
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The daemon still delivers the approved settings, which allow it.
+    #[test]
+    fn health_says_that_a_broken_settings_file_holds_automatic_resets_back() {
+        let path = temp_config_path("health-broken-file");
+        let _ = std::fs::remove_file(&path);
+        let live = LiveQuotaConfig::daemon_managed().with_user_file(user_file_check(path.clone()));
+        let armed = json!({"codex": {"auto_use_resets": 3600}, "muse": {"team_id": "team"}});
+        live.apply_managed(Ok(serde_json::from_value(armed).unwrap()));
+        let health = || {
+            let ModuleControlResponse::HealthCheck {
+                detail, metrics, ..
+            } = health_report(
+                &healthy_snapshot(),
+                &test_vault(),
+                &ServeCounters::default(),
+                &Default::default(),
+                Some(&live),
+            )
+            else {
+                panic!("health_report must answer a HealthCheck");
+            };
+            (detail, metrics.unwrap()["quotaConfig"].clone())
+        };
+        let (detail, config) = health();
+        assert_eq!(detail, None, "a missing file is in order");
+        assert_eq!(config["codexResetsArmed"], true);
+
+        std::fs::write(&path, r#"{"codex": {"auto_use_resets": 0"#).unwrap();
+        live.check_user_file();
+        let (detail, config) = health();
+        assert!(detail.unwrap().contains("no saved reset is used by itself"));
+        assert_eq!(config["codexResetsArmed"], false);
+        assert_eq!(config["codexAutoUseResetsSecs"], 0);
+        assert_eq!(config["lastError"], "the settings file isn't valid JSONC");
+        assert_eq!(live.muse().team_id.as_deref(), Some("team"));
+
+        std::fs::write(&path, "{ // any valid file\n}").unwrap();
+        live.check_user_file();
+        let (detail, config) = health();
+        assert_eq!(detail, None);
+        assert_eq!(config["codexResetsArmed"], true);
         let _ = std::fs::remove_file(path);
     }
 

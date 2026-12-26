@@ -458,7 +458,7 @@ doesn't allow that.
 
 | `reason` | Meaning |
 |---|---|
-| `switched_off` | the setting isn't `when_work_stops`, or the settings can't be read |
+| `switched_off` | the setting isn't `when_work_stops`, or the settings or their file can't be read |
 | `account_has_room` | an account of the provider isn't at its limit |
 | `reading_unknown` | an account couldn't be read, so it may have room |
 | `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
@@ -3594,7 +3594,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
+| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. With managed settings insula also looks at the person's own file, every five seconds and just before each automatic use. While that file exists and isn't a readable, regular file with valid JSONC, automatic resets are off, `lastError` says so, and so does the health `detail` if they would be on otherwise. The daemon still delivers the last approved settings then. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |

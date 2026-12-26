@@ -67,7 +67,7 @@ Not every sign-in in the vault is read. The [list of ids](https://github.com/cor
 
 ## Settings
 
-Change them on the **Usage Limits** page in Settings in Alfonso Desktop. A change applies at once, without a restart. If the settings can't be read, automatic resets are off.
+Change them on the **Usage Limits** page in Settings in Alfonso Desktop. A change applies at once, without a restart. If the settings or their file can't be read, automatic resets are off.
 
 ### `/codex/saved_resets`
 

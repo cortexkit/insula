@@ -58,12 +58,21 @@ fn check(_mode: Mode) -> Result<Vec<Finding>, CheckError> {
     Ok(findings)
 }
 
+/// Why the settings file can't be used, as a code. The running module asks the
+/// same question before it uses a saved reset, so what this finding says about
+/// resets holds. A missing file is in order.
+pub(super) fn settings_problem(path: &Path) -> Option<&'static str> {
+    match read_config(path) {
+        Ok(None) => None,
+        Err(_) => Some("unreadable"),
+        Ok(Some(text)) if is_jsonc(&text) => None,
+        Ok(Some(_)) => Some("not_jsonc"),
+    }
+}
+
 fn check_settings(path: &Path) -> Result<Option<Finding>, DecodeError> {
-    let code = match read_config(path) {
-        Ok(None) => return Ok(None),
-        Err(_) => "unreadable",
-        Ok(Some(text)) if is_jsonc(&text) => return Ok(None),
-        Ok(Some(_)) => "not_jsonc",
+    let Some(code) = settings_problem(path) else {
+        return Ok(None);
     };
     finding(
         "settings.unreadable",

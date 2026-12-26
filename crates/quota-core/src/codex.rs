@@ -1537,7 +1537,9 @@ impl CodexProvider {
         // READ AGAIN AT THE MOMENT OF DECIDING. The usage and credits requests
         // above can take seconds, and a reload in that time must reach this
         // redemption: an operator who has just set `auto_use_resets` to 0 must
-        // not have a credit spent on the strength of the value it replaced.
+        // not have a credit spent on the strength of the value it replaced. The
+        // same goes for a settings file that somebody broke in that time.
+        self.reset_config.check_user_file();
         let reset_config = self.reset_config.codex();
         let result = coordinator
             .process_tick(

@@ -531,6 +531,7 @@ impl Registry {
         let routing_called = Arc::clone(&self.saved_resets.routing_called);
         let name = provider.to_owned();
         let gate: Gate = Arc::new(move || {
+            config.check_user_file();
             let choice = config.saved_reset_policy(&name).rule().choice;
             let allowed = match needs {
                 SavedResetUse::WhenWorkStops => choice == SavedResetUse::WhenWorkStops,

@@ -1733,6 +1733,7 @@ impl AnthropicProvider {
                 // or refused in that time must stop this use. The coordinator
                 // asks once more when it holds the journal lock.
                 let permitted = || {
+                    self.config.check_user_file();
                     let limit_secs = self.config.claude().older_limit_secs();
                     let now = chrono::Utc::now();
                     crate::claude_resets::qualifies(held, &chosen_grant, usage, limit_secs, now)

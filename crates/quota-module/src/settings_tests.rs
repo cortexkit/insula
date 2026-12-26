@@ -66,11 +66,13 @@ impl Wire {
             let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
             let (live, reload, delivery) =
                 start_quota_settings(&ack, MODULE, Some(&path), &tx).await?;
+            let managed = delivery.is_some().then(|| live.clone());
             let registry = Arc::new(Registry::with_defaults(live, None));
             let serve = Arc::new(ServeCounters::default());
             let vault = Arc::new(VaultClient::new(path.with_extension("unused")));
             let cancel = CancellationToken::new();
-            let reload = spawn_config_reloader(reload, cancel.clone());
+            let reload = spawn_config_reloader(reload, cancel.clone())
+                .or_else(|| Some(spawn_user_file_check(managed?, cancel.clone())));
             let _cancel_on_exit = cancel.drop_guard();
             let result = tokio::try_join!(
                 module_loop(
@@ -460,6 +462,37 @@ async fn get_refusal_never_falls_back_to_an_armed_file() {
         .as_str()
         .unwrap()
         .contains("do not echo"));
+}
+
+/// The daemon serves the last approved settings and says nothing about the edit.
+#[tokio::test]
+async fn a_hand_edit_that_breaks_the_file_switches_automatic_resets_off() {
+    let home = ConfigHome::new();
+    fs::write(&home.file, br#"{"codex":{"auto_use_resets":600}}"#).unwrap();
+    let mut wire = Wire::start(true, &home.file).await;
+    let get = wire.begin_get().await;
+    let approved = view(20, None, json!({"codex":{"auto_use_resets":600}}));
+    wire.send(
+        FrameType::Response,
+        get,
+        &ConfigGetReply::new(Some(approved), None),
+    )
+    .await;
+    assert_eq!(wire.health().await["codexResetsArmed"], true);
+
+    fs::write(&home.file, br#"{"codex":{"auto_use_resets":0"#).unwrap();
+    let health = timeout(CONFIG_RELOAD_INTERVAL * 2, async {
+        loop {
+            let health = wire.health().await;
+            if health["codexResetsArmed"] == false {
+                break health;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a broken file must switch automatic resets off");
+    assert_eq!(health["lastError"], "the settings file isn't valid JSONC");
 }
 
 #[tokio::test]
