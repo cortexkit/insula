@@ -1224,13 +1224,13 @@ impl Registry {
                 .collect();
             (store.snapshot(), enumerated_ok)
         };
-        // Once `codex.saved_resets` is set, the published figure is OpenAI's own.
-        // Checked here too, because a poll from before the setting may still
-        // carry the older settings' relaxation.
-        let codex_unrelaxed = self.live_config.as_ref().is_some_and(|config| {
-            config.saved_reset_policy(codex::PROVIDER_NAME)
-                != saved_resets::settings::SavedResetPolicy::OlderSettings
-        });
+        // The published figure is OpenAI's own unless `codex.auto_use_resets` is
+        // on and `codex.saved_resets` is absent. Checked here too, because a poll
+        // from before a change of the settings may still carry the relaxation.
+        let codex_unrelaxed = self
+            .live_config
+            .as_ref()
+            .is_some_and(|config| !config.codex().is_enabled());
         for (key, slot) in &mut snapshot {
             slot.relax_eligible &= !(codex_unrelaxed && key.provider == codex::PROVIDER_NAME);
             // Read before the mutable borrow: the disclosure describes the SLOT,
