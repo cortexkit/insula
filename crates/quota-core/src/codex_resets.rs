@@ -933,9 +933,10 @@ impl RedemptionJournal {
         if prune_records(&mut records, now)? > 0 {
             self.save(&records)?;
         }
-        let pending = records.iter().find(|record| {
-            record.is_for(CODEX_PROVIDER, account_id) && record.status == JournalStatus::Pending
-        });
+        // A press that OpenAI refused used nothing, so it has no answer to fetch.
+        // Repeating it would ask for the same credit for ever.
+        let own = |record: &&RedemptionRecord| record.is_for(CODEX_PROVIDER, account_id);
+        let pending = records.iter().filter(own).find(|r| r.undecided());
         if let Some(record) = pending {
             let latest = parse_record_latest_time(record)?;
             if now.signed_duration_since(latest).num_seconds() > PENDING_OLD_AFTER_SECS {
@@ -962,8 +963,12 @@ impl RedemptionJournal {
         // the server just said nothing needed resetting, so an account that
         // becomes genuinely walled inside the next half hour waits at most that
         // long. The cost of the tidy version is unbounded.
-        let spend_bound_allows =
+        let mut spend_bound_allows =
             recent_spend_bound_at(&records, CODEX_PROVIDER, account_id, now)?.is_none();
+        // The refused press holds the account like an answered request.
+        for refused in records.iter().filter(own).filter(|r| r.claude_declined) {
+            spend_bound_allows &= !inside_spend_bound(parse_record_latest_time(refused)?, now);
+        }
         // The cross-account fence. Any record counts, pending or resolved and
         // whatever its outcome, for the reason the spend bound above is
         // outcome-blind; and a record dated in the future counts too, so a
@@ -1056,6 +1061,15 @@ impl RedemptionJournal {
             return Ok(Reservation::ProviderFloor(last));
         }
 
+        // Without a pending id, only a refused press can be left here. It's over,
+        // or a later press would take it up beside the new request.
+        for record in &mut records {
+            if record.is_for(CODEX_PROVIDER, account_id) && record.status == JournalStatus::Pending
+            {
+                record.status = JournalStatus::Abandoned;
+                record.codex_credit_id = None;
+            }
+        }
         let id = Uuid::new_v4().to_string();
         let (record_account, record_person) = record_identity(CODEX_PROVIDER, account_id);
         records.push(RedemptionRecord {
@@ -1207,7 +1221,17 @@ impl RedemptionJournal {
             };
             (Some(ClaudeGrantId(grant.to_owned())), None)
         } else {
-            (None, reset.map(str::to_owned))
+            // The workspace can have changed between one row and one row per person
+            // since this id was first sent, and then no record above was found for
+            // it. The first request may have used the credit that it named, so the
+            // same id must not name another.
+            let first = records.iter().find(|record| {
+                record.undecided()
+                    && record.spend_bound_covers(provider, account_id)
+                    && record.answers(request_id)
+            });
+            let credit = first.map_or(reset, RedemptionRecord::selector);
+            (None, credit.map(str::to_owned))
         };
         let (record_account, record_person) = record_identity(provider, account_id);
         records.push(RedemptionRecord {

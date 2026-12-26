@@ -465,7 +465,7 @@ doesn't allow that.
 | `account_has_room` | an account of the provider isn't at its limit, or Claude states only a rounded 100% for it |
 | `reading_unknown` | an account couldn't be read, so it may have room |
 | `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
-| `reset_time_unknown` | a limit doesn't say when it comes back, or OpenAI reports a limit and none of several windows is at 100% |
+| `reset_time_unknown` | a limit doesn't say when it comes back, or OpenAI reports a limit and nothing says which: no window is at 100%, and there are several or the only one is below 99% |
 | `no_fitting_reset` | no listed account has a saved reset that brings back all its used-up limits |
 | `recently_used` | one was used less than 10 minutes ago for this provider, or 30 minutes for this account; `retry_after_ms` says how long to wait |
 | `declined` | the provider didn't accept it; nothing was used |

@@ -354,6 +354,9 @@ fn chatgpts_only_window_is_the_limit_that_is_reached() {
     let word =
         |account: &LimitReading| Ask::new(Provider::ChatGpt, vec![lane("a", account)]).work_word();
     assert_eq!(word(&account), "it");
+    // Another limit is reached, and nothing says which.
+    account.windows[0].used_percent = 40.0;
+    assert_eq!(word(&account), "reset_time_unknown");
     account.limit_reached = Some(false);
     assert_eq!(word(&account), "account_has_room");
 }
