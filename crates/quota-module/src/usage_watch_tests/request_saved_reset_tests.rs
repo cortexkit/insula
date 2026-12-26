@@ -224,7 +224,7 @@ async fn served(registry: Arc<Registry>) -> Vec<u8> {
     let serve = Arc::new(ServeCounters::default());
     let (tx, mut rx) = mpsc::channel(1);
     let get = request(5, 7, 91, USAGE_GET_OP, false);
-    handle_usage_request(get, &tx, &registry, &serve)
+    handle_usage_request(RouteRequest::read(get), &tx, &registry, &serve)
         .await
         .unwrap();
     rx.recv().await.unwrap().body
@@ -360,7 +360,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     let (tx, mut rx) = mpsc::channel(1);
     let registry = Arc::new(Registry::new(vec![]));
     let refused = request(5, 7, 91, REQUEST_SAVED_RESET_OP, false);
-    handle_usage_request(refused, &tx, &registry, &serve)
+    handle_usage_request(RouteRequest::read(refused), &tx, &registry, &serve)
         .await
         .unwrap();
     let refused = rx.recv().await.unwrap().body;

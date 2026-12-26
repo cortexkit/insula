@@ -215,7 +215,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     });
     let (tx, mut rx) = mpsc::channel(1);
     handle_usage_request(
-        request(5, 7, 91, USAGE_GET_OP, false),
+        RouteRequest::read(request(5, 7, 91, USAGE_GET_OP, false)),
         &tx,
         &registry,
         &serve,
@@ -228,7 +228,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     let mut entries = registry.get_usage(None).await;
     serve.samples.observe(taken(entries.clone())).await;
     handle_usage_request(
-        request(5, 7, 92, USAGE_WATCH_OP, true),
+        RouteRequest::read(request(5, 7, 92, USAGE_WATCH_OP, true)),
         &tx,
         &registry,
         &serve,
@@ -555,7 +555,7 @@ async fn generated_v5_files() -> Vec<(String, Vec<u8>)> {
         registry.refresh_tick(&CancellationToken::new()).await;
         let (tx, mut rx) = mpsc::channel(1);
         handle_usage_request(
-            request(5, 7, 91, USAGE_GET_OP, false),
+            RouteRequest::read(request(5, 7, 91, USAGE_GET_OP, false)),
             &tx,
             &registry,
             &Arc::new(ServeCounters::default()),

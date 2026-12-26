@@ -44,7 +44,7 @@ use quota_core::{
     Registry, LOG_TAG,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use subc_os::registration_channel::{take_registration_channel, RegistrationChannel};
 use subc_protocol::{
     config::{CONFIG_GATE_CAPABILITY, CONFIG_REVIEW_OP},
@@ -864,12 +864,15 @@ async fn handle_frame(
             Ok(true)
         }
         FrameType::Request => {
+            let request = RouteRequest::read(frame);
             // Register watches in receive order: spawning registration would let
             // an immediately following CANCEL run before the watch exists.
-            if serde_json::from_slice::<UsageRequest>(&frame.body)
-                .is_ok_and(|request| request.method == USAGE_WATCH_OP)
+            if request
+                .body
+                .as_ref()
+                .is_ok_and(|body| body.method == USAGE_WATCH_OP)
             {
-                handle_usage_request(frame, writer, registry, serve).await?;
+                handle_usage_request(request, writer, registry, serve).await?;
                 return Ok(true);
             }
             // Data-plane request on a route channel. Spawn so a slow fetch never
@@ -878,7 +881,7 @@ async fn handle_frame(
             let registry = Arc::clone(registry);
             let serve = Arc::clone(serve);
             tokio::spawn(async move {
-                let _ = handle_usage_request(frame, &writer, &registry, &serve).await;
+                let _ = handle_usage_request(request, &writer, &registry, &serve).await;
             });
             Ok(true)
         }
@@ -1372,42 +1375,83 @@ fn health_report(
     }
 }
 
-/// A `usage.get` request body: `{ "method": "usage.get", "params": { provider? } }`.
-#[derive(Debug, Deserialize)]
-struct UsageRequest {
-    method: String,
-    #[serde(default)]
-    params: UsageParams,
+/// A request on a route channel. Its body is decoded once, here: which method,
+/// and the parameters as text. Each operation decodes its own parameters, after
+/// its caller is admitted.
+struct RouteRequest {
+    frame: Frame,
+    body: serde_json::Result<UsageRequest>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct UsageParams {
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    observations: Vec<serde_json::Value>,
-    #[serde(default)]
-    event_key: Option<String>,
-    #[serde(default)]
-    event_name: Option<String>,
-    #[serde(default)]
+impl RouteRequest {
+    fn read(frame: Frame) -> Self {
+        Self {
+            body: serde_json::from_slice(&frame.body),
+            frame,
+        }
+    }
+}
+
+/// A request body: `{ "method": "usage.get", "params": { ... } }`.
+#[derive(Deserialize)]
+struct UsageRequest {
+    method: String,
+    #[serde(default = "no_params")]
+    params: Box<RawValue>,
+}
+
+fn no_params() -> Box<RawValue> {
+    RawValue::from_string("{}".into()).expect("an empty object is JSON")
+}
+
+impl UsageRequest {
+    /// The parameters of one operation. Members that it doesn't know are ignored.
+    fn params<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
+        serde_json::from_str(self.params.get())
+    }
+}
+
+#[derive(Deserialize)]
+struct UsageGetParams {
     provider: Option<String>,
-    /// For `usage.use_saved_reset` on claude: which kind of saved reset to spend.
-    #[serde(default)]
-    kind: Option<String>,
-    /// For `usage.use_saved_reset` on codex: which person's seat to spend,
-    /// for a workspace published one row per person.
-    #[serde(default)]
-    person_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UsageDropsParams {
     /// A sequence from a previous drop page. Absent means "everything retained".
-    #[serde(default)]
     since: Option<u64>,
 }
 
+/// `usage.watch` takes none, but still refuses `params` that are no object.
+#[derive(Deserialize)]
+struct UsageWatchParams {}
+
+#[derive(Deserialize)]
+struct UsageObserveParams {
+    #[serde(default)]
+    observations: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct EventsGetParams {
+    event_key: Option<String>,
+    event_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UseSavedResetParams {
+    provider: Option<String>,
+    account: Option<String>,
+    request_id: Option<String>,
+    /// On claude: which kind of saved reset to spend.
+    kind: Option<String>,
+    /// On codex: which person's seat to spend, for a workspace published one
+    /// row per person.
+    person_id: Option<String>,
+}
+
 async fn handle_usage_request(
-    frame: Frame,
+    RouteRequest { frame, body }: RouteRequest,
     writer: &mpsc::Sender<Frame>,
     registry: &Arc<Registry>,
     serve: &Arc<ServeCounters>,
@@ -1431,78 +1475,41 @@ async fn handle_usage_request(
     if routing {
         registry.note_routing_call();
     }
-    if let Some(body) = serde_json::from_slice::<serde_json::Value>(&frame.body)
-        .ok()
-        .filter(|body| body["method"] == REQUEST_SAVED_RESET_OP)
-    {
-        return saved_reset_request::answer(&body, routing, writer, registry, serve, reply).await;
+    let request = match body {
+        Ok(request) => request,
+        Err(error) => return send_undecodable(writer, serve, reply, error).await,
+    };
+    if request.method == REQUEST_SAVED_RESET_OP {
+        return saved_reset_request::answer(&request, routing, writer, registry, serve, reply)
+            .await;
     }
 
-    // Only the phone (daemon-attested reserved:callosum with a fed-phone:
-    // harness) or a daemon-attested operator app (see `operator_app_admission`)
-    // may spend. Check permission for this bound channel and epoch before decoding
-    // mutation parameters.
-    let is_reset = serde_json::from_slice::<serde_json::Value>(&frame.body)
-        .is_ok_and(|v| v.get("method").and_then(|m| m.as_str()) == Some(USE_SAVED_RESET_OP));
-    if is_reset
-        && !serve
+    if request.method == USE_SAVED_RESET_OP {
+        // Only the phone (daemon-attested reserved:callosum with a fed-phone:
+        // harness) or a daemon-attested operator app (see `operator_app_admission`)
+        // may spend. Check permission for this bound channel and epoch before
+        // decoding mutation parameters.
+        let admitted = serve
             .phone_reset_writers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&(channel, epoch))
-    {
-        return send_route_error(
-            writer,
-            serve,
-            reply,
-            "forbidden",
-            // Wording pinned by the published phone vectors (quota-phone-v2.1,
-            // error-forbidden.json); the desktop admission is in the contract.
-            "usage.use_saved_reset requires reserved:callosum with fed-phone: harness",
-        )
-        .await;
-    }
-
-    // Refuse writers before decoding their rows, so even malformed observations
-    // from an untrusted route cannot enter the row decoder.
-    let observation_writer = serve
-        .observation_writers
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(channel, epoch))
-        .copied();
-    if observation_writer.is_none()
-        && serde_json::from_slice::<serde_json::Value>(&frame.body).is_ok_and(|value| {
-            value.get("method").and_then(|m| m.as_str()) == Some("usage.observe")
-        })
-    {
-        registry.record_forbidden_observation();
-        return send_route_error(
-            writer,
-            serve,
-            reply,
-            "forbidden",
-            "usage.observe requires reserved:broca or reserved:claustrum (vouched)",
-        )
-        .await;
-    }
-
-    let request: UsageRequest = match serde_json::from_slice(&frame.body) {
-        Ok(r) => r,
-        Err(e) => {
+            .contains(&(channel, epoch));
+        if !admitted {
             return send_route_error(
                 writer,
                 serve,
                 reply,
-                "invalid_request",
-                &format!("usage request body not decodable: {e}"),
+                "forbidden",
+                // Wording pinned by the published phone vectors (quota-phone-v2.1,
+                // error-forbidden.json); the desktop admission is in the contract.
+                "usage.use_saved_reset requires reserved:callosum with fed-phone: harness",
             )
             .await;
         }
-    };
-
-    if request.method == USE_SAVED_RESET_OP {
-        let params = request.params;
+        let params: UseSavedResetParams = match request.params() {
+            Ok(params) => params,
+            Err(error) => return send_undecodable(writer, serve, reply, error).await,
+        };
         let Some(request_id) = params.request_id.filter(|id| valid_reset_request_id(id)) else {
             return send_route_error(
                 writer,
@@ -1603,10 +1610,30 @@ async fn handle_usage_request(
     }
 
     if request.method == "usage.observe" {
-        let result = registry.observe_calls(
-            observation_writer.expect("writer admitted before decoding"),
-            request.params.observations,
-        );
+        // Refuse writers before decoding their rows, so even malformed observations
+        // from an untrusted route cannot enter the row decoder.
+        let observation_writer = serve
+            .observation_writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(channel, epoch))
+            .copied();
+        let Some(observation_writer) = observation_writer else {
+            registry.record_forbidden_observation();
+            return send_route_error(
+                writer,
+                serve,
+                reply,
+                "forbidden",
+                "usage.observe requires reserved:broca or reserved:claustrum (vouched)",
+            )
+            .await;
+        };
+        let params: UsageObserveParams = match request.params() {
+            Ok(params) => params,
+            Err(error) => return send_undecodable(writer, serve, reply, error).await,
+        };
+        let result = registry.observe_calls(observation_writer, params.observations);
         // Reuse the poll observer: it owns both quota samples and watch notices.
         if result.accepted > 0 {
             serve
@@ -1628,6 +1655,9 @@ async fn handle_usage_request(
     }
 
     if request.method == USAGE_WATCH_OP {
+        if let Err(error) = request.params::<UsageWatchParams>() {
+            return send_undecodable(writer, serve, reply, error).await;
+        }
         return match serve.samples.watches.subscribe(&frame) {
             Ok(()) => Ok(()),
             Err((code, message)) => send_route_error(writer, serve, reply, code, message).await,
@@ -1635,9 +1665,13 @@ async fn handle_usage_request(
     }
 
     if request.method == bus::EVENTS_GET {
+        let params: EventsGetParams = match request.params() {
+            Ok(params) => params,
+            Err(error) => return send_undecodable(writer, serve, reply, error).await,
+        };
         let body = serve.samples.events_get(
-            request.params.event_key.as_deref().unwrap_or(""),
-            request.params.event_name.as_deref().unwrap_or(""),
+            params.event_key.as_deref().unwrap_or(""),
+            params.event_name.as_deref().unwrap_or(""),
         );
         let response = Frame::build_with_version(
             ver,
@@ -1653,7 +1687,11 @@ async fn handle_usage_request(
     }
 
     if request.method == USAGE_DROPS_OP {
-        let page = registry.drop_page(request.params.since).await;
+        let params: UsageDropsParams = match request.params() {
+            Ok(params) => params,
+            Err(error) => return send_undecodable(writer, serve, reply, error).await,
+        };
+        let page = registry.drop_page(params.since).await;
         let body = match serde_json::to_vec(&page) {
             Ok(body) => body,
             Err(error) => {
@@ -1709,9 +1747,11 @@ async fn handle_usage_request(
         .await;
     }
 
-    let snapshot = registry
-        .usage_snapshot(request.params.provider.as_deref())
-        .await;
+    let params: UsageGetParams = match request.params() {
+        Ok(params) => params,
+        Err(error) => return send_undecodable(writer, serve, reply, error).await,
+    };
+    let snapshot = registry.usage_snapshot(params.provider.as_deref()).await;
 
     // A reply that cannot be built must still be a reply. Both steps below can
     // fail on data rather than on programmer error -- the body is assembled from
@@ -1792,6 +1832,16 @@ async fn send_route_error(
         serde_json::to_value(ErrorBody::new(code, message)).map_err(ModuleError::Json)?,
     )
     .await
+}
+
+async fn send_undecodable(
+    writer: &mpsc::Sender<Frame>,
+    serve: &Arc<ServeCounters>,
+    reply: RouteReply,
+    error: serde_json::Error,
+) -> Result<(), ModuleError> {
+    let message = format!("usage request body not decodable: {error}");
+    send_route_error(writer, serve, reply, "invalid_request", &message).await
 }
 
 fn saved_reset_caller_allowed(
@@ -3379,7 +3429,7 @@ mod tests {
             .unwrap();
             tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                handle_usage_request(frame, &tx, &registry, &serve),
+                handle_usage_request(RouteRequest::read(frame), &tx, &registry, &serve),
             )
             .await
             .expect("serving must not wait for publishing")
@@ -3782,7 +3832,7 @@ mod tests {
 
             let registry = Arc::new(quota_core::Registry::new(Vec::new()));
             let serve = Arc::new(ServeCounters::default());
-            let _ = handle_usage_request(frame, &tx, &registry, &serve).await;
+            let _ = handle_usage_request(RouteRequest::read(frame), &tx, &registry, &serve).await;
 
             // Every case in this table is a REFUSAL, so the refused counter must
             // advance and the served one must not. Asserted here rather than in a
@@ -3872,7 +3922,7 @@ mod tests {
 
         let registry = Arc::new(quota_core::Registry::new(Vec::new()));
         let serve = Arc::new(ServeCounters::default());
-        handle_usage_request(frame, &tx, &registry, &serve)
+        handle_usage_request(RouteRequest::read(frame), &tx, &registry, &serve)
             .await
             .expect("a well-formed request is answered");
 
@@ -3917,9 +3967,14 @@ mod tests {
         .unwrap();
 
         let registry = Arc::new(quota_core::Registry::new(Vec::new()));
-        handle_usage_request(frame, &tx, &registry, &Arc::new(ServeCounters::default()))
-            .await
-            .expect("the rejection must be deliverable");
+        handle_usage_request(
+            RouteRequest::read(frame),
+            &tx,
+            &registry,
+            &Arc::new(ServeCounters::default()),
+        )
+        .await
+        .expect("the rejection must be deliverable");
 
         let reply = rx.try_recv().expect("the caller received nothing");
         assert_eq!(reply.header.ty, FrameType::Error);

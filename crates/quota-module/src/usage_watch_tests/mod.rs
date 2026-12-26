@@ -602,6 +602,57 @@ async fn usage_watch_stalled_transport_does_not_stall_serving() {
     wire.finish().await;
 }
 
+/// An operation decodes its own parameters only, and not before its caller is
+/// admitted.
+#[tokio::test]
+async fn an_operation_minds_only_its_own_parameters() {
+    let mut wire = Wire::new(false).await;
+    // This route may forward observations and may not use a saved reset.
+    bind_writer(&mut wire, json!({"kind":"reserved","module_id":"broca"}), 1).await;
+    let raw = |method: &str, params: &str| {
+        let body = format!(r#"{{"method":"{method}","params":{params}}}"#);
+        Frame::build(
+            FrameType::Request,
+            control_flags(),
+            5,
+            1,
+            401,
+            body.into_bytes(),
+        )
+        .unwrap()
+    };
+    let invalid = Some("invalid_request");
+    let forbidden = Some("forbidden");
+    for (method, params, refusal) in [
+        // Members that only other operations use.
+        (USAGE_GET_OP, r#"{"since":"x","observations":5}"#, None),
+        (USAGE_DROPS_OP, r#"{"provider":5,"event_key":5}"#, None),
+        // Its own.
+        (USAGE_GET_OP, r#"{"provider":5}"#, invalid),
+        (USAGE_GET_OP, r#"{"provider":"a","provider":"b"}"#, invalid),
+        (USAGE_GET_OP, "null", invalid),
+        (USAGE_WATCH_OP, "5", invalid),
+        (USAGE_DROPS_OP, r#"{"since":"x"}"#, invalid),
+        (bus::EVENTS_GET, r#"{"event_key":5}"#, invalid),
+        ("usage.observe", r#"{"observations":"x"}"#, invalid),
+        // The refusal of the caller or of the method comes first.
+        (USE_SAVED_RESET_OP, r#"{"provider":5}"#, forbidden),
+        (REQUEST_SAVED_RESET_OP, "5", forbidden),
+        ("usage.unknown", "5", Some("unknown_method")),
+    ] {
+        wire.send(raw(method, params)).await;
+        let reply = wire.recv().await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"].as_str(), refusal, "{method} {params}: {body}");
+        let answered = reply.header.ty == FrameType::Response;
+        assert_eq!(answered, refusal.is_none(), "{method} {params}: {body}");
+    }
+    wire.send(raw(USAGE_WATCH_OP, r#"{"since":"x"}"#)).await;
+    assert_eq!(notice(wire.recv().await, 5, 1, 401)["seq"], 1);
+    wire.stop().await;
+    wire.finish().await;
+}
+
 struct ClaudePoll;
 #[async_trait::async_trait]
 impl quota_core::provider::UsageProvider for ClaudePoll {
