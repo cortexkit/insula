@@ -1472,6 +1472,12 @@ in exactly two cases:
 - **a credit is about to expire**, within the configured window, whether or not
   the account is at its wall, because an expired credit is lost either way.
 
+A request whose answer never came is sent again under its own id. While its credit
+is still listed, or if the request named none, that happens only when one of these
+two cases holds now, and at least ten minutes after every other request: if the
+first one never arrived, the repeat is what uses the credit. Once the credit is gone
+from the list, the repeat is harmless and needs neither.
+
 With [`codex.redeem_on_account_wall_min_reset_secs`](installing.md#configuration)
 above zero, the wall trigger can also apply despite a sibling with room or an
 unknown reading. The walled account must report a saved reset, and the latest
@@ -1559,6 +1565,7 @@ is always what Claude reported.
 `account_wall_policy_live_reload_posts_once_with_a_roomy_sibling`,
 `the_expiry_trigger_still_spends_on_an_account_not_at_its_wall`,
 `redemption_journal_reuses_pending_id_after_restart`,
+`a_repeat_that_could_use_a_credit_needs_what_a_new_use_needs`,
 `an_expiring_weekly_grant_is_used_once_under_its_deterministic_id`,
 `of_two_qualifying_grants_the_one_named_next_is_used_first`,
 `nothing_is_sent_while_the_grant_named_next_does_not_qualify`,

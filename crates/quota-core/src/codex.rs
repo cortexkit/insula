@@ -1517,6 +1517,7 @@ impl CodexProvider {
                     now,
                     earliest_expiry: Some(earliest_expiry),
                     credit_id: Some(credit.id.clone()),
+                    credits: credits.clone(),
                     auto_use_resets_secs: reset_config.auto_use_resets,
                     account_wall_min_reset_secs: reset_config.account_wall_min_reset_secs(),
                     account_wall_redemption_lift,
@@ -1534,9 +1535,9 @@ impl CodexProvider {
         if result.consume_attempted {
             // Also when no answer came: the reset may have happened. The poll
             // that follows at once can't use another one. The journal holds back
-            // each new use of the account for 30 minutes, and a use without an
-            // answer goes out again only under its own id, 60 seconds later at
-            // the earliest.
+            // each new use of the account for 30 minutes. One without an answer
+            // goes out again 60 seconds later at the earliest, under its own id,
+            // and while its credit is still there only if a new use would be sent.
             self.redeemed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

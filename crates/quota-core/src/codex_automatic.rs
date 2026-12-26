@@ -25,9 +25,7 @@ pub(super) fn limit_reading(
             })
             .collect(),
         unread_ids: Vec::new(),
-        // A credit that was listed without an id or an end isn't in the list.
-        unnamed: credits.reported_available_count > credits.available.len() as u64
-            || credits.available_expiries.len() > credits.available.len(),
+        unnamed: credits.has_unnamed(),
         count: u32::try_from(credits.reported_available_count).ok(),
     });
     LimitReading::chatgpt(&snapshot.usage, snapshot.limit_reached, inventory, skew)
