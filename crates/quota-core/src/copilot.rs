@@ -1,4 +1,4 @@
-//! GitHub Copilot usage fetcher — credential from an environment variable.
+//! GitHub Copilot usage from a vault sign-in or an environment token.
 //!
 //! Copilot reports a monthly, refilling quota: `quota_snapshots.{premium_
 //! interactions,chat}` each carry `percent_remaining`, and the response carries a
@@ -7,7 +7,8 @@
 //! genuine provider field, not a fabricated period. Quota refills monthly
 //! (`monthly_quotas` / `quota_reset_date`), so `windowMinutes = 43200`.
 //!
-//! Auth: the GitHub OAuth token (`COPILOT_API_TOKEN`, or a `GITHUB_TOKEN`/`GH_TOKEN`
+//! Vault sign-ins are read by the vault itself, which returns only quota.
+//! For the local lane, send `COPILOT_API_TOKEN` (or a `GITHUB_TOKEN`/`GH_TOKEN`
 //! fallback) as `Authorization: token <token>` (GitHub's scheme, NOT Bearer), with
 //! the editor headers GitHub's API expects. Endpoint:
 //! `GET https://api.github.com/copilot_internal/user`.
@@ -21,12 +22,17 @@
 //! but never parses, so it is normalized when it parses as a date and passed
 //! through otherwise. Rides the live-proven `http.rs`.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::TimeZone;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::provider::{CredentialHandle, FetchAttempt};
+use crate::credential_source::{CopilotUsageError, CredentialSource, VaultGetError};
+use crate::provider::{AccountObservation, CredentialHandle, FetchAttempt, HandlesError};
+use crate::vault_handles::VaultHandleLoader;
 use crate::{
     env,
     http::{Header, JsonRequest},
@@ -37,6 +43,8 @@ use crate::{
 pub const PROVIDER_NAME: &str = "copilot";
 const API_KEY_ENV: &[&str] = &["COPILOT_API_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
 const USAGE_URL: &str = "https://api.github.com/copilot_internal/user";
+const UPGRADE_VAULT: &str =
+    "This Credential Vault can't read Copilot limits yet. Update CortexKit.";
 const MONTHLY_WINDOW_MINUTES: i64 = 30 * 24 * 60; // 43200
 
 #[derive(Debug, Deserialize)]
@@ -269,12 +277,85 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
 /// The Copilot usage provider.
 pub struct CopilotProvider {
     http: reqwest::Client,
+    credential_source: Option<Arc<dyn CredentialSource>>,
+    handle_loader: Arc<VaultHandleLoader>,
 }
 
 impl CopilotProvider {
     pub fn new() -> Self {
+        Self::new_with_handle_loader(None, Arc::new(VaultHandleLoader::default()))
+    }
+
+    pub fn new_with_handle_loader(
+        credential_source: Option<Arc<dyn CredentialSource>>,
+        handle_loader: Arc<VaultHandleLoader>,
+    ) -> Self {
         Self {
             http: crate::http::provider_client(),
+            credential_source,
+            handle_loader,
+        }
+    }
+
+    async fn fetch_vault(&self, id: &str) -> FetchAttempt {
+        let Some(source) = self.credential_source.as_ref() else {
+            return FetchAttempt::unverified_vault_failure(VaultGetError::FailClosed);
+        };
+        // The reply carries no identity. Capture the listing before the request
+        // so a later roster update cannot label an in-flight reading.
+        let observed = self.handle_loader.listed_row(id).map(|row| {
+            let account = row
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            AccountObservation::new(account.map(str::to_owned), Some(row.record_version))
+        });
+        let reply = match source.copilot_usage(id).await {
+            Ok(reply) => reply,
+            Err(CopilotUsageError::Unsupported) => return upgrade_vault(),
+            Err(CopilotUsageError::Vault(error)) => {
+                return FetchAttempt::unverified_vault_failure(error);
+            }
+            Err(CopilotUsageError::RateLimited { retry_after_ms }) => {
+                return vault_failure(
+                    observed,
+                    FetchError::UpstreamAction("Wait a few minutes for Copilot limits."),
+                )
+                .with_retry_after(Duration::from_millis(retry_after_ms));
+            }
+        };
+        if reply.status != 200 {
+            // Only the vault handled the sign-in. A quota refusal gives us no
+            // reason to report a rejected credential, even when GitHub says 401.
+            let mut attempt = vault_failure(
+                observed,
+                FetchError::ProviderStatus(reply.status, String::new()),
+            );
+            attempt.sign_in_rejected = false;
+            return attempt;
+        }
+        let result = (|| {
+            let at =
+                chrono::DateTime::from_timestamp_millis(reply.observed_at_ms).ok_or_else(|| {
+                    FetchError::Decode("Invalid Copilot quota observation time.".to_string())
+                })?;
+            let usage = reply
+                .usage
+                .as_ref()
+                .and_then(|usage| serde_json::to_vec(usage).ok())
+                .ok_or_else(|| {
+                    FetchError::Decode(
+                        "The Credential Vault returned no Copilot quota data.".to_string(),
+                    )
+                })?;
+            Ok((normalize_usage(&usage)?, at))
+        })();
+        match result {
+            Ok((usage, at)) => {
+                FetchAttempt::success(observed, "vault", usage).with_value_observed_at(at)
+            }
+            Err(error) => vault_failure(observed, error),
         }
     }
 
@@ -291,6 +372,32 @@ impl CopilotProvider {
             .await?;
         normalize_usage(&body)
     }
+
+    async fn fetch_local(&self, url: &str, token: Option<String>) -> FetchAttempt {
+        let result: Result<ProviderUsage, FetchError> = async {
+            let Some(token) = token else {
+                if self
+                    .credential_source
+                    .as_ref()
+                    .is_some_and(|source| source.copilot_usage_unsupported())
+                    && self
+                        .handle_loader
+                        .copilot_handles()
+                        .is_ok_and(|handles| !handles.is_empty())
+                {
+                    return Err(FetchError::UpstreamAction(UPGRADE_VAULT));
+                }
+                return Err(FetchError::NoSession(format!(
+                    "none of {API_KEY_ENV:?} is set"
+                )));
+            };
+
+            let usage = self.fetch_usage(url, &token).await?;
+            Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
+        }
+        .await;
+        FetchAttempt::from_provider_usage(result)
+    }
 }
 
 impl Default for CopilotProvider {
@@ -299,28 +406,172 @@ impl Default for CopilotProvider {
     }
 }
 
+fn vault_failure(observed: Option<AccountObservation>, error: FetchError) -> FetchAttempt {
+    FetchAttempt::failure(observed, Some("vault".to_string()), error)
+}
+
+fn upgrade_vault() -> FetchAttempt {
+    FetchAttempt::failure(None, None, FetchError::UpstreamAction(UPGRADE_VAULT))
+}
+
 #[async_trait]
 impl UsageProvider for CopilotProvider {
     fn name(&self) -> &str {
         PROVIDER_NAME
     }
 
-    async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
-        let result: Result<ProviderUsage, FetchError> = async {
-            let token = env::first_env(API_KEY_ENV)
-                .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
-
-            let usage = self.fetch_usage(USAGE_URL, &token).await?;
-            Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        if let Some(source) = &self.credential_source {
+            let vault = self.handle_loader.copilot_handles()?;
+            if !vault.is_empty() && !source.copilot_usage_unsupported() {
+                return Ok(vault);
+            }
         }
-        .await;
-        FetchAttempt::from_provider_usage(result)
+        Ok(vec![CredentialHandle::implicit()])
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        if let Some(id) = handle.vault_credential_id() {
+            return self.fetch_vault(id).await;
+        }
+        self.fetch_local(USAGE_URL, env::first_env(API_KEY_ENV))
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credential_source::{CopilotUsage, ScopedRowState, ScopedSnapshot};
+    use crate::refresh::COPILOT_VAULT_INTERVAL;
+    use std::time::Instant;
+
+    fn loader(accounts: [Option<&str>; 2]) -> Arc<VaultHandleLoader> {
+        let loader = Arc::new(VaultHandleLoader::default());
+        let rows = ["copilot:github", "copilot:github:fixture"]
+            .into_iter()
+            .zip(accounts)
+            .map(|(id, account)| ScopedRowState {
+                credential_id: id.to_string(),
+                credential_type: "oauth".into(),
+                record_version: 1,
+                state: "active".into(),
+                account_id: account.map(str::to_string),
+                person_id: None,
+            })
+            .collect();
+        loader.install_snapshot(ScopedSnapshot { grants: 1, rows }, Instant::now());
+        loader
+    }
+
+    struct OlderVault;
+
+    impl CredentialSource for OlderVault {
+        fn copilot_usage_unsupported(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_vault_preserves_environment_usage_without_attributing_it_to_a_sign_in() {
+        let older = Arc::new(OlderVault);
+        assert_eq!(
+            older.copilot_usage("copilot:github").await,
+            Err(CopilotUsageError::Unsupported)
+        );
+        let provider = CopilotProvider::new_with_handle_loader(
+            Some(older),
+            loader([Some("fixture-owner"), None]),
+        );
+        assert_eq!(provider.handles().unwrap(), [CredentialHandle::implicit()]);
+        let body = br#"{"quota_reset_date":"2026-07-01","monthly_quotas":{"completions":100},"limited_user_quotas":{"completions":75}}"#;
+        let (url, server) = crate::loopback::serve_once(200, body.to_vec()).await;
+        let no_token = provider.fetch_local(&url, None).await;
+        assert_eq!(no_token.usage.unwrap_err().to_string(), UPGRADE_VAULT);
+        let attempt = provider
+            .fetch_local(&url, Some("fixture-token".into()))
+            .await;
+        assert_eq!(attempt.source.as_deref(), Some("api"));
+        assert_eq!(attempt.observed.unwrap().account_id, None);
+        assert_eq!(attempt.usage.unwrap().primary.unwrap().used_percent, 25.0);
+        assert!(server
+            .await
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization: token fixture-token"));
+    }
+
+    struct QuotaOnlyVault;
+
+    #[async_trait]
+    impl CredentialSource for QuotaOnlyVault {
+        async fn copilot_usage(&self, id: &str) -> Result<CopilotUsage, CopilotUsageError> {
+            assert!(matches!(id, "copilot:github" | "copilot:github:fixture"));
+            Ok(CopilotUsage {
+                status: 200,
+                observed_at_ms: 1_782_864_000_000,
+                usage: Some(serde_json::json!({"quota_snapshots": {}})),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn copilot_vault_accounts_follow_the_normal_registry_identity_rules() {
+        for (accounts, expected) in [
+            (
+                [Some("first"), Some("second")],
+                vec![Some("first"), Some("second")],
+            ),
+            ([None, None], vec![None]),
+        ] {
+            let provider = CopilotProvider::new_with_handle_loader(
+                Some(Arc::new(QuotaOnlyVault)),
+                loader(accounts),
+            );
+            assert_eq!(provider.handles().unwrap().len(), 2);
+            let registry = crate::Registry::new(vec![Box::new(provider)]);
+            registry
+                .refresh_tick(&tokio_util::sync::CancellationToken::new())
+                .await;
+            let usage = registry.get_usage(Some("copilot")).await;
+            let mut observed: Vec<_> = usage.iter().map(|row| row.account.as_deref()).collect();
+            observed.sort_unstable();
+            assert_eq!(observed, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_does_not_accelerate_copilot_vault_slots() {
+        let provider = CopilotProvider::new_with_handle_loader(
+            Some(Arc::new(QuotaOnlyVault)),
+            loader([None, None]),
+        );
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        registry
+            .refresh_tick(&tokio_util::sync::CancellationToken::new())
+            .await;
+        let mut store = registry.slot_store().lock().unwrap();
+        let now = Instant::now();
+        let vault_due = store.snapshot()[0].1.next_due_at;
+        assert!(vault_due > now + COPILOT_VAULT_INTERVAL - Duration::from_secs(1));
+        let local = crate::store::SlotKey::new("copilot", CredentialHandle::implicit());
+        store.insert_known("copilot", &[CredentialHandle::implicit()], now);
+        let incarnation = store.get(&local).unwrap().incarnation;
+        let (initial, seq) = store.admit(&local, incarnation).unwrap();
+        let read = FetchAttempt::success(None, "api", Usage::default());
+        let next = crate::refresh::next_slot_after_attempt(&initial, "copilot", read, now, now);
+        assert_eq!(next.next_due_at, now + crate::refresh::BASE_INTERVAL);
+        store.publish_if_current(&local, initial.incarnation, seq, next);
+
+        let after_wake = now + crate::refresh::AFTER_SLEEP;
+        store.mark_healthy_due(now, after_wake, false);
+        assert_eq!(store.get(&local).unwrap().next_due_at, after_wake);
+        assert!(store
+            .snapshot()
+            .iter()
+            .filter(|(key, _)| key.handle.is_vault())
+            .all(|(_, slot)| slot.next_due_at >= vault_due - Duration::from_secs(1)));
+    }
 
     // CodexBar v0.86.0 (Tests/CodexBarTests/CopilotUsageFetcherTests.swift)
     // reproduces a full premium quota despite 100 reported overages.

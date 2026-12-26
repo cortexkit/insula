@@ -627,6 +627,10 @@ That lane identifies accounts only by genuine non-empty emails, never by
 positional ids or display labels, and never reads the plugin's account store or
 exchanges its refresh tokens.
 
+For `copilot` sign-ins, the Credential Vault reads GitHub and supplies the observation
+time and quota fields, not the token. The account comes from the vault listing,
+when named. As elsewhere, only one unlabelled reading per provider is served.
+
 Guarantees:
 
 - **No upper bound on age**, except for an Antigravity sidebar reading
@@ -744,6 +748,15 @@ the 30-minute step.
 `an_absurd_retry_after_falls_back_to_the_claude_429_ladder`,
 `a_codex_429_keeps_the_generic_backoff`,
 `a_429_records_its_rate_limit_headers_in_the_error_message`.
+
+**Copilot vault sign-ins are read every 15 minutes.** Waking from sleep or a
+failed attempt does not advance that schedule. If the vault gives a retry time
+for a throttled sign-in, the module waits for that deadline. It keeps the
+last usable reading with the ordinary `stale` disclosure, or says to wait a few
+minutes if it has no reading yet. GitHub's HTTP refusal is not reported as a
+rejected sign-in. Only an older vault that doesn't implement the quota read lets
+a configured environment token take over; the module checks again on a new
+vault route. The environment lane keeps its ordinary cadence.
 
 The threshold is a floor on time since the last *success*, so a provider
 retrying through failures legitimately ages past it. An entry aging past your

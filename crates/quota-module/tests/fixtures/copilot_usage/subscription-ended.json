@@ -1,0 +1,7 @@
+{
+  "result": {
+    "status": 200,
+    "observed_at_ms": 1782864000000,
+    "usage": {"access_type_sku": "subscription_ended"}
+  }
+}

@@ -47,6 +47,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:claude.ai` | `claude` (subscription dates only, never a usage lane) |
 | `cookie:platform.claude.com` | `claude-console` |
 | `oauth:xai` | `grok` |
+| `copilot:github` | `copilot` (the vault reads the limits; the GitHub token stays there) |
 | `antigravity:google` | `antigravity` |
 | `kimi-for-coding`, `apikey:kimi-for-coding`, `oauth:kimi`, `apikey:kimi-code-plan-cn` | `kimi-for-coding` (either older key family takes precedence over the Kimi Code sign-in, which takes precedence over `apikey:kimi-code-plan-cn`) |
 | `cookie:kimi.com` | `kimi-for-coding` (subscription extras only) |
@@ -312,6 +313,10 @@ machine. How a provider with both lanes combines them (the vault record
 replacing the local one, or both serving the same account) is
 provider-specific; [`provider-matrix.md`](provider-matrix.md) and the
 provider's source state it.
+
+A Copilot sign-in (`copilot:github` or `copilot:github:<name>`) takes precedence
+over the environment token. If the vault is too old to read Copilot limits,
+the environment token still works.
 
 Spaces around the value of a key or token variable below, and one pair of quotes
 around it, are not part of it. A variable with nothing else in it counts as not set.

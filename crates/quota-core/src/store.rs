@@ -446,8 +446,8 @@ impl SlotStore {
     /// passed.
     ///
     /// A slot that waits after a failure keeps its wait, a 429's included: a
-    /// clock that was only set forward must not cut it short. The slow balance
-    /// polls keep theirs, too.
+    /// clock that was only set forward must not cut it short. Slow balances and
+    /// Copilot vault sign-ins keep their ordinary poll times, too.
     pub(crate) fn mark_healthy_due(
         &mut self,
         now: Instant,
@@ -455,8 +455,10 @@ impl SlotStore {
         codex_resets_armed: bool,
     ) {
         for (key, slot) in &mut self.slots {
-            if slot.last_failure_class.is_none()
-                && !crate::refresh::is_billing_poll(&key.provider)
+            let keeps_its_time = crate::refresh::is_billing_poll(&key.provider)
+                || (key.provider == crate::copilot::PROVIDER_NAME && key.handle.is_vault());
+            if !keeps_its_time
+                && slot.last_failure_class.is_none()
                 && slot.poll_due_at(&key.provider, now, codex_resets_armed) > due
             {
                 slot.next_due_at = due;

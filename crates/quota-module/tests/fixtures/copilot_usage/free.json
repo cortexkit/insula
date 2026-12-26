@@ -1,0 +1,11 @@
+{
+  "result": {
+    "status": 200,
+    "observed_at_ms": 1782864000000,
+    "usage": {
+      "quota_reset_date": "2026-07-01T00:00:00Z",
+      "monthly_quotas": {"completions": 300, "chat": 1000},
+      "limited_user_quotas": {"completions": 150, "chat": 1000}
+    }
+  }
+}

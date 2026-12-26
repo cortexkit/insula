@@ -865,7 +865,10 @@ impl Registry {
                 Arc::clone(&vault_handle_loader),
             )),
             Box::new(codebuff::CodebuffProvider::new()),
-            Box::new(copilot::CopilotProvider::new()),
+            Box::new(copilot::CopilotProvider::new_with_handle_loader(
+                credential_source.clone(),
+                Arc::clone(&vault_handle_loader),
+            )),
             Box::new(cursor::CursorProvider::new_with_handle_loader(
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
@@ -2505,6 +2508,9 @@ impl Registry {
             if slot.last_failure_class == Some(refresh::FetchClass::NonTransient) {
                 next.next_due_at = slot.next_due_at;
             }
+            if key.provider == copilot::PROVIDER_NAME {
+                next.rate_limited_until = slot.rate_limited_until;
+            }
             self.publish_reading(&mut store, key, slot, next, now);
         }
     }
@@ -2657,6 +2663,15 @@ impl Registry {
                 );
             }
             refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
+            if unit.key.provider == copilot::PROVIDER_NAME && unit.key.handle.is_vault() {
+                // A failed attempt can still consume the vault's reservation.
+                // A vault throttle instead tells us exactly when it runs out.
+                let due = next
+                    .rate_limited_until
+                    .unwrap_or(completed_at + refresh::COPILOT_VAULT_INTERVAL);
+                next.next_due_at = due;
+                next.rate_limited_until = Some(due);
+            }
             self.note_cookie_lifetime(&unit.key.handle, &next);
             self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);
         }
@@ -2712,7 +2727,11 @@ impl Registry {
                         next.allowance.as_deref(),
                     ),
                 completed_at,
-                refresh::poll_interval(&key.provider),
+                if key.provider == copilot::PROVIDER_NAME && key.handle.is_vault() {
+                    refresh::COPILOT_VAULT_INTERVAL
+                } else {
+                    refresh::poll_interval(&key.provider)
+                },
             ),
             None => quota_drop::DropObservation::NotComparable(
                 quota_drop::NotComparable::PriorReadingWasAnError,

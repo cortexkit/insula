@@ -29,6 +29,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("cookie:claude.ai", "claude"),
     ("cookie:platform.claude.com", "claude-console"),
     ("oauth:xai", "grok"),
+    ("copilot:github", "copilot"),
     ("antigravity:google", "antigravity"),
     ("kimi-for-coding", "kimi-for-coding"),
     ("apikey:kimi-for-coding", "kimi-for-coding"),
@@ -289,6 +290,7 @@ enum ProviderKind {
     Anthropic,
     ClaudeConsole,
     Grok,
+    Copilot,
     Antigravity,
     KimiForCoding,
     Amp,
@@ -890,6 +892,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Grok)
     }
 
+    pub fn copilot_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Copilot)
+    }
+
     pub fn antigravity_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Antigravity)
     }
@@ -1105,6 +1111,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "claude" => Some(ProviderKind::Anthropic),
         "claude-console" => Some(ProviderKind::ClaudeConsole),
         "grok" => Some(ProviderKind::Grok),
+        "copilot" => Some(ProviderKind::Copilot),
         "antigravity" => Some(ProviderKind::Antigravity),
         "kimi-for-coding" => Some(ProviderKind::KimiForCoding),
         "amp" => Some(ProviderKind::Amp),

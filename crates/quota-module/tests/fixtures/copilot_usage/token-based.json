@@ -1,0 +1,22 @@
+{
+  "result": {
+    "status": 200,
+    "observed_at_ms": 1782864000000,
+    "usage": {
+      "token_based_billing": true,
+      "quota_reset_date": "2026-12-01",
+      "quota_snapshots": {
+        "premium_interactions": {
+          "entitlement": 1500,
+          "remaining": 1500,
+          "percent_remaining": 100,
+          "credits_used": 0,
+          "overage_count": 100,
+          "quota_id": "premium_interactions",
+          "unlimited": false
+        },
+        "chat": {"unlimited": true, "credits_used": 0}
+      }
+    }
+  }
+}

@@ -713,6 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn copilot_sign_ins_route_without_a_token_deposit() {
+        let row = |account: &str| {
+            let mut row = healthy("copilot", "vault");
+            row.account = Some(account.to_string());
+            row
+        };
+        let report = evaluate(
+            granted(&["copilot:github", "copilot:github:fixture"]),
+            usage(vec![row("first"), row("second")]),
+            quota_core::vault_handles::CREDENTIAL_FAMILIES,
+            &[],
+            ENUMERATED_UNSUPPORTED,
+        );
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        let counts = report.counts.unwrap();
+        assert_eq!(counts.routed, 2);
+        assert_eq!(counts.checked, 1);
+    }
+
+    #[test]
     fn openai_platform_sessions_route_and_api_keys_stay_unsupported() {
         let report = evaluate(
             granted(&[

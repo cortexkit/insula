@@ -62,6 +62,9 @@ pub const CLAUDE_CONSOLE_INTERVAL: Duration = Duration::from_secs(900);
 /// Prepaid Platform balances do not need per-minute polling, even after a poll failure.
 pub const OPENAI_PLATFORM_INTERVAL: Duration = Duration::from_secs(900);
 
+/// The vault reserves one attempt per Copilot sign-in every fifteen minutes.
+pub(crate) const COPILOT_VAULT_INTERVAL: Duration = Duration::from_secs(900);
+
 pub fn poll_interval(provider: &str) -> Duration {
     match provider {
         "claude" => CLAUDE_INTERVAL,
@@ -387,9 +390,9 @@ pub struct ProviderSlot {
     /// intervening reading without resolving the failure or ending the run.
     pub(crate) reported_failure: Option<ReportedFailure>,
     pub next_due_at: Instant,
-    /// Until when an HTTP 429 asked this login to wait, while that is its latest
-    /// answer. A saved reset makes the account's other logins due at once, but
-    /// not one that was told to wait.
+    /// Until when a rate-limited login must wait. Claude's 429 sets this until
+    /// its retry; Copilot vault reads reserve time even when they succeed.
+    /// A saved reset does not move a login's poll ahead of this deadline.
     pub(crate) rate_limited_until: Option<Instant>,
     pub retry_count: u32,
     /// How many of the latest fetches in a row couldn't read the vault. Counted
@@ -481,7 +484,14 @@ impl ProviderSlot {
         let horizon = self
             .entry
             .as_ref()
-            .map(|e| poll_interval(&e.provider) + FETCH_DEADLINE)
+            .map(|e| {
+                let interval = if e.provider == "copilot" && e.source.as_deref() == Some("vault") {
+                    COPILOT_VAULT_INTERVAL
+                } else {
+                    poll_interval(&e.provider)
+                };
+                interval + FETCH_DEADLINE
+            })
             .unwrap_or(BASE_INTERVAL)
             .max(FRESH_HORIZON);
         self.last_success_at
@@ -505,6 +515,11 @@ impl ProviderSlot {
     /// account whose saved reset was used, see `reset_used_at`, and one that only
     /// a reply calls full, see [`FullReply`].
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
+        if provider == "copilot" {
+            if let Some(until) = self.rate_limited_until {
+                return self.next_due_at.max(until);
+            }
+        }
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
         if provider == "openai-platform" {
@@ -575,7 +590,7 @@ pub(crate) fn value_time_supersedes(
 /// Classify a fetch failure for stale-serving and scheduling.
 pub fn classify(err: &FetchError) -> FetchClass {
     match err {
-        FetchError::Upstream(_) => FetchClass::Transient,
+        FetchError::Upstream(_) | FetchError::UpstreamAction(_) => FetchClass::Transient,
         // The local program may be running again at any moment, so a cached
         // window keeps being served rather than being replaced by a degraded
         // entry every time someone closes an application.
@@ -1187,8 +1202,12 @@ fn next_slot_after_attempt_inner(
             };
             let class = classify(&error);
             let retry_count = retry_base.retry_count.saturating_add(1);
-            let next_due_at =
-                completed + failure_delay(provider_name, class, retry_count, attempt.rate_limited);
+            let source_deadline = attempt
+                .retry_after
+                .and_then(|delay| completed.checked_add(delay));
+            let next_due_at = source_deadline.unwrap_or_else(|| {
+                completed + failure_delay(provider_name, class, retry_count, attempt.rate_limited)
+            });
             let prev_is_healthy = retry_base
                 .entry
                 .as_ref()
@@ -1322,7 +1341,8 @@ fn next_slot_after_attempt_inner(
                 },
                 status,
                 next_due_at,
-                rate_limited_until: attempt.rate_limited.map(|_| next_due_at),
+                rate_limited_until: source_deadline
+                    .or_else(|| attempt.rate_limited.map(|_| next_due_at)),
                 retry_count,
                 unread_vault_count: 0,
                 last_failure_class: Some(class),
@@ -1918,6 +1938,7 @@ mod tests {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            retry_after: None,
             limit_reading: None,
             sign_in_rejected: false,
             allowance: None,

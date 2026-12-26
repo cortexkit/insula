@@ -238,6 +238,8 @@ pub struct FetchAttempt {
     /// error's variant decides stale-serving and auth reporting for every
     /// provider, and this only informs WHEN the next attempt is made.
     pub rate_limited: Option<RateLimited>,
+    /// Delay set by the source itself, rather than a provider's HTTP header.
+    pub(crate) retry_after: Option<std::time::Duration>,
     /// What this poll says about the account's limits and saved resets, for the
     /// rule that uses saved resets. Only ChatGPT and Claude state it.
     pub limit_reading: Option<crate::saved_resets::LimitReading>,
@@ -284,6 +286,7 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            retry_after: None,
             limit_reading: None,
             sign_in_rejected: false,
             allowance: None,
@@ -309,6 +312,7 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             rate_limited: None,
+            retry_after: None,
             limit_reading: None,
             sign_in_rejected,
             allowance: None,
@@ -387,6 +391,7 @@ impl FetchAttempt {
             relax_eligible: false,
             credential_resolution: CredentialResolution::Unverified,
             rate_limited: None,
+            retry_after: None,
             limit_reading: None,
             sign_in_rejected,
             allowance: None,
@@ -412,6 +417,11 @@ impl FetchAttempt {
     /// Record that the upstream refused this fetch as rate limited.
     pub fn with_rate_limited(mut self, rate_limited: Option<RateLimited>) -> Self {
         self.rate_limited = rate_limited;
+        self
+    }
+
+    pub(crate) fn with_retry_after(mut self, delay: std::time::Duration) -> Self {
+        self.retry_after = Some(delay);
         self
     }
 
@@ -508,6 +518,7 @@ impl FetchAttempt {
                     relax_eligible: false,
                     credential_resolution: CredentialResolution::Verified,
                     rate_limited: None,
+                    retry_after: None,
                     limit_reading: None,
                     sign_in_rejected: false,
                     allowance: None,
@@ -662,6 +673,8 @@ pub enum FetchError {
     ProviderStatus(u16, String),
     /// Transport or upstream error.
     Upstream(String),
+    /// An upstream failure with a fixed, user-facing instruction, not reply text.
+    UpstreamAction(&'static str),
     /// The response was not the shape we expected.
     Decode(String),
     /// This module failed, not the provider.
@@ -711,6 +724,7 @@ impl FetchError {
             }
             Self::Unauthorized(m) => Self::Unauthorized(format!("{stage}: {m}")),
             Self::Upstream(m) => Self::Upstream(format!("{stage}: {m}")),
+            Self::UpstreamAction(_) => self,
             Self::Decode(m) => Self::Decode(format!("{stage}: {m}")),
             Self::Internal(m) => Self::Internal(format!("{stage}: {m}")),
             Self::ProviderStatus(code, body) => {
@@ -750,7 +764,9 @@ impl FetchError {
             Self::NoQuotaReported(_) => "no_quota_reported",
             Self::LocalSourceUnavailable(_) => "local_source_unavailable",
             Self::Unauthorized(_) | Self::ProviderStatus(401 | 403, _) => "credential_rejected",
-            Self::ProviderStatus(..) | Self::Upstream(_) => "upstream_failed",
+            Self::ProviderStatus(..) | Self::Upstream(_) | Self::UpstreamAction(_) => {
+                "upstream_failed"
+            }
             Self::Decode(_) => "decode_failed",
             Self::Internal(_) => "internal_error",
         }
@@ -890,6 +906,7 @@ impl std::fmt::Display for FetchError {
                 }
             }
             Self::Upstream(m) => write!(f, "upstream error: {}", detail(m)),
+            Self::UpstreamAction(message) => f.write_str(message),
             Self::Decode(m) => write!(f, "decode error: {}", detail(m)),
             Self::Internal(m) => write!(f, "internal error: {}", detail(m)),
         }
@@ -960,6 +977,7 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
         ];
 
@@ -974,7 +992,9 @@ mod tests {
                 FetchError::Unauthorized(_) | FetchError::ProviderStatus(401 | 403, _) => {
                     "credential_rejected"
                 }
-                FetchError::ProviderStatus(..) | FetchError::Upstream(_) => "upstream_failed",
+                FetchError::ProviderStatus(..)
+                | FetchError::Upstream(_)
+                | FetchError::UpstreamAction(_) => "upstream_failed",
                 FetchError::Decode(_) => "decode_failed",
                 FetchError::Internal(_) => "internal_error",
             };
@@ -1038,6 +1058,7 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
             FetchError::Internal("x".into()),
         ];
@@ -1053,6 +1074,7 @@ mod tests {
                 | FetchError::Unauthorized(_)
                 | FetchError::ProviderStatus(..)
                 | FetchError::Upstream(_)
+                | FetchError::UpstreamAction(_)
                 | FetchError::Decode(_)
                 | FetchError::Internal(_) => {}
             }
@@ -1114,6 +1136,7 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
             FetchError::Internal("x".into()),
         ];
@@ -1129,6 +1152,7 @@ mod tests {
                 | FetchError::Unauthorized(_)
                 | FetchError::ProviderStatus(..)
                 | FetchError::Upstream(_)
+                | FetchError::UpstreamAction(_)
                 | FetchError::Decode(_)
                 | FetchError::Internal(_) => {}
             }
