@@ -547,8 +547,9 @@ pub struct RedemptionRecord {
     /// Needed only while a Claude POST may have landed without a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_grant_id: Option<ClaudeGrantId>,
-    /// Claude decided against the latest attempt, so it spent nothing. A new
-    /// attempt clears this, because its reply can be lost again.
+    /// Claude decided against the latest attempt, or OpenAI against one by hand,
+    /// so it spent nothing. A new attempt clears this, because its reply can be
+    /// lost again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     claude_declined: bool,
     /// Later presses that resumed this request instead of starting a spend.
@@ -1104,16 +1105,18 @@ impl RedemptionJournal {
         request_id: &str,
         now: DateTime<Utc>,
     ) -> Result<ManualReservation, JournalError> {
-        self.reserve_manual_with_grant(provider, account_id, request_id, now, None)
+        self.reserve_manual_with_reset(provider, account_id, request_id, now, None)
     }
 
-    pub(crate) fn reserve_manual_with_grant(
+    /// `reset` is the Claude grant or the ChatGPT credit to name in a new request.
+    /// Without one a ChatGPT request leaves the choice to OpenAI.
+    pub(crate) fn reserve_manual_with_reset(
         &self,
         provider: &str,
         account_id: &str,
         request_id: &str,
         now: DateTime<Utc>,
-        grant: Option<&str>,
+        reset: Option<&str>,
     ) -> Result<ManualReservation, JournalError> {
         let mut records = self.load()?;
         loop {
@@ -1171,14 +1174,12 @@ impl RedemptionJournal {
                 return Ok(ManualReservation::RecentlyReset(at));
             }
             // A declined request has nothing left to finish. Resuming it would
-            // send its old grant for every later press, and a grant that has
-            // ended would keep the account from ever spending another one.
-            if matching.is_none()
-                && record.claude_declined
-                && record.claude_grant_id.as_ref().map(|id| id.0.as_str()) != grant
-            {
+            // send its old reset for every later press, and one that has ended
+            // would keep the account from ever spending another one.
+            if matching.is_none() && record.claude_declined && record.selector() != reset {
                 record.status = JournalStatus::Abandoned;
                 record.claude_grant_id = None;
+                record.codex_credit_id = None;
                 let old_id = record.redeem_request_id.clone();
                 self.save(&records)?;
                 eprintln!("{LOG_TAG} {provider} reset journal abandoned account_id={account_id} redeem_request_id={old_id}: declined by the provider");
@@ -1200,13 +1201,13 @@ impl RedemptionJournal {
             self.save(&records)?;
             return Ok(reservation);
         }
-        let claude_grant_id = if provider == CLAUDE_PROVIDER {
-            let Some(grant) = grant else {
+        let (claude_grant_id, codex_credit_id) = if provider == CLAUDE_PROVIDER {
+            let Some(grant) = reset else {
                 return Ok(ManualReservation::NothingToReset);
             };
-            Some(ClaudeGrantId(grant.to_owned()))
+            (Some(ClaudeGrantId(grant.to_owned())), None)
         } else {
-            None
+            (None, reset.map(str::to_owned))
         };
         let (record_account, record_person) = record_identity(provider, account_id);
         records.push(RedemptionRecord {
@@ -1221,7 +1222,7 @@ impl RedemptionJournal {
             resolved_at: None,
             manual: true,
             provider: provider.to_owned(),
-            codex_credit_id: None,
+            codex_credit_id: codex_credit_id.clone(),
             claude_grant_id: claude_grant_id.clone(),
             claude_declined: false,
             reply_request_ids: Vec::new(),
@@ -1231,7 +1232,7 @@ impl RedemptionJournal {
         Ok(ManualReservation::Pending {
             request_id: request_id.to_owned(),
             grant: claude_grant_id,
-            credit_id: None,
+            credit_id: codex_credit_id,
         })
     }
 
@@ -1654,6 +1655,15 @@ impl std::fmt::Debug for AuthFailureContext {
             .field("record_version", &self.record_version)
             .finish()
     }
+}
+
+/// A person's press for a ChatGPT reset.
+#[derive(Debug, Clone, Copy)]
+pub struct Press<'a> {
+    pub request_id: &'a str,
+    /// The credit to use. `None` when the account's list couldn't be read, and
+    /// then OpenAI chooses.
+    pub credit_id: Option<&'a str>,
 }
 
 /// Authentication and endpoint information shared by credits and consume calls.
@@ -2630,53 +2640,78 @@ impl ResetCoordinator {
 
     /// The journal lock is shared with automatic ticks, including when automatic
     /// spending is disabled. No provider policy can replace the durable fence.
+    ///
+    /// A repeat sends the credit that its first request named. After a refusal,
+    /// which used nothing, a later press may name another one.
     pub async fn use_saved_reset(
         &self,
         account_id: &str,
-        request_id: &str,
+        press: Press<'_>,
         now: DateTime<Utc>,
         transport: &dyn ResetTransport,
         request: &ResetRequest,
         timeout: Duration,
     ) -> SavedResetResult {
-        self.manual_redeem(
-            CODEX_PROVIDER,
-            account_id,
-            request_id,
-            now,
-            None,
-            move |provider_request_id, credit_id| async move {
-                match tokio::time::timeout(
-                    timeout,
-                    transport.consume_manual(request, &provider_request_id, credit_id.as_deref()),
-                )
-                .await
-                {
-                    Ok(Ok(body)) => normalize_consume_response(&body).map_err(|_| {
-                        SavedResetError::ProviderRefused(crate::http::scrubbed_refusal_excerpt(
-                            &body,
-                            [request.bearer.as_str()],
-                        ))
-                    }),
-                    Ok(Err(error)) => {
-                        request.report_auth_failure(&error);
-                        match error {
-                            FetchError::ProviderStatus(status, excerpt) if status < 500 => {
-                                Err(SavedResetError::ProviderRefused(excerpt))
+        let refused = Mutex::new(None);
+        let refused_id = &refused;
+        let result = self
+            .manual_redeem(
+                CODEX_PROVIDER,
+                account_id,
+                press.request_id,
+                now,
+                press.credit_id,
+                move |provider_request_id, credit_id| async move {
+                    match tokio::time::timeout(
+                        timeout,
+                        transport.consume_manual(
+                            request,
+                            &provider_request_id,
+                            credit_id.as_deref(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(body)) => normalize_consume_response(&body).map_err(|_| {
+                            SavedResetError::ProviderRefused(crate::http::scrubbed_refusal_excerpt(
+                                &body,
+                                [request.bearer.as_str()],
+                            ))
+                        }),
+                        Ok(Err(error)) => {
+                            request.report_auth_failure(&error);
+                            if matches!(SendError::from_failure(&error), SendError::Declined { .. })
+                            {
+                                *refused_id.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(provider_request_id.clone());
                             }
-                            FetchError::Unauthorized(excerpt) => {
-                                Err(SavedResetError::ProviderRefused(excerpt))
+                            match error {
+                                FetchError::ProviderStatus(status, excerpt) if status < 500 => {
+                                    Err(SavedResetError::ProviderRefused(excerpt))
+                                }
+                                FetchError::Unauthorized(excerpt) => {
+                                    Err(SavedResetError::ProviderRefused(excerpt))
+                                }
+                                error => {
+                                    Err(SavedResetError::ProviderUnavailable(error.to_string()))
+                                }
                             }
-                            error => Err(SavedResetError::ProviderUnavailable(error.to_string())),
                         }
+                        Err(_) => Err(SavedResetError::ProviderUnavailable(
+                            "consume timed out".into(),
+                        )),
                     }
-                    Err(_) => Err(SavedResetError::ProviderUnavailable(
-                        "consume timed out".into(),
-                    )),
-                }
-            },
-        )
-        .await
+                },
+            )
+            .await;
+        let refused = refused.into_inner().unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = refused {
+            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(error) = self.journal.mark_declined(CODEX_PROVIDER, account_id, &id) {
+                eprintln!("{LOG_TAG} codex reset journal: refusal not recorded account_id={account_id}: {error}");
+            }
+        }
+        result
     }
 
     /// Spend one of `provider`'s saved resets for `account_id` by running
@@ -2694,7 +2729,7 @@ impl ResetCoordinator {
         account_id: &str,
         request_id: &str,
         now: DateTime<Utc>,
-        grant: Option<&str>,
+        reset: Option<&str>,
         post: F,
     ) -> SavedResetResult
     where
@@ -2703,7 +2738,7 @@ impl ResetCoordinator {
     {
         let reserved = {
             let _guard = self.lock_for_reservation();
-            self.reserve_attempt(provider, account_id, request_id, now, grant)
+            self.reserve_attempt(provider, account_id, request_id, now, reset)
         };
         self.send_reserved(provider, account_id, now, reserved, post)
             .await
@@ -2748,10 +2783,10 @@ impl ResetCoordinator {
         account_id: &str,
         request_id: &str,
         now: DateTime<Utc>,
-        grant: Option<&str>,
+        reset: Option<&str>,
     ) -> Result<ManualReservation, JournalError> {
         self.journal
-            .reserve_manual_with_grant(provider, account_id, request_id, now, grant)
+            .reserve_manual_with_reset(provider, account_id, request_id, now, reset)
             .and_then(|reservation| {
                 if let ManualReservation::Pending { request_id, .. } = &reservation {
                     self.journal

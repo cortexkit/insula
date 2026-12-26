@@ -843,7 +843,7 @@ fn journal_records_are_scoped_by_provider_and_old_journals_still_read() {
     // and Claude's record does not reach the automatic Codex policy.
     assert!(matches!(
         journal
-            .reserve_manual_with_grant(
+            .reserve_manual_with_reset(
                 "claude",
                 "shared",
                 "claude-request",

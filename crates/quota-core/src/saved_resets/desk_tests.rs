@@ -124,7 +124,8 @@ impl UsageProvider for Shared {
                 account_id,
                 request_id,
                 Utc::now(),
-                Some("by-hand"),
+                // As for ChatGPT when the list couldn't be read.
+                (stand.provider == "claude").then_some("by-hand"),
                 |request_id, reset| async move {
                     let reset = reset.unwrap_or_default();
                     stand
@@ -1292,8 +1293,8 @@ async fn repeats_become_rarer() {
     }
 }
 
-/// A manual ChatGPT press names no credit, so insula can't repeat it. It holds
-/// back for its half hour and then no longer.
+/// A ChatGPT press that named no credit, because the list couldn't be read, can't
+/// be repeated by insula. It holds back for its half hour and then no longer.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_manual_press_does_not_block_the_account_for_good() {
     let accounts = [(A, at_limit("codex", "ra"))];

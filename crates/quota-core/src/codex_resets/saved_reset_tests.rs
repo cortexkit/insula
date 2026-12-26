@@ -77,11 +77,24 @@ impl Drop for Server {
 }
 
 async fn redeem(coordinator: &ResetCoordinator, server: &Server, id: &str) -> SavedResetResult {
+    press(coordinator, server, id, None, now()).await
+}
+
+async fn press(
+    coordinator: &ResetCoordinator,
+    server: &Server,
+    request_id: &str,
+    credit_id: Option<&str>,
+    at: DateTime<Utc>,
+) -> SavedResetResult {
     coordinator
         .use_saved_reset(
             ACCOUNT,
-            id,
-            now(),
+            Press {
+                request_id,
+                credit_id,
+            },
+            at,
             &ReqwestResetTransport::new(crate::http::provider_client()),
             &server.request(),
             Duration::from_secs(2),
@@ -281,7 +294,7 @@ async fn codex_reset_credit_id_is_omitted_when_retrying_a_legacy_pending_record(
 }
 
 #[tokio::test]
-async fn codex_reset_credit_id_is_omitted_for_a_fresh_manual_spend() {
+async fn codex_reset_credit_id_is_omitted_for_a_press_without_a_known_credit() {
     let (_temp, journal) = journal();
     let coordinator = ResetCoordinator::new(journal).unwrap();
     let server = Server::new(200, r#"{"code":"reset"}"#).await;
@@ -315,6 +328,61 @@ async fn codex_reset_credit_id_is_replayed_when_a_manual_press_resumes_an_automa
     assert_eq!(
         server.only_payload(),
         serde_json::json!({"redeem_request_id": original, "credit_id": "credit-original"}),
+    );
+}
+
+/// The first request may have used the credit that it named. By then the poll
+/// lists another one, and naming that would use a second.
+#[tokio::test]
+async fn a_repeated_press_keeps_the_credit_that_it_named() {
+    let (_temp, journal) = journal();
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    let failing = Server::new(503, "unavailable").await;
+    let lost = press(&coordinator, &failing, ID, Some("credit-a"), now()).await;
+    assert!(lost.result.is_err());
+    let first = failing.only_payload();
+    assert_eq!(
+        first,
+        serde_json::json!({"redeem_request_id": ID, "credit_id": "credit-a"})
+    );
+
+    let restarted = ResetCoordinator::new(journal).unwrap();
+    for (id, minutes) in [(ID, 31), ("phone-request-0002", 62)] {
+        let failing = Server::new(503, "unavailable").await;
+        let at = now() + chrono::Duration::minutes(minutes);
+        let again = press(&restarted, &failing, id, Some("credit-b"), at).await;
+        assert!(again.result.is_err());
+        assert_eq!(failing.only_payload(), first, "{id}");
+    }
+}
+
+/// OpenAI refused it, so nothing was used. A credit that has ended must not stay
+/// the one that every later press asks for.
+#[tokio::test]
+async fn after_a_refusal_the_next_press_names_the_credit_that_ends_first_then() {
+    let (_temp, journal) = journal();
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    let refusing = Server::new(400, "no such credit").await;
+    let refused = press(&coordinator, &refusing, ID, Some("credit-a"), now()).await;
+    assert!(matches!(
+        refused.result,
+        Err(SavedResetError::ProviderRefused(_))
+    ));
+
+    let accepting = Server::new(200, r#"{"code":"reset"}"#).await;
+    let later = now() + chrono::Duration::minutes(31);
+    let next = press(
+        &coordinator,
+        &accepting,
+        "phone-request-0002",
+        Some("credit-b"),
+        later,
+    )
+    .await;
+    assert_eq!(next.result.unwrap().0, ConsumeOutcome::Reset);
+    assert_eq!(
+        accepting.only_payload(),
+        serde_json::json!({"redeem_request_id": "phone-request-0002", "credit_id": "credit-b"})
     );
 }
 
@@ -604,7 +672,10 @@ async fn saved_reset_timeout_keeps_pending_id_for_retry() {
     let result = coordinator
         .use_saved_reset(
             ACCOUNT,
-            ID,
+            Press {
+                request_id: ID,
+                credit_id: None,
+            },
             now(),
             &Hanging,
             &request,
@@ -654,7 +725,10 @@ async fn external_audit_a_stale_pending_retry_respects_a_newer_redemptions_spend
     let retry = coordinator
         .use_saved_reset(
             ACCOUNT,
-            "stale-pending-request",
+            Press {
+                request_id: "stale-pending-request",
+                credit_id: None,
+            },
             now,
             &transport,
             &server.request(),

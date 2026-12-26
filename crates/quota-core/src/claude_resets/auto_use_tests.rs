@@ -1643,7 +1643,7 @@ fn a_claude_use_holds_back_the_same_login_unless_both_name_other_organizations()
         let now = Utc::now();
         let reserve = |account, request| {
             journal
-                .reserve_manual_with_grant("claude", account, request, now, Some("grant-a"))
+                .reserve_manual_with_reset("claude", account, request, now, Some("grant-a"))
                 .unwrap()
         };
         reserve(used, "request-one");

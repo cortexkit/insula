@@ -252,8 +252,10 @@ sheddable). An insula predating this method replies `unknown_method` with an
 
 ### `usage.use_saved_reset`: explicit phone redemption
 
-This **Mutate** operation spends one Codex or Claude saved reset. For a fresh
-manual Codex spend, insula does not select a credit: OpenAI chooses it. Send the
+This **Mutate** operation spends one Codex or Claude saved reset. A Codex spend
+names the credit that ends first by the account's newest poll, and a repeat of the
+same request names the same one. If that poll couldn't read the credits, or none
+has more than a minute left, the request names none and OpenAI chooses. Send the
 `account` from the provider's `usage.get` row, not its email or a vault credential id:
 
 ```json
@@ -322,9 +324,10 @@ redemption blocks any consuming POST for that account for 30 minutes, regardless
 of outcome, including a retry of another pending id. A fresh id is also refused
 while a pending reservation is inside the bound. If the pending reservation is
 older, the fresh press resumes it under its original provider id rather than
-starting another spend. If it resumes an automatic Codex request, it sends the
-same credit selector that was on the original request. Both ids then replay the
-same stored outcome and time.
+starting another spend. A resumed request sends the reset that the original one
+named. Both ids then replay the same stored outcome and time. After an HTTP refusal,
+which used nothing, a fresh press starts its own request for the credit that ends
+first by then.
 A retry does not become a new intent when the bound expires.
 
 **Stop offering the repeat after 24 hours.** The journal keeps a person's
@@ -1652,7 +1655,9 @@ Routing to ask again, nor for the ten minutes after a start: the accounts, the
 setting and the bounds decide, and the reset can be used while no work waits.
 Meanwhile it starts no other use for that provider for 30 minutes.
 
-insula always names the reset that it uses (`credit_id`, `grant_id`). After a use it
+insula names the reset that it uses (`credit_id`, `grant_id`). The only exception is
+a [press for a ChatGPT reset](#usageuse_saved_reset-explicit-phone-redemption) while
+the account's list can't be read. After a use it
 reads the account again at once. The person gets a notice from the module that keeps
 notices, never with an email address.
 

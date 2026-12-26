@@ -957,6 +957,14 @@ pub struct CodexProvider {
     monthly_limits: Arc<monthly_limit::MonthlyLimits>,
     /// Uses by the older settings, until the registry takes them.
     automatic_uses: std::sync::Mutex<Vec<crate::saved_resets::AutomaticUse>>,
+    /// What each sign-in's newest poll listed, for a press by hand: the
+    /// journal's key of the seat, the credits, and how far OpenAI's clock is
+    /// ahead. By sign-in, because two people of one workspace that is published
+    /// as one row have credits of their own. Absent when the list couldn't be
+    /// read.
+    held_credits: std::sync::Mutex<
+        std::collections::HashMap<String, (String, CreditsSnapshot, chrono::Duration)>,
+    >,
     /// Accounts for which the older settings sent a use, until the registry
     /// takes them; see [`UsageProvider::take_redeemed_accounts`].
     redeemed: std::sync::Mutex<Vec<String>>,
@@ -1022,6 +1030,7 @@ impl CodexProvider {
             last_budget: std::sync::Mutex::new(std::collections::HashMap::new()),
             monthly_limits: Arc::default(),
             automatic_uses: std::sync::Mutex::default(),
+            held_credits: std::sync::Mutex::default(),
             redeemed: std::sync::Mutex::default(),
         }
     }
@@ -1118,6 +1127,36 @@ impl CodexProvider {
                     .map_err(|error| error.to_string())
             })
             .clone()
+    }
+
+    fn hold_credits(
+        &self,
+        context: &ServedCodexContext,
+        seat: &str,
+        credits: Option<&(CreditsSnapshot, DateTime<Utc>)>,
+        local_now: DateTime<Utc>,
+    ) {
+        let handle = context
+            .vault_handle
+            .clone()
+            .unwrap_or_else(CredentialHandle::implicit);
+        let mut held = self.held_credits.lock().unwrap_or_else(|p| p.into_inner());
+        match credits {
+            Some((credits, now)) => held.insert(
+                handle.stable_id().to_owned(),
+                (seat.to_owned(), credits.clone(), *now - local_now),
+            ),
+            None => held.remove(handle.stable_id()),
+        };
+    }
+
+    /// The credit that a press through this sign-in should name: of those that
+    /// its newest poll listed, the one that ends first.
+    fn credit_to_name(&self, handle: &CredentialHandle, seat: &str) -> Option<String> {
+        let held = self.held_credits.lock().unwrap_or_else(|p| p.into_inner());
+        let (of, credits, ahead) = held.get(handle.stable_id())?;
+        let credit = credits.earliest_usable_credit(Utc::now() + *ahead)?;
+        (of == seat).then(|| credit.id.clone())
     }
 
     /// Point the local lane at `home` on a provider built by
@@ -1383,6 +1422,7 @@ impl CodexProvider {
             .map(|snapshot| self.settle_budget(&budget_person, snapshot));
         let local_now = Utc::now();
         let credits_snapshot = normalize_credits_tick(credits_http, local_now);
+        self.hold_credits(&context, seat, credits_snapshot.as_ref().ok(), local_now);
 
         let mut usage_snapshot = match usage_snapshot {
             Ok(snapshot) => snapshot,
@@ -1803,7 +1843,7 @@ impl UsageProvider for CodexProvider {
         // Codex states one kind of saved reset, so a requested kind is ignored.
         _kind: Option<&str>,
     ) -> crate::codex_resets::SavedResetResult {
-        use crate::codex_resets::{SavedResetError, SavedResetResult, CONSUME_TIMEOUT};
+        use crate::codex_resets::{Press, SavedResetError, SavedResetResult, CONSUME_TIMEOUT};
         // The journal keys the spend on the seat, so request-id replay and the
         // spend bound are per person within a split workspace.
         let seat = crate::codex_resets::seat_key(account_id, person_id);
@@ -1836,10 +1876,14 @@ impl UsageProvider for CodexProvider {
             Ok(request) => request,
             Err(error) => return SavedResetResult::before_post(error),
         };
+        let credit = self.credit_to_name(handle, &seat);
         coordinator
             .use_saved_reset(
                 &seat,
-                request_id,
+                Press {
+                    request_id,
+                    credit_id: credit.as_deref(),
+                },
                 Utc::now(),
                 self.reset_transport.as_ref(),
                 &request,

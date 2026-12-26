@@ -14204,17 +14204,28 @@ fn live_config_codex_home(
 
 #[tokio::test]
 async fn codex_resets_automatic_consume_names_earliest_credit() {
-    let (body, _) = automatic_consume_with_two_credits().await;
+    let (body, _) = consume_with_two_credits(false).await;
     assert_eq!(body["credit_id"], "credit-early", "consume body: {body}");
 }
 
 #[tokio::test]
 async fn codex_resets_automatic_consume_leaves_later_credit() {
-    let (_, remaining) = automatic_consume_with_two_credits().await;
+    let (_, remaining) = consume_with_two_credits(false).await;
     assert_eq!(remaining, ["credit-late"], "remaining credit after consume");
 }
 
-async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'static str>) {
+/// Without a name OpenAI chooses, and the one that ends first can be lost.
+#[tokio::test]
+async fn a_press_for_a_chatgpt_reset_names_the_credit_that_ends_first() {
+    let (body, remaining) = consume_with_two_credits(true).await;
+    assert_eq!(
+        body,
+        serde_json::json!({"redeem_request_id": "phone-request-0001", "credit_id": "credit-early"})
+    );
+    assert_eq!(remaining, ["credit-late"]);
+}
+
+async fn consume_with_two_credits(by_hand: bool) -> (serde_json::Value, Vec<&'static str>) {
     let temp = ResetTempDir::new("automatic-credit-id");
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -14290,7 +14301,7 @@ async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'stati
     let journal = temp.journal();
     let provider = crate::codex::CodexProvider::new_for_test(
         crate::config::CodexConfig {
-            auto_use_resets: 3600,
+            auto_use_resets: if by_hand { 0 } else { 3600 },
             ..crate::config::CodexConfig::default()
         },
         None,
@@ -14303,6 +14314,18 @@ async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'stati
     tokio::time::timeout(Duration::from_secs(15), tick(&registry))
         .await
         .expect("the automatic refresh must finish");
+    if by_hand {
+        registry
+            .use_saved_reset(
+                "codex",
+                "live-config-account",
+                None,
+                "phone-request-0001",
+                None,
+            )
+            .await
+            .unwrap();
+    }
     let result = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("one consume after the usage and credits reads")
