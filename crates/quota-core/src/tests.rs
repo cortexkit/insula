@@ -12012,9 +12012,9 @@ async fn a_deposited_cookies_first_rejection_after_serving_is_recorded() {
 /// by the listing, so a failing one stays in its backoff.
 ///
 /// After the scoped cutover the listing compared `observed != Some(row)`, which
-/// is true on every turn when the observation holds no version -- cookie and
-/// api-key lanes record none -- so a rejected credential was fetched every
-/// minute instead of waiting out its five-minute backoff. Driven through real
+/// is true on every turn when the observation holds no version -- as when no
+/// record was ever read -- so a rejected credential was fetched every minute
+/// instead of waiting out its five-minute backoff. Driven through real
 /// turns: the listing reports the same row each turn, and the only thing that
 /// may fetch the slot is the backoff expiring.
 #[tokio::test]

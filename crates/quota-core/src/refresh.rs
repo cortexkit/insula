@@ -757,26 +757,16 @@ fn next_slot_after_attempt_inner(
     completed: Instant,
     identity_unverified: bool,
 ) -> ProviderSlot {
-    // A successful usage response cannot validate a credential transition unless
-    // the provider explicitly reports the identity used for that response.
+    // A successful reading that doesn't say whose it is can't be published beside
+    // an identity seen before: the credential behind the handle may have been
+    // replaced, and then this is another account's usage under the old name.
+    // `completeProviders` lets consumers replace a provider's accounts by these
+    // names, so a wrong one is worse than a missing row.
     //
-    // THE SECOND CONDITION IS THE ONE THAT WAS MISSING, and it does not need a
-    // transition to already be suspected. `observations_differ(Some(A), None)` is
-    // false -- it reads as "no change" -- so a successful fetch carrying no
-    // observation used to inherit A's id and set `label_in_flux: false`, publishing
-    // the reading under A's label with full confidence. Where the credential behind
-    // the handle was replaced in place by one that resolves no identity, that is
-    // B's usage wearing A's name.
-    //
-    // Reachable exactly where today's antigravity defect lived: a vault record whose
-    // email is present on some fetches and absent on others, which is the live
-    // condition `handlesWithoutAccount` exists to surface. And the consequence is
-    // worse than a wrong figure, because `completeProviders` authorises a consumer
-    // to REPLACE a provider's account set from these labels.
-    //
-    // Providers that never resolve an identity are untouched: their previous
-    // observation is `None` too, so this cannot fire on them and cookie lanes keep
-    // serving unlabelled as before.
+    // A provider without account names isn't caught here: it never stated an
+    // observation, or it states one without a name, or the scheduler notes the
+    // version of the vault record that it read. One that reads its record past
+    // `get_vault_credential` gets no such note and can vanish here.
     let cannot_confirm_this_reading = prev.label_in_flux || prev.observation.is_some();
     if cannot_confirm_this_reading && attempt.observed.is_none() && attempt.usage.is_ok() {
         return ProviderSlot {
