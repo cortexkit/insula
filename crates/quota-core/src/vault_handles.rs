@@ -347,12 +347,13 @@ impl VaultHandleState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LoaderState {
     phase: VaultHandleState,
     snapshot: Option<ScopedSnapshot>,
     mapped: ProviderHandleSnapshot,
     installed_at: Option<Instant>,
+    listing_generation: u64,
     /// Since when the first answer is awaited.
     awaited_since: Option<Instant>,
     /// The first refusal since the last answer; see [`NOT_GRANTED_GRACE`].
@@ -421,6 +422,20 @@ impl Default for VaultHandleLoader {
 }
 
 impl VaultHandleLoader {
+    /// Freeze both the listed identities and the mapping used to interpret them.
+    pub(crate) fn capture_listing(&self) -> Self {
+        Self {
+            state: Mutex::new(self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+        }
+    }
+
+    pub(crate) fn listing_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .listing_generation
+    }
+
     /// Declare that a real credential source is wired to this loader, so an
     /// empty mapping must not be read as "no vault credentials" until the vault
     /// has answered once.
@@ -532,6 +547,7 @@ impl VaultHandleLoader {
             mapping_warning
         };
         state.snapshot = Some(snapshot);
+        state.listing_generation += 1;
         state.mapped = mapped;
         state.installed_at = Some(now);
         state.enumeration_failure = None;

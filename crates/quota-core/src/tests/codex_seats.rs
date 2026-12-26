@@ -155,6 +155,54 @@ fn persons(rows: &[(String, Option<String>, String)]) -> Vec<Option<&str>> {
 }
 
 #[tokio::test]
+async fn a_usage_reply_keeps_one_vault_view_and_does_not_certify_an_unreconciled_list() {
+    let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
+    let registry = seat_registry(SeatProvider::new(loader.clone()));
+    tick(&registry).await;
+
+    let changed = loader.clone();
+    crate::BEFORE_FETCHED_AT_FORMAT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            changed.install_snapshot(
+                scoped_snapshot(
+                    1,
+                    vec![
+                        seat_row(ORIGINAL, Some(FIRST), "active"),
+                        seat_row(OTHER_SEAT, None, "active"),
+                    ],
+                ),
+                scheduler_now(),
+            );
+        }));
+    });
+    let merged_during_reply = registry.usage_snapshot(Some("codex")).await;
+    crate::BEFORE_FETCHED_AT_FORMAT.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(merged_during_reply.entries.len(), 1);
+    assert_eq!(
+        merged_during_reply.entries[0].person_id.as_deref(),
+        Some(FIRST)
+    );
+    assert_eq!(merged_during_reply.complete_providers, ["codex"]);
+
+    loader.install_snapshot(
+        scoped_snapshot(
+            1,
+            vec![
+                seat_row(ORIGINAL, Some(FIRST), "active"),
+                seat_row(OTHER_SEAT, Some(SECOND), "active"),
+            ],
+        ),
+        scheduler_now(),
+    );
+    let unreconciled = registry.usage_snapshot(Some("codex")).await;
+    assert_eq!(unreconciled.entries.len(), 1);
+    assert!(unreconciled.complete_providers.is_empty());
+    let (rows, complete) = published(&registry).await;
+    assert_eq!(persons(&rows), [Some(FIRST), Some(SECOND)]);
+    assert!(complete);
+}
+
+#[tokio::test]
 async fn two_seats_named_by_their_people_publish_one_row_each() {
     let loader = listed(vec![
         seat_row(ORIGINAL, Some(FIRST), "active"),

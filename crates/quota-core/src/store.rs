@@ -162,6 +162,7 @@ pub struct StaleEpisode {
 }
 
 pub struct SlotStore {
+    pub(crate) vault_listing_generation: u64,
     slots: HashMap<SlotKey, ProviderSlot>,
     /// Providers whose most recent handle enumeration succeeded.
     ///
@@ -281,6 +282,7 @@ pub struct SlotStore {
 impl SlotStore {
     pub fn new(now: Instant) -> Self {
         Self {
+            vault_listing_generation: 0,
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
             refused_deposits: HashMap::new(),

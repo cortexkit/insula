@@ -3392,6 +3392,10 @@ then non-null and `retainedVaultSnapshotAgeSecs` gives the retained listing's
 age. A consumer that prunes accounts can read both to judge how current the
 claim is.
 
+Each reply uses one vault listing for identities and display names. If that
+listing is newer than the slot inventory, vault-backed providers do not claim
+completeness until that inventory has been reconciled.
+
 #### `savedResetUse` says when saved resets are used
 
 `usage.get` has a third member beside `result` and `completeProviders`:
