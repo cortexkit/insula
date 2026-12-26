@@ -344,17 +344,11 @@ impl UsageProvider for ElevenLabsProvider {
         if self.credential_source.is_some() && !self.own_key_is_meant() {
             let vault = self.handle_loader.elevenlabs_handles()?;
             if !vault.is_empty() {
-                // Vault-only custody once a deposit exists: the key carries no
-                // account identity, so an environment lane beside it would be
-                // collapsed into one identity-less row with an arbitrary winner.
+                // A stored key replaces the ordinary environment fallback.
                 return Ok(vault);
             }
         }
         Ok(vec![CredentialHandle::implicit()])
-    }
-
-    fn own_key_replaces(&self, _family: &str) -> bool {
-        self.own_key_is_meant()
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -731,6 +725,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_elevenlabs_keys_each_reach_the_endpoint_and_keep_their_own_line() {
+        let (base, log) = stub(200, SUBSCRIPTION).await;
+        let loader = Arc::new(VaultHandleLoader::default());
+        let ids = ["apikey:elevenlabs", "apikey:elevenlabs:second"];
+        loader.install_rows_for_test(&ids.map(|id| (id, "apikey")));
+        let (source, _) = MockSource::serving(&[
+            (ids[0], credential("first-vault-key", 1)),
+            (ids[1], credential("second-vault-key", 1)),
+        ]);
+        let provider = provider(
+            Some(source),
+            loader.clone(),
+            &base,
+            &[("ELEVENLABS_API_KEY", "env-key")],
+        );
+        let mut registry = crate::Registry::new(vec![Box::new(provider)]);
+        registry.attach_vault_handle_loader(loader);
+        registry
+            .refresh_tick(&tokio_util::sync::CancellationToken::new())
+            .await;
+        let entries = registry.get_usage(None).await;
+        assert_eq!(entries.len(), 2);
+        for id in ids {
+            let entry = entries
+                .iter()
+                .find(|row| row.credential_ref.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(
+                entry
+                    .usage
+                    .as_ref()
+                    .unwrap()
+                    .primary
+                    .as_ref()
+                    .unwrap()
+                    .used_percent,
+                25.0
+            );
+        }
+        let log = log.lock().unwrap();
+        let mut sent: Vec<_> = log
+            .iter()
+            .map(|request| request.xi_api_key.as_deref().unwrap())
+            .collect();
+        sent.sort_unstable();
+        assert_eq!(sent, ["first-vault-key", "second-vault-key"]);
+    }
+
+    #[tokio::test]
     async fn the_environment_key_works_when_the_vault_has_none() {
         let (base, log) = stub(200, SUBSCRIPTION).await;
         // Both a process with no vault source and one whose vault answered with
@@ -839,7 +882,6 @@ mod tests {
                 ],
             );
             assert!(p.own_key_is_meant());
-            assert!(p.own_key_replaces("apikey:elevenlabs"));
             assert_eq!(p.handles().unwrap(), vec![CredentialHandle::implicit()]);
 
             let env_attempt = p.fetch_handle(&CredentialHandle::implicit()).await;

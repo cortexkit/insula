@@ -71,6 +71,8 @@ struct State {
     stopped: bool,
 }
 
+type NoticeKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
 pub struct UsageWatches {
     epoch: String,
     state: Mutex<State>,
@@ -120,16 +122,18 @@ impl UsageWatches {
         Ok(())
     }
 
-    fn enqueue(&self, watch: &mut Watch, key: Option<(&str, Option<&str>, Option<&str>)>) {
+    fn enqueue(&self, watch: &mut Watch, key: Option<NoticeKey<'_>>) {
         watch.seq = watch
             .seq
             .checked_add(1)
             .expect("usage watch sequence exhausted");
         let mut notice = json!({"kind":"changed", "epoch":self.epoch, "seq":watch.seq});
-        if let Some((provider, account, person)) = key {
+        if let Some((provider, account, person, credential)) = key {
             notice["provider"] = json!(provider);
             if let Some(account) = account {
                 notice["account"] = json!(account);
+            } else if let Some(credential) = credential {
+                notice["credentialRef"] = json!(credential);
             }
             // Names the seat of a workspace published one row per person;
             // absent for every other row, whose notices keep their bytes.
@@ -144,10 +148,16 @@ impl UsageWatches {
         watch.queue.push_back(notice);
     }
 
-    pub fn changed(&self, provider: &str, account: Option<&str>, person: Option<&str>) {
+    pub fn changed(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        person: Option<&str>,
+        credential: Option<&str>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for watch in &mut state.streams {
-            self.enqueue(watch, Some((provider, account, person)));
+            self.enqueue(watch, Some((provider, account, person, credential)));
         }
         self.wake.notify_one();
     }
@@ -271,8 +281,8 @@ mod tests {
             assert_eq!(watches.try_next().unwrap().header.corr, corr);
         }
 
-        watches.changed("synthetic", Some("one"), None);
-        watches.changed("synthetic", Some("two"), None);
+        watches.changed("synthetic", Some("one"), None, None);
+        watches.changed("synthetic", Some("two"), None, None);
         for (corr, seq) in [(91, 2), (92, 2), (91, 3), (92, 3)] {
             let frame = watches.try_next().unwrap();
             assert_eq!(
@@ -298,8 +308,8 @@ mod tests {
         let watches = UsageWatches::new("drops-epoch".into());
         watches.subscribe(&request(5, 7, 91)).unwrap();
         assert!(watches.try_next().is_some());
-        watches.changed("codex", Some("workspace-1"), Some("person-1"));
-        watches.changed("codex", Some("workspace-2"), None);
+        watches.changed("codex", Some("workspace-1"), Some("person-1"), None);
+        watches.changed("codex", Some("workspace-2"), None, None);
         let seat: Value = serde_json::from_slice(&watches.try_next().unwrap().body).unwrap();
         assert_eq!(
             seat,

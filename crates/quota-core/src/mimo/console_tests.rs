@@ -315,8 +315,6 @@ fn an_old_console_session_is_ignored_beside_a_new_one() {
     );
     assert_eq!(provider.handle_loader.warning(), None);
 
-    // Two sessions of the new console are refused as ambiguous. That is the
-    // problem to report, not the move.
     let provider = adapter(
         &[
             (OLD, "cookie"),
@@ -325,10 +323,11 @@ fn an_old_console_session_is_ignored_beside_a_new_one() {
         ],
         Arc::new(UnusedVault),
     );
-    assert!(provider.handles().unwrap().is_empty());
-    let warning = provider.handle_loader.warning().unwrap();
-    assert!(warning.contains("cookie:mimo.mi.com"), "{warning}");
-    assert!(!warning.contains("xiaomimimo"), "{warning}");
+    let handles = provider.handles().unwrap();
+    assert_eq!(handles.len(), 2);
+    assert!(handles.contains(&CredentialHandle::scoped(NEW, "cookie")));
+    assert!(handles.contains(&CredentialHandle::scoped("cookie:mimo.mi.com", "cookie")));
+    assert_eq!(provider.handle_loader.warning(), None);
 }
 
 #[test]

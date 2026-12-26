@@ -670,10 +670,6 @@ impl UsageProvider for ZaiProvider {
         Ok(vec![CredentialHandle::implicit()])
     }
 
-    fn own_key_replaces(&self, _family: &str) -> bool {
-        self.own_key_is_meant()
-    }
-
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         if handle.is_vault() {
             return self.fetch_vault(handle).await;
@@ -734,8 +730,7 @@ mod tests {
             provider.env = Arc::new(move |name| set.contains(&name).then(|| "fixture".into()));
             let handles = provider.handles().unwrap();
             assert_eq!(handles, std::slice::from_ref(read), "{set:?}");
-            // Two stored keys that can't be told apart don't matter to it either.
-            assert_eq!(provider.own_key_replaces("apikey:zai"), read == &own);
+            assert_eq!(provider.own_key_is_meant(), read == &own);
         }
     }
 

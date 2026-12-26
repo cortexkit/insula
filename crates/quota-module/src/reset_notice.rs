@@ -62,7 +62,7 @@ pub fn notice(used: &AutomaticUse, one_of_several: bool) -> Value {
 /// The part of a vault id that names one of several accounts:
 /// `oauth:anthropic:second` gives `second`. An email address is never shown.
 fn label(credential_ref: &str) -> Option<String> {
-    let label = credential_ref.splitn(3, ':').nth(2)?;
+    let label = quota_core::vault_handles::credential_label(credential_ref)?;
     let shown = !label.is_empty() && !label.contains('@') && !label.chars().any(char::is_control);
     shown.then(|| label.chars().take(LABEL_CHARS).collect())
 }
@@ -70,7 +70,7 @@ fn label(credential_ref: &str) -> Option<String> {
 /// Which sign-in it is, for an id whose label isn't shown. An address isn't
 /// repeated, but "without a label" would point at another sign-in.
 fn without_label(credential_ref: Option<&str>) -> &'static str {
-    match credential_ref.and_then(|id| id.splitn(3, ':').nth(2)) {
+    match credential_ref.and_then(quota_core::vault_handles::credential_label) {
         None | Some("") => "the sign-in without a label",
         Some(label) if label.contains('@') => "the sign-in whose label is an email address",
         Some(_) => "a sign-in whose label can't be shown",

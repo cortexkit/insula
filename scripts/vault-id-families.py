@@ -73,12 +73,13 @@ DELIBERATELY_UNCLAIMED = {
 }
 
 
-def table(name):
-    """Parse a (prefix, provider) table out of the source."""
+def table(name, with_identity=False):
+    """Read routes from the family's tuple, ignoring its identity policy."""
     src = FAMILIES_SRC.read_text()
-    start = src.index(f"pub const {name}")
+    start = src.index(f"const {name}:")
     block = src[start : src.index("];", start)]
-    found = re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', block)
+    identity = r",\s*(?:SignIn|AccountOrDeposit|Deposit),?" if with_identity else ""
+    found = re.findall(r'\(\s*"([^"]+)",\s*"([^"]+)"' + identity + r"\s*\)", block)
     if not found:
         print(f"could not parse {name}: the table shape changed", file=sys.stderr)
         print("exit 2: no verdict is possible about routing", file=sys.stderr)
@@ -88,7 +89,7 @@ def table(name):
 
 def families():
     """Provider routes; enrichment-only families do not become usage handles."""
-    return table("CREDENTIAL_FAMILIES")
+    return table("FAMILIES", with_identity=True)
 
 
 def enrichment_families():

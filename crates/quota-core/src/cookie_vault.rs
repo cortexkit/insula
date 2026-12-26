@@ -48,12 +48,8 @@ pub(crate) struct CookieVault {
     family: &'static str,
 }
 
-/// The precedence rule of [`CookieVault::handles`] over a list of deposits.
-///
-/// Separate from the loader because the loader refuses multiple deposits for
-/// families without in-band identity. Console cookies resolve an organization
-/// UUID and may have several deposits; the suffixed-wins rule still applies.
-fn deposit_lanes(deposits: Vec<CredentialHandle>, family: &str) -> Vec<CredentialHandle> {
+/// Enrichment matches an existing account, so prefer a named deposit to a bare one.
+fn enrichment_lanes(deposits: Vec<CredentialHandle>, family: &str) -> Vec<CredentialHandle> {
     match cookie_lane(deposits, family) {
         CookieLane::Suffixed(handles) => handles,
         CookieLane::Bare(bare) => bare.into_iter().collect(),
@@ -75,26 +71,8 @@ impl CookieVault {
 
     /// Which deposits this provider fetches with.
     ///
-    /// PRECEDENCE IS EXPRESSED BY WHICH LANES EXIST, not by a choice made during
-    /// the fetch. Every handle a provider returns becomes its own SLOT and is
-    /// fetched independently, so enumerating a bare deposit beside a suffixed
-    /// one does not mean "prefer one" -- both fetch, both produce identity-less
-    /// entries for most providers (their responses disclose no account), and the
-    /// emission gate collapses them to a single representative chosen by a tie-break no
-    /// operator can see. `anthropic.rs` states the same consequence at its own
-    /// `handles()`.
-    ///
-    /// - ACCOUNT-SUFFIXED deposits win. The operator named an account; an
-    ///   unnamed deposit must not answer instead of the one they named.
-    /// - Otherwise a bare `cookie:<domain>` deposit is the one lane.
-    /// - No deposit, or no credential source at all, is NO lane. The provider
-    ///   is unconfigured on this host and counts as having no handles, rather
-    ///   than publishing a degraded "credential absent" entry for a login
-    ///   nobody deposited.
-    ///
-    /// The asymmetry that makes suffixed-wins correct: a stale deposit FAILS
-    /// LOUDLY (401, marked, prompt to re-capture) while a wrong account
-    /// SUCCEEDS, reporting a real current figure for somebody else's quota.
+    /// Bare and suffixed deposits are fetched independently. No deposit means
+    /// no lane: don't report a broken login nobody deposited.
     ///
     /// A vault that has not answered yet is an enumeration ERROR, not an empty
     /// inventory, so the scheduler keeps the provider unfinished instead of
@@ -103,7 +81,7 @@ impl CookieVault {
         if self.credential_source.is_none() {
             return Ok(Vec::new());
         }
-        Ok(deposit_lanes(self.deposits()?, self.family))
+        self.deposits()
     }
 
     /// Enrichment cookies never become scheduler lanes. Read their active rows
@@ -131,7 +109,7 @@ impl CookieVault {
                     .collect()
             })
             .unwrap_or_default();
-        deposit_lanes(rows, self.family)
+        enrichment_lanes(rows, self.family)
     }
 
     /// The vault record version returned with the cookie identifies which
@@ -306,26 +284,27 @@ mod tests {
         assert!(handles[0].is_vault());
     }
 
-    /// An account-suffixed deposit outranks a bare one, which is not enumerated.
-    ///
-    /// Both as separate slots would fetch twice and collapse to one row by a
-    /// tie-break nobody can see; the operator named an account, so that is the
-    /// one that answers.
     #[test]
-    fn an_account_suffixed_deposit_outranks_a_bare_one() {
+    fn both_cookies_are_usage_lanes_but_enrichment_prefers_the_suffix() {
         let bare = CredentialHandle::scoped(FAMILY, "cookie");
-        let named = CredentialHandle::scoped("cookie:ollama.com:ufuk", "cookie");
-        // Both orders, so the rule cannot pass by taking whichever came first.
+        let label = "cookie:ollama.com:fixture";
+        let named = CredentialHandle::scoped(label, "cookie");
         for deposits in [
-            vec![bare.clone(), named.clone()],
-            vec![named.clone(), bare.clone()],
+            [(FAMILY, "cookie"), (label, "cookie")],
+            [(label, "cookie"), (FAMILY, "cookie")],
         ] {
-            let lanes = deposit_lanes(deposits, FAMILY);
-            assert_eq!(ids(&lanes), vec!["cookie:ollama.com:ufuk"]);
+            let vault = vault_with(&deposits);
+            let lanes = vault.handles().unwrap();
+            assert_eq!(lanes.len(), 2);
+            assert!(lanes.contains(&bare) && lanes.contains(&named));
+            assert_eq!(
+                vault.enrichment_deposits().as_slice(),
+                std::slice::from_ref(&named)
+            );
         }
         // Another domain's deposit is never a lane here.
         let other = CredentialHandle::scoped("cookie:ollama.community", "cookie");
-        assert!(deposit_lanes(vec![other], FAMILY).is_empty());
+        assert!(enrichment_lanes(vec![other], FAMILY).is_empty());
     }
 
     /// A vault that has not answered yet is an error, not "no deposit".

@@ -114,7 +114,7 @@ async fn vault_read_failure_does_not_fall_back_to_cookie() {
 }
 
 #[tokio::test]
-async fn competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane() {
+async fn both_keys_outrank_the_cookie_and_cookie_alone_keeps_its_lane() {
     for competitor in [SINGAPORE, "apikey:xiaomi-token-plan-cn:other"] {
         let source: Arc<dyn CredentialSource> = Arc::new(UnreadableVault);
         let provider = adapter(
@@ -125,10 +125,23 @@ async fn competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane() {
             ],
             source,
         );
-        let entry = published(provider).await;
-        assert_eq!(entry.api_provider, None);
-        assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
-        assert!(entry.error.as_deref().unwrap().contains("2 keys"));
+        assert_eq!(
+            provider.handles().unwrap(),
+            [CHINA, competitor].map(|id| CredentialHandle::scoped(id, "apikey"))
+        );
+        let loader = Arc::clone(&provider.handle_loader);
+        let mut registry = Registry::new(vec![Box::new(provider)]);
+        registry.attach_vault_handle_loader(loader);
+        registry.refresh_tick(&CancellationToken::new()).await;
+        let entries = registry.get_usage(None).await;
+        assert_eq!(entries.len(), 2);
+        for id in [CHINA, competitor] {
+            let entry = entries
+                .iter()
+                .find(|row| row.credential_ref.as_deref() == Some(id))
+                .unwrap();
+            assert!(entry.error_class.is_some());
+        }
     }
 
     let (source, reports) = MockSource::serving(&[(COOKIE, credential("tracking=fixture", 17))]);

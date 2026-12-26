@@ -753,14 +753,13 @@ mod tests {
 
         let second = "apikey:vercel-ai-gateway:second";
         loader.install_rows_for_test(&[(id, "apikey"), (second, "apikey")]);
-        assert!(loader.refused_deposits(PROVIDER_NAME).is_some());
+        assert_eq!(provider.handles().unwrap().len(), 2);
         loader.install_rows_for_test(&[
             (id, "apikey"),
             (second, "apikey"),
             ("apikey:vercel", "apikey"),
         ]);
         assert_eq!(provider.handles().unwrap(), [vault_handle()]);
-        assert!(loader.refused_deposits(PROVIDER_NAME).is_none());
         let warning = loader.warning().unwrap();
         assert!(warning.contains("skipped 2 `apikey:vercel-ai-gateway` deposits"));
         assert!(!warning.contains(id) && !warning.contains(second));

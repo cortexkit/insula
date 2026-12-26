@@ -169,12 +169,6 @@ fn providers_for_id<'a>(credential_id: &str, families: &'a [(&str, &str)]) -> Ve
         .collect()
 }
 
-fn is_enrichment(family: &str) -> bool {
-    quota_core::vault_handles::ENRICHMENT_FAMILIES
-        .iter()
-        .any(|(enrichment, _)| *enrichment == family)
-}
-
 fn find_module_metrics<'a>(value: &'a Value, module_id: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
@@ -296,35 +290,12 @@ fn evaluate(
             ]
             .into_iter()
             .find(|family| quota_core::vault_handles::handle_id_names_family(id, family))
-            .and_then(|family| family.strip_prefix("apikey:"))
+            .and_then(|family| {
+                family
+                    .strip_prefix("apikey:")
+                    .map(|slug| (id.as_str(), slug))
+            })
         })
-        .collect();
-    let mut identityless_families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    // Families of which the module accepts several deposits: it learns whose each
-    // one is, or publishes no row for them.
-    for (prefix, provider) in families {
-        if (prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
-            && !is_enrichment(prefix)
-            && !outranked(prefix, provider)
-            && !matches!(
-                *prefix,
-                "cookie:platform.claude.com" | "apikey:openai-session" | "cookie:xiaomimimo.com"
-            )
-        {
-            identityless_families.entry(prefix).or_default();
-        }
-    }
-    for credential_id in &installed.credential_ids {
-        for (prefix, ids) in &mut identityless_families {
-            if quota_core::vault_handles::handle_id_names_family(credential_id, prefix) {
-                ids.push(credential_id);
-            }
-        }
-    }
-    identityless_families.retain(|_, ids| ids.len() > 1);
-    let refused_ids: BTreeSet<&str> = identityless_families
-        .values()
-        .flat_map(|ids| ids.iter().copied())
         .collect();
 
     let mut expected: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -368,10 +339,7 @@ fn evaluate(
                     && quota_core::vault_handles::handle_id_names_family(credential_id, family)
                     && outranked(family, reader)
             });
-            if !dual_lane.iter().any(|(name, _)| *name == provider)
-                && !precedence_suppressed
-                && !refused_ids.contains(credential_id.as_str())
-            {
+            if !dual_lane.iter().any(|(name, _)| *name == provider) && !precedence_suppressed {
                 expected
                     .entry(provider)
                     .or_default()
@@ -406,26 +374,33 @@ fn evaluate(
         .entries
         .iter()
         .filter(|entry| entry.source.as_deref() == Some("vault") && entry.usage.is_some())
-        .filter(|entry| {
-            if entry.provider != "mimo" {
-                return true;
-            }
-            // A cookie (or a reading from the other region) must not hide
-            // a dark Token Plan lane. Conflicting keys must not serve at all.
-            match mimo_api_providers.as_slice() {
-                [] => entry.api_provider.is_none(),
-                [slug] => entry.api_provider.as_deref() == Some(*slug),
-                _ => false,
-            }
-        })
         .map(|entry| entry.provider.as_str())
         .collect();
 
     let mut dark = Vec::new();
     let mut incomplete = Vec::new();
+    let serving_mimo = || {
+        usage.entries.iter().filter(|entry| {
+            entry.provider == "mimo"
+                && entry.source.as_deref() == Some("vault")
+                && entry.usage.is_some()
+        })
+    };
     for (provider, credential_ids) in &expected {
         counts.checked += 1;
-        if !serving_vault.contains(provider) {
+        let missing_mimo_region = *provider == "mimo"
+            && if mimo_api_providers.is_empty() {
+                !serving_mimo().any(|entry| entry.api_provider.is_none())
+            } else {
+                mimo_api_providers.iter().any(|(id, slug)| {
+                    !serving_mimo().any(|entry| {
+                        entry.api_provider.as_deref() == Some(*slug)
+                            && (mimo_api_providers.len() == 1
+                                || entry.credential_ref.as_deref() == Some(*id))
+                    })
+                })
+            };
+        if !serving_vault.contains(provider) || missing_mimo_region {
             dark.push((*provider, credential_ids.clone()));
             continue;
         }
@@ -473,12 +448,7 @@ fn evaluate(
             "  finding: {credential_id}: enumerated but no credential family maps it"
         ));
     }
-    for (family, credential_ids) in &identityless_families {
-        lines.push(format!(
-            "  finding: {family}: multiple identity-less credential rows are refused: {}",
-            credential_ids.join(", ")
-        ));
-    }
+
     if let Some(warning) = &installed.mapping_warning {
         lines.push(format!("  snapshot mapping warning: {warning}"));
     }
@@ -500,11 +470,7 @@ fn evaluate(
         ));
     }
 
-    let findings = unmapped.len()
-        + identityless_families.len()
-        + dark.len()
-        + incomplete.len()
-        + stale_exemptions.len();
+    let findings = unmapped.len() + dark.len() + incomplete.len() + stale_exemptions.len();
     if counts.checked == 0 && findings == 0 {
         lines.push(
             "error: no provider was actually checked; a clean result would be vacuous".into(),
@@ -1068,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn precedence_and_identityless_refusal_follow_the_installed_rows() {
+    fn precedence_and_multiple_deposits_follow_the_installed_rows() {
         let cursor = evaluate(
             granted(&["oauth:cursor", "cookie:cursor.com"]),
             usage(vec![healthy("cursor", "vault")]),
@@ -1111,7 +1077,7 @@ mod tests {
         assert!(duplicate_cookie
             .lines
             .join("\n")
-            .contains("multiple identity-less credential rows are refused"));
+            .contains("opencode: DARK with 2 credential row(s)"));
     }
 
     /// Each Claude Console login names its own organization, so several are
@@ -1155,44 +1121,25 @@ mod tests {
         assert_eq!(report.counts.unwrap().routed, 1);
     }
 
-    /// The checker keeps its own list of the families that allow several
-    /// deposits. It must be the module's.
     #[test]
-    fn several_deposits_are_refused_exactly_where_the_module_refuses_them() {
-        use quota_core::credential_source::{ScopedRowState, ScopedSnapshot};
-        for (family, provider) in quota_core::vault_handles::CREDENTIAL_FAMILIES {
-            let ids = [format!("{family}:first"), format!("{family}:second")];
-            let row = |id: &String| ScopedRowState {
-                credential_id: id.clone(),
-                credential_type: "synthetic".into(),
-                record_version: 1,
-                state: "active".into(),
-                account_id: None,
-                person_id: None,
-            };
-            let loader = quota_core::vault_handles::VaultHandleLoader::default();
-            let listing = ScopedSnapshot {
-                grants: 1,
-                rows: ids.iter().map(row).collect(),
-            };
-            loader.install_snapshot(listing, std::time::Instant::now());
-            let module_refuses = loader
-                .warning()
-                .is_some_and(|warning| warning.contains("multiple identity-less credentials"));
-
-            let report = evaluate(
-                granted(&[ids[0].as_str(), ids[1].as_str()]),
-                usage(vec![healthy(provider, "vault"), healthy(provider, "vault")]),
-                quota_core::vault_handles::CREDENTIAL_FAMILIES,
-                DUAL_LANE,
-                ENUMERATED_UNSUPPORTED,
-            );
-            let checker_refuses = report
-                .lines
-                .iter()
-                .any(|line| line.contains("multiple identity-less credential rows are refused"));
-            assert_eq!(checker_refuses, module_refuses, "{family}: {report:?}");
-        }
+    fn two_keys_of_an_accountless_provider_are_not_an_inventory_conflict() {
+        let ids = ["apikey:deepseek", "apikey:deepseek:second"];
+        let rows = ids
+            .into_iter()
+            .map(|id| {
+                let mut row = healthy("deepseek", "vault");
+                row.credential_ref = Some(id.into());
+                row
+            })
+            .collect();
+        let report = evaluate(
+            granted(&ids),
+            usage(rows),
+            quota_core::vault_handles::CREDENTIAL_FAMILIES,
+            DUAL_LANE,
+            ENUMERATED_UNSUPPORTED,
+        );
+        assert_eq!(report.exit_code, 0, "{report:?}");
     }
 
     /// A granted MiniMax key routes to minimax and a serving vault row for it

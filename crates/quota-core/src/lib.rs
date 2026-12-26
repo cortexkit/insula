@@ -261,10 +261,31 @@ fn staleness_disclosure(slot: &ProviderSlot) -> Option<cortexkit_provider_usage:
 /// It is the record id the vault itself uses, never an account identity, and is
 /// absent for every non-vault lane (local files, environment variables, the
 /// editor probe, the plugin sidebar).
-fn credential_ref(key: &SlotKey) -> Option<String> {
-    key.handle
-        .is_vault()
-        .then(|| key.handle.stable_id().to_string())
+fn name_entry_lane(
+    entry: &mut ProviderUsage,
+    key: &SlotKey,
+    slot: &ProviderSlot,
+    vault: Option<&VaultHandleLoader>,
+) {
+    let id = key.handle.vault_credential_id();
+    entry.api_provider = api_provider_for_slot(key);
+    entry.credential_ref = id.map(str::to_owned);
+    entry.label = id
+        .and_then(vault_handles::credential_label)
+        .map(str::to_owned);
+    entry.same_key = id.and_then(|id| {
+        let row = vault?.listed_row(id)?;
+        let version = slot
+            .observation
+            .as_ref()
+            .and_then(|seen| seen.record_version);
+        // A listing may still describe the previous key even after a fetch has
+        // read the new one. Don't join that new reading to the old key elsewhere.
+        if entry.usage.is_some() && version.is_some_and(|version| version != row.record_version) {
+            return None;
+        }
+        row.same_key
+    });
 }
 
 /// The account that the vault's listing names for `row`, spelled as the readings
@@ -278,19 +299,6 @@ fn listed_account_id(provider: &str, row: &credential_source::ScopedRowState) ->
     } else {
         Some(account.to_string())
     }
-}
-
-/// The entry of a provider whose stored deposits can't be told apart. It names
-/// no account and no record, because it stands for all of them.
-fn refused_deposits_entry(
-    provider: &str,
-    refused: &vault_handles::RefusedDeposits,
-) -> ProviderUsage {
-    let error = refused.error();
-    let mut entry = ProviderUsage::degraded_with_class(provider, &error, error.error_class());
-    entry.api_provider =
-        api_provider_for_slot(&SlotKey::new(provider, CredentialHandle::implicit()));
-    entry
 }
 
 /// Replace a reading that is past its source's time limit with the reason. The
@@ -507,20 +515,17 @@ const API_PROVIDER_SLUGS: &[(&str, &str)] = &[
 
 /// One usage read: the entries, and which providers' account sets are complete.
 ///
-/// A provider named in `complete_providers` has had its full account set
-/// published in `entries`, so a consumer holding stored accounts for it may
-/// replace that set -- including removing accounts the entries do not name.
+/// A provider named in `complete_providers` has had its full inventory published
+/// in `entries`: verified accounts and individually identified deposits of a
+/// family that doesn't name its accounts. A consumer may replace its old set.
 ///
 /// A provider NOT named is **unknown, never empty**. Its entries are as usable
 /// as any other; the module is only declining to say that they are all of them.
 /// Treating absence as an empty account set is the destructive misreading this
 /// exists to prevent.
 ///
-/// The survivor set is every LABELLED entry of that provider, including degraded
-/// ones. A degraded entry names an account that exists and is currently
-/// unusable, so usability governs which windows to store, never which accounts
-/// to keep -- deleting an account because it is unhealthy is the same data loss
-/// in a different costume.
+/// Keep identities from entries carrying an error, too. Usability decides which
+/// windows to store, never which accounts or deposits to keep.
 ///
 /// Only a consumer performing a destructive action should consult this. A
 /// display-only consumer must not: gating what it shows on completeness would
@@ -1325,9 +1330,8 @@ impl Registry {
         }
     }
 
-    /// Whether `provider` has more than one account, counted like its entries:
-    /// two sign-ins of one account are one, and one that couldn't say whose it is
-    /// may be another.
+    /// Two sign-ins of one account count as one, and an unresolved sign-in may
+    /// be another. A deposit line without an account is not an account count.
     pub fn has_several_accounts(&self, provider: &str) -> bool {
         let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
         let accounts: HashSet<_> = store
@@ -1336,9 +1340,14 @@ impl Registry {
             .filter(|(key, slot)| {
                 key.provider == provider && slot.error_class != Some("credential_absent")
             })
-            .map(|(key, slot)| match slot.account_id() {
-                Some(account) => (account.to_string(), self.codex_seat_person(&key, account)),
-                None => (key.handle.stable_id().to_string(), None),
+            .filter_map(|(key, slot)| match slot.account_id() {
+                Some(account) => Some((account.to_string(), self.codex_seat_person(&key, account))),
+                None if vault_handles::vault_lane_identity(provider, &key.handle)
+                    == vault_handles::LaneIdentity::SignIn =>
+                {
+                    Some((key.handle.stable_id().to_string(), None))
+                }
+                None => None,
             })
             .collect();
         accounts.len() > 1
@@ -1422,7 +1431,7 @@ impl Registry {
     /// than no claim at all: it authorises a consumer to delete accounts the
     /// array does not support.
     pub async fn usage_snapshot(&self, provider_filter: Option<&str>) -> UsageSnapshot {
-        let (mut snapshot, enumerated_ok, refused_deposits, vault, number) = {
+        let (mut snapshot, enumerated_ok, vault, number) = {
             let store = self
                 .store
                 .lock()
@@ -1434,6 +1443,7 @@ impl Registry {
             let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
                 !listing.no_vault_here()
                     && (listing.handle_state() != vault_handles::VaultHandleState::Answered
+                        || listing.enumeration_failure().is_some()
                         || listing.listing_generation() != store.vault_listing_generation)
             });
             let enumerated_ok: Vec<bool> = self
@@ -1449,13 +1459,7 @@ impl Registry {
                 .snapshots_taken
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
-            (
-                store.snapshot(),
-                enumerated_ok,
-                store.refused_deposits().clone(),
-                vault,
-                number,
-            )
+            (store.snapshot(), enumerated_ok, vault, number)
         };
         let vault = vault.as_ref();
         // The published figure is OpenAI's own unless `codex.auto_use_resets` is
@@ -1520,15 +1524,11 @@ impl Registry {
             // name any that were added, so it is silent about the account set
             // rather than confirming it.
             let enumeration_succeeded = enumerated_ok[index];
-            let refused = refused_deposits
-                .get(name)
-                .map(|refused| refused_deposits_entry(name, refused));
             let slots: Vec<_> = snapshot
                 .iter()
                 .filter(|(key, _)| key.provider == name)
                 .collect();
             if slots.is_empty() {
-                out.extend(refused);
                 // A successful enumeration that returned no handles is a
                 // statement that this provider has no accounts, and it is the
                 // only way a consumer is ever authorised to clear one. Keying
@@ -1616,6 +1616,59 @@ impl Registry {
                 continue;
             }
 
+            // A deposited key or web session can be shown under its vault id even
+            // if its owner is unknown. Keep these out of the sign-in fallback: an
+            // unnamed sign-in may conceal which account it reads, but a deposit
+            // row doesn't claim to be an account in the first place.
+            use vault_handles::LaneIdentity;
+            let slots: Vec<_> = slots
+                .into_iter()
+                .filter(|(key, slot)| {
+                    let identity = vault_handles::vault_lane_identity(name, &key.handle);
+                    if identity == LaneIdentity::SignIn {
+                        return true;
+                    }
+                    let replaced = key.handle.vault_credential_id().is_some_and(|id| {
+                        vault
+                            .and_then(|listing| listing.listed_row(id))
+                            .is_some_and(|row| {
+                                slot.observation
+                                    .as_ref()
+                                    .and_then(|seen| seen.record_version)
+                                    .is_some_and(|read| read < row.record_version)
+                            })
+                    });
+                    if replaced
+                        && slot
+                            .entry
+                            .as_ref()
+                            .is_some_and(|entry| entry.usage.is_some())
+                    {
+                        skipped_a_slot = true;
+                        return false;
+                    }
+                    if slot.account_id().is_some() && !slot.label_in_flux {
+                        return true;
+                    }
+                    match slot.entry.clone() {
+                        Some(mut entry) if !slot.label_in_flux || entry.usage.is_none() => {
+                            entry.account = None;
+                            entry.person_id = None;
+                            name_entry_lane(&mut entry, key, slot, vault);
+                            relax_usage_for_read(&mut entry, slot, read_now);
+                            out.push(entry);
+                            // An ended record can have a verdict straight from
+                            // the listing before the first fetch is admitted.
+                            skipped_a_slot |= identity != LaneIdentity::Deposit
+                                || slot.attempt_sequence
+                                    == refresh::AttemptSequence::from_counter(0);
+                        }
+                        _ => skipped_a_slot = true,
+                    }
+                    false
+                })
+                .collect();
+
             // An unresolved handle only has to suppress its siblings when it
             // could BE one of them. A handle serving usage without an identity
             // may be the same account as a labeled sibling -- a local lane
@@ -1668,8 +1721,7 @@ impl Registry {
                     if let Some(mut entry) = primary.entry.clone() {
                         entry.account = None;
                         entry.person_id = None;
-                        entry.api_provider = api_provider_for_slot(primary_key);
-                        entry.credential_ref = credential_ref(primary_key);
+                        name_entry_lane(&mut entry, primary_key, primary, vault);
                         relax_usage_for_read(&mut entry, primary, read_now);
                         out.push(entry);
                     }
@@ -1861,30 +1913,20 @@ impl Registry {
                     let (account_id, person_id) = seat;
                     entry.account = Some(Self::published_account_in(vault, name, &account_id));
                     entry.person_id = person_id;
-                    entry.api_provider = api_provider_for_slot(key);
-                    entry.credential_ref = credential_ref(key);
+                    name_entry_lane(&mut entry, key, slot, vault);
                     relax_usage_for_read(&mut entry, slot, read_now);
                     out.push(entry);
                 }
             }
-            // One entry for every handle that resolved nothing, so the failure
-            // stays visible without asserting how many handles are behind it.
-            // Emitting it keeps a dead handle reportable to an operator; the
-            // alternative is a provider that renders perfectly while quietly
-            // holding a credential that can never resolve again.
-            //
-            // Deposits that can't be told apart come first: a provider has at most
-            // one unlabelled entry, and only a person can end this state.
-            if let Some(entry) = refused {
-                out.push(entry);
-            } else if let Some((key, slot)) = unidentified
+            // Keep one verdict for unresolved sign-ins and local lanes without
+            // asserting how many accounts they represent.
+            if let Some((key, slot)) = unidentified
                 .into_iter()
                 .min_by(|(left, _), (right, _)| left.handle.sort_cmp(&right.handle))
             {
                 if let Some(mut entry) = slot.entry.clone() {
                     entry.account = None;
-                    entry.api_provider = api_provider_for_slot(key);
-                    entry.credential_ref = credential_ref(key);
+                    name_entry_lane(&mut entry, key, slot, vault);
                     out.push(entry);
                 }
             }
@@ -1896,10 +1938,9 @@ impl Registry {
             {
                 skipped_a_slot = true;
             }
-            // Every slot contributed its account, so the emitted accounts ARE
-            // the resolved inventory -- compared as a set, since two handles
-            // resolving one account are collapsed on purpose and a count would
-            // read that deliberate dedup as a missing account forever.
+            // Every slot contributed an account or a deposit that is known by
+            // its record id. Compare identities as a set: multiple handles can
+            // legitimately resolve to one account.
             if enumeration_succeeded && !skipped_a_slot {
                 complete_providers.push(name.to_string());
             }
@@ -2032,22 +2073,10 @@ impl Registry {
         // Each provider either enumerated its full set (`Ok`) or failed, possibly
         // still naming handles it knows exist (`Err` with `known`).
         let mut partial: Vec<(&str, Vec<CredentialHandle>)> = Vec::new();
-        let mut refused_deposits = HashMap::new();
         let enumerated: Vec<Option<Vec<CredentialHandle>>> = self
             .providers
             .iter()
             .map(|provider| {
-                // The provider sees no usable key here and would turn to a local
-                // one, which can belong to somebody else.
-                let refused = self
-                    .vault_handle_loader
-                    .as_ref()
-                    .and_then(|loader| loader.refused_deposits(&provider.name))
-                    .filter(|(refused, _)| !provider.fetcher.own_key_replaces(refused.family));
-                if let Some((refused, readable)) = refused {
-                    refused_deposits.insert(provider.name.clone(), refused);
-                    return Some(readable);
-                }
                 match std::panic::catch_unwind(AssertUnwindSafe(|| provider.fetcher.handles())) {
                     Ok(Ok(mut handles)) => {
                         if !authoritative_vault_install {
@@ -2124,7 +2153,6 @@ impl Registry {
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
             }
-            store.note_refused_deposits(refused_deposits);
             if slept {
                 let due = turn_start + refresh::AFTER_SLEEP;
                 store.mark_healthy_due(turn_start, due, self.codex_resets_armed(), running);
@@ -2456,7 +2484,6 @@ impl Registry {
             quota_drops_observed_continuously,
             quota_comparisons_no_drop,
             quota_not_comparable,
-            refused_deposits,
         ) = match self.store.lock() {
             Ok(store) => (
                 store.snapshot(),
@@ -2470,7 +2497,6 @@ impl Registry {
                 store.quota_drops_observed_continuously(),
                 store.quota_comparisons_no_drop(),
                 store.quota_not_comparable(),
-                store.refused_deposits().clone(),
             ),
             Err(_) => return HealthSnapshot::poisoned(providers_total, cookie_cohort_total),
         };
@@ -2493,10 +2519,6 @@ impl Registry {
                 .filter(|(key, _)| key.provider == name)
                 .collect();
             let slots: Vec<&ProviderSlot> = keyed.iter().map(|(_, slot)| slot).collect();
-            if slots.is_empty() && refused_deposits.contains_key(name) {
-                degraded.push(name.to_string());
-                continue;
-            }
             if slots.is_empty() {
                 // Registered but holding no slots, so it contributes to no count
                 // below. Report it by name rather than skipping it: otherwise the

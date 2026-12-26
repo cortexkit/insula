@@ -36,10 +36,10 @@ mod codex_seats;
 mod ended_sign_ins;
 mod no_vault;
 mod percent_range;
-mod refused_deposits;
 mod renewing_vault;
 mod replaced_records;
 mod request_scheduling;
+mod stored_keys;
 mod two_sign_ins;
 mod waits;
 
@@ -1813,7 +1813,7 @@ async fn typesafe_is_cookie_based_with_one_host_family_and_no_catalog_slug() {
 }
 
 #[test]
-fn typesafe_routes_one_deposit_refuses_duplicates_and_ignores_keys_and_aliases() {
+fn typesafe_routes_both_deposits_and_ignores_keys_and_aliases() {
     let registry = Registry::with_defaults(
         crate::config::QuotaConfig::default(),
         Some(Arc::new(DefaultListSource)),
@@ -1849,11 +1849,8 @@ fn typesafe_routes_one_deposit_refuses_duplicates_and_ignores_keys_and_aliases()
         ),
         Instant::now(),
     );
-    assert!(provider.fetcher.handles().unwrap().is_empty());
-    assert!(loader
-        .warning()
-        .unwrap()
-        .contains("cookie:console.typesafe.ai"));
+    assert_eq!(provider.fetcher.handles().unwrap().len(), 2);
+    assert!(loader.warning().is_none());
     for (id, kind) in [
         ("apikey:typesafe", "api_key"),
         ("apikey:typesafe:fixture", "api_key"),
@@ -1908,7 +1905,7 @@ async fn traecn_is_registered_as_cookie_based_without_a_guessed_catalog_slug() {
 }
 
 #[test]
-fn langdock_replacement_changes_the_single_deposit_and_two_deposits_are_refused() {
+fn langdock_routes_replacement_and_concurrent_deposits() {
     let registry = Registry::with_defaults(
         crate::config::QuotaConfig::default(),
         Some(Arc::new(DefaultListSource)),
@@ -1938,12 +1935,12 @@ fn langdock_replacement_changes_the_single_deposit_and_two_deposits_are_refused(
         ),
         Instant::now(),
     );
-    assert!(provider.fetcher.handles().unwrap().is_empty());
-    assert!(loader.warning().unwrap().contains("cookie:langdock.com"));
+    assert_eq!(provider.fetcher.handles().unwrap().len(), 2);
+    assert!(loader.warning().is_none());
 }
 
 #[test]
-fn opendesign_routes_one_deposit_and_refuses_duplicates_without_domain_aliases() {
+fn opendesign_routes_both_deposits_without_domain_aliases() {
     let registry = Registry::with_defaults(
         crate::config::QuotaConfig::default(),
         Some(Arc::new(DefaultListSource)),
@@ -1981,11 +1978,8 @@ fn opendesign_routes_one_deposit_and_refuses_duplicates_without_domain_aliases()
         ),
         Instant::now(),
     );
-    assert!(provider.fetcher.handles().unwrap().is_empty());
-    assert!(loader
-        .warning()
-        .unwrap()
-        .contains("cookie:amr-api.open-design.ai"));
+    assert_eq!(provider.fetcher.handles().unwrap().len(), 2);
+    assert!(loader.warning().is_none());
     for id in ["cookie:open-design.ai", "cookie:www.open-design.ai"] {
         loader.install_snapshot(
             scoped_snapshot(1, vec![scoped_row(id, "cookie", 1, "active")]),
@@ -10844,6 +10838,7 @@ fn scoped_row(
     state: &str,
 ) -> ScopedRowState {
     ScopedRowState {
+        same_key: None,
         person_id: None,
         credential_id: credential_id.to_string(),
         credential_type: credential_type.to_string(),
@@ -11892,7 +11887,7 @@ async fn default_fail_closed_list_does_not_condemn_or_reap_a_slot() {
 }
 
 #[tokio::test]
-async fn identity_less_family_refusal_is_published_on_registry_health() {
+async fn two_cookie_deposits_leave_registry_health_serving() {
     let loader = Arc::new(VaultHandleLoader::default());
     let source = Arc::new(ScriptedScopedSource::new(vec![Ok(scoped_snapshot(
         1,
@@ -11910,14 +11905,9 @@ async fn identity_less_family_refusal_is_published_on_registry_health() {
 
     tick(&registry).await;
 
-    assert_eq!(
-        registry.health().vault_mapping_warning.as_deref(),
-        Some(
-            "multiple identity-less credentials name `cookie:ampcode.com` \
-             [cookie:ampcode.com,cookie:ampcode.com:second]"
-        ),
-        "the warning names the refused family and every id in it"
-    );
+    assert!(registry.health().vault_mapping_warning.is_none());
+    assert_eq!(registry.health().fresh, 1);
+    assert_eq!(registry.get_usage(None).await.len(), 2);
 }
 
 #[tokio::test]

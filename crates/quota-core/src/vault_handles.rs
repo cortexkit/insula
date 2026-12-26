@@ -9,108 +9,167 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::credential_source::{ScopedRowState, ScopedSnapshot};
-use crate::provider::{CredentialHandle, FetchError, HandlesError};
+use crate::provider::{CredentialHandle, HandlesError};
 
 pub(crate) const SILICONFLOW_CN_COOKIE: &str = "cookie:cloud.siliconflow.cn";
 pub(crate) const MIMO_CONSOLE_COOKIE: &str = "cookie:mimo.mi.com";
 /// Sessions of the console MiMo moved away from. They are never read or sent,
 /// only recognised so the provider can ask for a new sign-in.
 pub(crate) const MIMO_RETIRED_CONSOLE_COOKIE: &str = "cookie:xiaomimimo.com";
-/// The Token Plan keys of MiMo's two regions. They share the provider's one row.
+/// The Token Plan keys of MiMo's two regions.
 const MIMO_TOKEN_PLANS: &[&str] = &[
     "apikey:xiaomi-token-plan-cn",
     "apikey:xiaomi-token-plan-sgp",
 ];
 
-/// Credential-id families consumed by this module and their registry providers.
-pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
-    ("chatgpt:openai", "codex"),
-    ("oauth:anthropic", "claude"),
-    ("cookie:claude.ai", "claude"),
-    ("cookie:platform.claude.com", "claude-console"),
-    ("oauth:xai", "grok"),
-    ("copilot:github", "copilot"),
-    ("antigravity:google", "antigravity"),
-    ("kimi-for-coding", "kimi-for-coding"),
-    ("apikey:kimi-for-coding", "kimi-for-coding"),
-    ("oauth:kimi", "kimi-for-coding"),
-    ("apikey:kimi-code-plan-cn", "kimi-for-coding"),
-    ("cookie:ampcode.com", "amp"),
-    ("oauth:cursor", "cursor"),
-    ("cookie:cursor.com", "cursor"),
-    ("cookie:qwencloud.com", "qwen-cloud"),
-    ("cookie:qoder.com", "qoder"),
-    ("cookie:factory.ai", "factory"),
-    ("cookie:langdock.com", "langdock"),
-    ("cookie:amr-api.open-design.ai", "opendesign"),
-    ("cookie:console.typesafe.ai", "typesafe"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneIdentity {
+    /// An unnamed sign-in may duplicate an identified account.
+    SignIn,
+    /// A hand-deposited credential whose reader can resolve an account.
+    AccountOrDeposit,
+    /// A hand-deposited credential whose reading never names an account.
+    Deposit,
+}
+
+use LaneIdentity::{AccountOrDeposit, Deposit, SignIn};
+
+const FAMILIES: &[(&str, &str, LaneIdentity)] = &[
+    ("chatgpt:openai", "codex", SignIn),
+    ("oauth:anthropic", "claude", SignIn),
+    ("cookie:claude.ai", "claude", SignIn),
+    (
+        "cookie:platform.claude.com",
+        "claude-console",
+        AccountOrDeposit,
+    ),
+    ("oauth:xai", "grok", SignIn),
+    ("copilot:github", "copilot", SignIn),
+    ("antigravity:google", "antigravity", SignIn),
+    ("kimi-for-coding", "kimi-for-coding", AccountOrDeposit),
+    (
+        "apikey:kimi-for-coding",
+        "kimi-for-coding",
+        AccountOrDeposit,
+    ),
+    ("oauth:kimi", "kimi-for-coding", SignIn),
+    (
+        "apikey:kimi-code-plan-cn",
+        "kimi-for-coding",
+        AccountOrDeposit,
+    ),
+    ("cookie:ampcode.com", "amp", Deposit),
+    ("oauth:cursor", "cursor", SignIn),
+    ("cookie:cursor.com", "cursor", AccountOrDeposit),
+    ("cookie:qwencloud.com", "qwen-cloud", Deposit),
+    ("cookie:qoder.com", "qoder", Deposit),
+    ("cookie:factory.ai", "factory", Deposit),
+    ("cookie:langdock.com", "langdock", Deposit),
+    ("cookie:amr-api.open-design.ai", "opendesign", Deposit),
+    ("cookie:console.typesafe.ai", "typesafe", Deposit),
     // Trae CN's dashboard and API share session cookies set on the parent
     // domain `trae.cn`. The deposit is sent only to `api.trae.cn`.
-    ("cookie:trae.cn", "traecn"),
-    ("cookie:mimo.mi.com", "mimo"),
+    ("cookie:trae.cn", "traecn", Deposit),
+    ("cookie:mimo.mi.com", "mimo", Deposit),
     // MiMo's old console host: recognised to ask for a new sign-in, never sent.
-    ("cookie:xiaomimimo.com", "mimo"),
-    ("apikey:xiaomi-token-plan-cn", "mimo"),
-    ("apikey:xiaomi-token-plan-sgp", "mimo"),
-    ("cookie:ollama.com", "ollama"),
-    ("apikey:ollama-cloud", "ollama"),
-    ("cookie:opencode.ai", "opencode"),
-    ("cookie:opencode.ai", "opencodego"),
+    ("cookie:xiaomimimo.com", "mimo", Deposit),
+    ("apikey:xiaomi-token-plan-cn", "mimo", Deposit),
+    ("apikey:xiaomi-token-plan-sgp", "mimo", Deposit),
+    ("cookie:ollama.com", "ollama", Deposit),
+    ("apikey:ollama-cloud", "ollama", Deposit),
+    ("cookie:opencode.ai", "opencode", Deposit),
+    ("cookie:opencode.ai", "opencodego", Deposit),
     // The OpenCode Go usage API's key. Routed to opencodego only: `opencode`
     // (the Zen balance) has no API-key lane.
-    ("apikey:opencode-go", "opencodego"),
-    ("apikey:deepseek", "deepseek"),
+    ("apikey:opencode-go", "opencodego", Deposit),
+    ("apikey:deepseek", "deepseek", Deposit),
     // Regional models.dev names bind each key to one official origin.
-    ("apikey:siliconflow", "siliconflow"),
-    ("apikey:siliconflow-cn", "siliconflow-cn"),
-    ("cookie:cloud.siliconflow.cn", "siliconflow-cn"),
-    ("apikey:synthetic", "synthetic"),
-    ("apikey:neuralwatt", "neuralwatt"),
-    ("apikey:zai", "zai"),
-    ("apikey:zhipu-coding-plan", "zai"),
-    ("apikey:openrouter", "openrouter"),
+    ("apikey:siliconflow", "siliconflow", AccountOrDeposit),
+    ("apikey:siliconflow-cn", "siliconflow-cn", AccountOrDeposit),
+    ("cookie:cloud.siliconflow.cn", "siliconflow-cn", Deposit),
+    ("apikey:synthetic", "synthetic", Deposit),
+    ("apikey:neuralwatt", "neuralwatt", Deposit),
+    ("apikey:zai", "zai", Deposit),
+    ("apikey:zhipu-coding-plan", "zai", Deposit),
+    ("apikey:openrouter", "openrouter", AccountOrDeposit),
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
-    ("apikey:openai-session", "openai-platform"),
+    ("apikey:openai-session", "openai-platform", AccountOrDeposit),
     // These names hold Token Plan keys. The ordinary inference key is not a
     // Token Plan credential and is not sent to the plan's endpoint.
-    ("apikey:minimax-coding-plan", "minimax"),
-    ("apikey:minimax-code", "minimax"),
-    ("apikey:minimax-code-cn", "minimax"),
+    ("apikey:minimax-coding-plan", "minimax", Deposit),
+    ("apikey:minimax-code", "minimax", Deposit),
+    ("apikey:minimax-code-cn", "minimax", Deposit),
     // The Muse CLI's device-code login token (`dca:…`), deposited by hand: the
     // CLI keeps it in the macOS Keychain, which insula doesn't read.
-    ("apikey:muse", "muse"),
-    ("cookie:dev.meta.ai", "muse"),
+    ("apikey:muse", "muse", AccountOrDeposit),
+    ("cookie:dev.meta.ai", "muse", AccountOrDeposit),
     // The Vercel AI Gateway key reads the team's credit balance. A separate
     // family, not an account suffix of this one, holds the access token and
     // team id for the personal budget: the two credentials go to different
     // hosts and are read by different providers.
-    ("apikey:vercel", "vercel"),
-    ("apikey:vercel-ai-gateway", "vercel"),
-    ("apikey:vercel-budget", "vercel-budget"),
+    ("apikey:vercel", "vercel", Deposit),
+    ("apikey:vercel-ai-gateway", "vercel", Deposit),
+    ("apikey:vercel-budget", "vercel-budget", AccountOrDeposit),
     // A Soniox organization API key. Project keys cannot read organization
     // billing, so a project key deposited here reads as credential_rejected.
-    ("apikey:soniox", "soniox"),
+    ("apikey:soniox", "soniox", Deposit),
     // An ElevenLabs API key. Reading the subscription needs the `user_read`
     // permission on the key.
-    ("apikey:elevenlabs", "elevenlabs"),
+    ("apikey:elevenlabs", "elevenlabs", Deposit),
     // An abliteration.ai API key, which reads the account's USD credits.
-    ("apikey:abliteration", "abliteration"),
-    ("apikey:tripo", "tripo"),
-    ("apikey:meshy", "meshy"),
-    ("apikey:trustedrouter", "trustedrouter"),
-    ("apikey:morse", "morse"),
-    ("apikey:venice", "venice"),
-    ("apikey:mistral", "mistral"),
-    ("apikey:litellm", "litellm"),
-    ("apikey:cline-pass", "clinepass"),
+    ("apikey:abliteration", "abliteration", Deposit),
+    ("apikey:tripo", "tripo", Deposit),
+    ("apikey:meshy", "meshy", Deposit),
+    ("apikey:trustedrouter", "trustedrouter", Deposit),
+    ("apikey:morse", "morse", Deposit),
+    ("apikey:venice", "venice", Deposit),
+    ("apikey:mistral", "mistral", Deposit),
+    ("apikey:litellm", "litellm", Deposit),
+    ("apikey:cline-pass", "clinepass", Deposit),
     // A Chatbox AI license key. Chatbox sends it as the whole Authorization
     // header, and it also authorizes AI requests, not only quota reads.
-    ("apikey:chatbox", "chatbox"),
+    ("apikey:chatbox", "chatbox", Deposit),
     // A Sakana AI API key, which reads the subscription windows and the
     // pay-as-you-go balance. It replaces the environment-cookie lane.
-    ("apikey:sakana", "sakana"),
+    ("apikey:sakana", "sakana", Deposit),
 ];
+
+/// Credential-id families consumed by this module and their registry providers.
+pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &{
+    let mut routes = [("", ""); FAMILIES.len()];
+    let mut index = 0;
+    while index < FAMILIES.len() {
+        routes[index] = (FAMILIES[index].0, FAMILIES[index].1);
+        index += 1;
+    }
+    routes
+};
+
+pub(crate) fn vault_lane_identity(provider: &str, handle: &CredentialHandle) -> LaneIdentity {
+    vault_id_identity(provider, handle.vault_credential_id())
+}
+
+pub(crate) fn vault_id_identity(provider: &str, id: Option<&str>) -> LaneIdentity {
+    id.and_then(|id| {
+        FAMILIES
+            .iter()
+            .find(|(family, reader, _)| *reader == provider && handle_id_names_family(id, family))
+    })
+    .map_or(SignIn, |(_, _, identity)| *identity)
+}
+
+/// The user-supplied suffix of a routed vault id, not an account identifier.
+pub fn credential_label(id: &str) -> Option<&str> {
+    FAMILIES
+        .iter()
+        .map(|(family, _, _)| *family)
+        .chain(ENRICHMENT_FAMILIES.iter().map(|(family, _)| *family))
+        .filter(|family| handle_id_names_family(id, family))
+        .max_by_key(|family| family.len())
+        .and_then(|family| id.strip_prefix(family)?.strip_prefix(':'))
+        .filter(|label| !label.is_empty())
+}
 
 /// Credential-id families a provider reads WITHOUT enumerating a lane for them.
 ///
@@ -176,30 +235,6 @@ pub fn family_is_outranked(family: &str, provider: &str, present: impl Fn(&str) 
         .flat_map(|(_, _, better)| *better)
         .copied()
         .any(present)
-}
-
-/// Several deposits of one family whose owners can't be told apart. None of
-/// them is read, which is not the same as none being stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RefusedDeposits {
-    pub(crate) family: &'static str,
-    count: usize,
-}
-
-impl RefusedDeposits {
-    /// What to tell the person. Record ids can carry a person's name, so none is
-    /// in it; `ck auth list` and the health warning show them.
-    pub(crate) fn error(&self) -> FetchError {
-        let deposits = if self.family.starts_with("cookie:") {
-            "web sign-ins"
-        } else {
-            "keys"
-        };
-        FetchError::CredentialUnusable(format!(
-            "Keep one of the {} {deposits}: `ck auth list`, `ck auth logout --id <id>`",
-            self.count
-        ))
-    }
 }
 
 /// What the vault's listing says about the people sharing one Codex workspace.
@@ -339,9 +374,7 @@ enum ProviderKind {
 #[derive(Clone, Default)]
 struct ProviderHandleSnapshot {
     by_provider: HashMap<ProviderKind, Vec<CredentialHandle>>,
-    /// The providers whose own lane is refused. A family that a provider ignores
-    /// because of a better one isn't among them.
-    refused: HashMap<ProviderKind, RefusedDeposits>,
+    /// Count of deposits ignored because a preferred family is present.
     outranked: BTreeMap<(&'static str, &'static str), usize>,
 }
 
@@ -572,6 +605,7 @@ impl VaultHandleLoader {
                 rows: rows
                     .iter()
                     .map(|(credential_id, credential_type)| ScopedRowState {
+                        same_key: None,
                         person_id: None,
                         credential_id: (*credential_id).to_string(),
                         credential_type: (*credential_type).to_string(),
@@ -768,21 +802,6 @@ impl VaultHandleLoader {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    /// The deposits that keep `provider` from saying whose account it reads, and
-    /// the handles that are still clear beside them. `None` without a conflict.
-    pub(crate) fn refused_deposits(
-        &self,
-        provider: &str,
-    ) -> Option<(RefusedDeposits, Vec<CredentialHandle>)> {
-        let kind = provider_kind(provider)?;
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let refused = state.mapped.refused.get(&kind)?.clone();
-        Some((refused, state.mapped.for_provider(kind).to_vec()))
     }
 
     pub fn codex_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
@@ -1036,7 +1055,11 @@ impl VaultHandleLoader {
         let mut handles = Vec::new();
         for kind in providers_for_id(family) {
             for handle in self.provider_handles(kind)? {
-                if !handles.contains(&handle) {
+                if handle
+                    .vault_credential_id()
+                    .is_some_and(|id| handle_id_names_family(id, family))
+                    && !handles.contains(&handle)
+                {
                     handles.push(handle);
                 }
             }
@@ -1186,69 +1209,12 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
                 .any(|row| handle_id_names_family(&row.credential_id, better))
         })
     };
-    let mut refused_families: Vec<(&'static str, Vec<&str>)> = CREDENTIAL_FAMILIES
-        .iter()
-        .filter(|(prefix, _)| prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
-        .filter(|(prefix, provider)| !outranked(prefix, provider))
-        // Console sessions resolve an organization UUID before publishing. Other
-        // cookie/key lanes cannot distinguish two deposits from the same owner.
-        .filter(|(prefix, _)| *prefix != "cookie:platform.claude.com")
-        // Platform browser sessions are polled independently so each session's access
-        // outcome can be diagnosed. The registry still collapses unknown owners
-        // to one unlabelled row; duplicate keys must not imply distinct balances.
-        .filter(|(prefix, _)| *prefix != "apikey:openai-session")
-        // Old MiMo console sessions are never read, so several of them can't be
-        // confused with each other. They still need the row asking for a sign-in.
-        .filter(|(prefix, _)| *prefix != MIMO_RETIRED_CONSOLE_COOKIE)
-        .filter(|(prefix, _)| {
-            !ENRICHMENT_FAMILIES
-                .iter()
-                .any(|(family, _)| family == prefix)
-        })
-        .filter_map(|(prefix, _)| {
-            let competing = if MIMO_TOKEN_PLANS.contains(prefix) {
-                MIMO_TOKEN_PLANS
-            } else {
-                std::slice::from_ref(prefix)
-            };
-            let ids: Vec<_> = rows
-                .iter()
-                .filter(|row| {
-                    competing
-                        .iter()
-                        .any(|family| handle_id_names_family(&row.credential_id, family))
-                })
-                .map(|row| row.credential_id.as_str())
-                .collect();
-            (ids.len() > 1).then_some((*prefix, ids))
-        })
-        .collect();
-    let refused_ids: HashSet<&str> = refused_families
-        .iter()
-        .flat_map(|(_, ids)| ids.iter().copied())
-        .collect();
     let mut mapped = ProviderHandleSnapshot::default();
-    for (family, provider) in CREDENTIAL_FAMILIES {
-        let refused = refused_families.iter().find(|(name, _)| name == family);
-        let (Some((_, ids)), Some(kind)) = (refused, provider_kind(provider)) else {
-            continue;
-        };
-        if !outranked(family, provider) {
-            mapped.refused.entry(kind).or_insert(RefusedDeposits {
-                family,
-                count: ids.len(),
-            });
-        }
-    }
-    // A family of two providers, and MiMo's two regions, are one conflict each.
-    refused_families.dedup_by(|later, earlier| later.1 == earlier.1);
 
     let mut unsupported = Vec::new();
     for row in rows {
-        // Enrichment deposits are read from the snapshot by the matching usage
-        // lane. Enumerating one would collapse labelled Claude usage into an
-        // identity-less row; multiple suffixed deposits are safe only after
-        // each session owner has been verified by that lane.
+        // Enrichment deposits add data to an existing lane after it verifies
+        // the session owner. They don't publish usage on their own.
         if ENRICHMENT_FAMILIES
             .iter()
             .any(|(family, _)| handle_id_names_family(&row.credential_id, family))
@@ -1270,9 +1236,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
                 }
                 continue;
             }
-            if refused_ids.contains(row.credential_id.as_str()) {
-                continue;
-            }
             if let Some(kind) = provider_kind(provider) {
                 mapped.push(
                     kind,
@@ -1283,13 +1246,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     }
 
     let mut warnings = Vec::new();
-    for (family, mut ids) in refused_families {
-        ids.sort_unstable();
-        warnings.push(format!(
-            "multiple identity-less credentials name `{family}` [{}]",
-            ids.join(",")
-        ));
-    }
     for (&(family, provider), &count) in &mapped.outranked {
         warnings.push(skipped_family(family, provider, count));
     }
@@ -1350,7 +1306,11 @@ mod tests {
             ("apikey:siliconflow-cn:fixture", "apikey"),
             deposit,
         ]);
-        assert!(loader.siliconflow_cn_handles().unwrap().is_empty());
+        assert_eq!(
+            loader.siliconflow_cn_handles().unwrap(),
+            ["apikey:siliconflow-cn", "apikey:siliconflow-cn:fixture"]
+                .map(|id| CredentialHandle::scoped(id, "apikey"))
+        );
         loader.install_rows_for_test(&[deposit]);
         assert_eq!(
             loader.siliconflow_cn_handles().unwrap()[0].vault_credential_id(),
@@ -1380,7 +1340,11 @@ mod tests {
             .map(|id| CredentialHandle::scoped(id, "apikey"))
         );
         assert!(loader.codex_handles().unwrap().is_empty());
-        assert!(loader.deepseek_handles().unwrap().is_empty());
+        assert_eq!(
+            loader.deepseek_handles().unwrap(),
+            ["apikey:deepseek", "apikey:deepseek:fixture"]
+                .map(|id| CredentialHandle::scoped(id, "apikey"))
+        );
         assert_eq!(providers_for_id("chatgpt:openai"), [ProviderKind::Codex]);
         assert!(providers_for_id("apikey:openaix").is_empty());
         for id in [
@@ -1398,6 +1362,7 @@ mod tests {
 
     fn row(id: &str, credential_type: &str) -> ScopedRowState {
         ScopedRowState {
+            same_key: None,
             person_id: None,
             credential_id: id.to_string(),
             credential_type: credential_type.to_string(),
@@ -1454,120 +1419,86 @@ mod tests {
     }
 
     #[test]
-    fn two_cookie_deposits_darken_only_that_family_and_surface_health_warning() {
+    fn multi_deposit_families_still_obey_lane_precedence() {
         let loader = VaultHandleLoader::default();
-        install(
-            &loader,
-            vec![
-                row("cookie:ampcode.com", "cookie"),
-                row("cookie:ampcode.com:second", "cookie"),
-                row("oauth:xai", "oauth"),
-            ],
-        );
-        assert!(loader.amp_handles().unwrap().is_empty());
-        assert_eq!(loader.grok_handles().unwrap().len(), 1);
-        assert!(loader
-            .warning()
-            .is_some_and(|warning| warning.contains("multiple identity-less credentials")));
-    }
-
-    /// A conflict counts only for a provider that would read the family, and it
-    /// opens no lower lane.
-    #[test]
-    fn a_conflict_is_noted_only_where_the_provider_cannot_tell() {
-        const OPENCODE: [&str; 2] = ["cookie:opencode.ai:a", "cookie:opencode.ai:b"];
-        const GO_KEY: &str = "apikey:opencode-go";
-        type Case<'a> = (&'a [&'a str], &'a str, Option<(usize, &'a [&'a str])>);
-        let cases: &[Case] = &[
-            (&OPENCODE, "opencode", Some((2, &[]))),
-            (&OPENCODE, "opencodego", Some((2, &[]))),
-            // The key replaces the sessions for one of the family's two readers.
+        let cases: &[(&str, &[&str], &[&str])] = &[
             (
-                &[OPENCODE[0], OPENCODE[1], GO_KEY],
-                "opencode",
-                Some((2, &[])),
+                "amp",
+                &["cookie:ampcode.com", "cookie:ampcode.com:second"],
+                &["cookie:ampcode.com", "cookie:ampcode.com:second"],
             ),
-            (&[OPENCODE[0], OPENCODE[1], GO_KEY], "opencodego", None),
-            // Refused keys still come before a session of another account.
             (
-                &[OPENCODE[0], GO_KEY, "apikey:opencode-go:b"],
+                "opencode",
+                &[
+                    "cookie:opencode.ai:a",
+                    "cookie:opencode.ai:b",
+                    "apikey:opencode-go",
+                ],
+                &["cookie:opencode.ai:a", "cookie:opencode.ai:b"],
+            ),
+            (
                 "opencodego",
-                Some((2, &[])),
+                &[
+                    "cookie:opencode.ai:a",
+                    "cookie:opencode.ai:b",
+                    "apikey:opencode-go",
+                ],
+                &["apikey:opencode-go"],
             ),
             (
-                &[OPENCODE[0], GO_KEY, "apikey:opencode-go:b"],
-                "opencode",
-                None,
-            ),
-            (
+                "ollama",
                 &[
                     "cookie:ollama.com",
                     "apikey:ollama-cloud",
                     "apikey:ollama-cloud:b",
                 ],
-                "ollama",
-                Some((2, &[])),
+                &["apikey:ollama-cloud", "apikey:ollama-cloud:b"],
             ),
             (
-                &["oauth:cursor", "cookie:cursor.com:a", "cookie:cursor.com:b"],
                 "cursor",
-                None,
+                &["oauth:cursor", "cookie:cursor.com:a", "cookie:cursor.com:b"],
+                &["oauth:cursor"],
             ),
-            // MiMo has one row for the keys of both regions.
             (
+                "mimo",
                 &[
                     "apikey:xiaomi-token-plan-cn",
                     "apikey:xiaomi-token-plan-sgp",
                     "cookie:mimo.mi.com",
                     "cookie:xiaomimimo.com",
                 ],
-                "mimo",
-                Some((2, &[])),
+                &[
+                    "apikey:xiaomi-token-plan-cn",
+                    "apikey:xiaomi-token-plan-sgp",
+                ],
             ),
             (
+                "kimi-for-coding",
                 &[
                     "kimi-for-coding",
                     "apikey:kimi-for-coding:a",
                     "apikey:kimi-for-coding:b",
                 ],
-                "kimi-for-coding",
-                Some((2, &["kimi-for-coding"])),
-            ),
-            // These say whose they are, or add only extras.
-            (
                 &[
-                    "cookie:platform.claude.com:a",
-                    "cookie:platform.claude.com:b",
+                    "kimi-for-coding",
+                    "apikey:kimi-for-coding:a",
+                    "apikey:kimi-for-coding:b",
                 ],
-                "claude-console",
-                None,
             ),
-            (
-                &["apikey:openai-session:a", "apikey:openai-session:b"],
-                "openai-platform",
-                None,
-            ),
-            (
-                &["cookie:claude.ai:a", "cookie:claude.ai:b"],
-                "claude",
-                None,
-            ),
+            ("claude", &["cookie:claude.ai:a", "cookie:claude.ai:b"], &[]),
         ];
-        for (ids, provider, expected) in cases {
-            let loader = VaultHandleLoader::default();
+        for (provider, ids, expected) in cases {
             install(&loader, ids.iter().map(|id| row(id, "synthetic")).collect());
-            let found = loader.refused_deposits(provider);
-            let found = found.as_ref().map(|(refused, readable)| {
-                let readable: Vec<_> = readable.iter().map(CredentialHandle::stable_id).collect();
-                (refused.count, readable)
-            });
-            let expected = expected.map(|(count, readable)| (count, readable.to_vec()));
-            assert_eq!(found, expected, "{provider}: {ids:?}");
+            let handles = loader
+                .provider_handles(provider_kind(provider).unwrap())
+                .unwrap();
+            let actual: Vec<_> = handles.iter().map(CredentialHandle::stable_id).collect();
+            assert_eq!(actual, *expected, "{provider}: {ids:?}");
         }
     }
 
     #[test]
-    fn two_apikey_deposits_are_refused_but_two_oauth_ids_are_not() {
+    fn keys_and_sign_ins_each_keep_their_handles() {
         let loader = VaultHandleLoader::default();
         install(
             &loader,
@@ -1578,8 +1509,9 @@ mod tests {
                 row("oauth:anthropic:other", "oauth"),
             ],
         );
-        assert!(loader.deepseek_handles().unwrap().is_empty());
+        assert_eq!(loader.deepseek_handles().unwrap().len(), 2);
         assert_eq!(loader.anthropic_handles().unwrap().len(), 2);
+        assert!(loader.warning().is_none());
     }
 
     #[test]
@@ -1663,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn elevenlabs_keys_route_only_to_elevenlabs_and_a_second_is_refused() {
+    fn elevenlabs_keys_route_only_to_elevenlabs_and_keep_both() {
         let families: Vec<_> = CREDENTIAL_FAMILIES
             .iter()
             .filter(|(_, provider)| *provider == "elevenlabs")
@@ -1697,16 +1629,13 @@ mod tests {
                 row("apikey:elevenlabs:second", "apikey"),
             ],
         );
-        assert!(loader.elevenlabs_handles().unwrap().is_empty());
-        assert!(loader.warning().is_some_and(|warning| {
-            warning.contains("multiple identity-less credentials name `apikey:elevenlabs`")
-        }));
+        assert_eq!(loader.elevenlabs_handles().unwrap().len(), 2);
+        assert!(loader.warning().is_none());
     }
 
-    /// `apikey:opencode-go` routes to opencodego alone. A second deposit disables
-    /// the family because its keys carry no account identity to distinguish them.
+    /// `apikey:opencode-go` routes only to OpenCode Go.
     #[test]
-    fn the_opencode_api_key_routes_to_opencodego_and_a_second_is_refused() {
+    fn both_opencode_api_keys_route_to_opencodego() {
         let loader = VaultHandleLoader::default();
         install(&loader, vec![row("apikey:opencode-go", "apikey")]);
         assert_eq!(
@@ -1726,10 +1655,8 @@ mod tests {
                 row("apikey:opencode-go:second", "apikey"),
             ],
         );
-        assert!(loader.opencodego_handles().unwrap().is_empty());
-        assert!(loader.warning().is_some_and(|warning| {
-            warning.contains("multiple identity-less credentials name `apikey:opencode-go`")
-        }));
+        assert_eq!(loader.opencodego_handles().unwrap().len(), 2);
+        assert!(loader.warning().is_none());
     }
 
     /// Only the Token Plan families route to MiniMax, with or without a suffix.
@@ -1769,10 +1696,8 @@ mod tests {
         }
     }
 
-    /// Unlike browser sessions, a second minimax deposit causes the family's
-    /// handles to be refused rather than racing the first.
     #[test]
-    fn a_second_minimax_api_key_is_refused() {
+    fn both_minimax_api_keys_are_routed() {
         let loader = VaultHandleLoader::default();
         install(
             &loader,
@@ -1781,10 +1706,8 @@ mod tests {
                 row("apikey:minimax-coding-plan:second", "apikey"),
             ],
         );
-        assert!(loader.minimax_handles().unwrap().is_empty());
-        assert!(loader.warning().is_some_and(|warning| {
-            warning.contains("multiple identity-less credentials name `apikey:minimax-coding-plan`")
-        }));
+        assert_eq!(loader.minimax_handles().unwrap().len(), 2);
+        assert!(loader.warning().is_none());
     }
 
     #[test]
@@ -2035,15 +1958,5 @@ mod tests {
         loader.await_first_answer();
         assert_eq!(loader.handle_state(), VaultHandleState::Answered);
         assert_eq!(loader.anthropic_handles().unwrap().len(), 1);
-    }
-
-    /// The way out has to be read whole; `ck quota` cuts long messages.
-    #[test]
-    fn a_conflict_names_the_way_out_in_a_short_message() {
-        for family in ["apikey:deepseek", "cookie:ollama.com"] {
-            let error = RefusedDeposits { family, count: 12 }.error().to_string();
-            assert!(error.contains("`ck auth logout --id <id>`"), "{error}");
-            assert!(error.chars().count() <= 100, "{error}");
-        }
     }
 }

@@ -542,9 +542,8 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-provider-usage"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5c9f53f9ff54b543b70239584f1a47263ce9ca20a79a9352625936f3e6533c5"
+version = "0.20.0"
+source = "git+https://github.com/cortexkit/commons?branch=provider-usage%2Fstored-key-names#d7b4082fe7d20287a33027afc89554bb3fb9ceaf"
 dependencies = [
  "serde",
 ]

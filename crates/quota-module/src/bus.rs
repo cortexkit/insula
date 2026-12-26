@@ -28,9 +28,11 @@ pub const EVENTS_GET: &str = "events_get";
 const QUEUE_CAP: usize = 256;
 const BODY_CAP: usize = 1024;
 const PER_ACCOUNT_CAP: usize = 16;
-/// (provider, account, person): a Codex workspace published one row per
-/// person is one row per seat, so its seats are sampled separately.
-type Key = (String, Option<String>, Option<String>);
+/// A seat has its own sequence. Accountless entries of a provider share one,
+/// so two entries can't reuse an event id when each is the only one present.
+type SequenceKey = (String, Option<String>, Option<String>);
+/// (provider, account, person, credential): use the record id only without an account.
+type Key = (String, Option<String>, Option<String>, Option<String>);
 
 #[derive(Clone)]
 struct Sample {
@@ -48,10 +50,11 @@ struct Pending {
     newest: u64,
     queue: VecDeque<Sample>,
     current: BTreeMap<Key, Value>,
+    several_accountless: BTreeSet<String>,
     seen: HashMap<Key, Value>,
     complete: BTreeSet<String>,
     reset_use: BTreeMap<&'static str, SavedResetUse>,
-    seq: HashMap<Key, u64>,
+    seq: HashMap<SequenceKey, u64>,
     bodies: VecDeque<Sample>,
 }
 
@@ -114,10 +117,17 @@ impl QuotaSamples {
             .filter_map(|entry| {
                 let mut value = serde_json::to_value(entry).ok()?;
                 value.as_object_mut()?.remove("accountInfo");
+                let account = value["account"].as_str().map(str::to_owned);
+                let credential = if account.is_none() {
+                    value["credentialRef"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
                 let key = (
                     value["provider"].as_str()?.to_owned(),
-                    value["account"].as_str().map(str::to_owned),
+                    account,
                     value["personId"].as_str().map(str::to_owned),
+                    credential,
                 );
                 Some((key, value))
             })
@@ -144,13 +154,25 @@ impl QuotaSamples {
         }
         pending.complete = complete;
         pending.reset_use = reset_use;
-        let absent = pending
+        let mut one_accountless = BTreeSet::new();
+        let mut several_accountless = BTreeSet::new();
+        for (provider, account, _, _) in current.keys() {
+            if account.is_none() && !one_accountless.insert(provider) {
+                several_accountless.insert(provider.clone());
+            }
+        }
+        let changed_shape: BTreeSet<_> = pending
+            .several_accountless
+            .symmetric_difference(&several_accountless)
+            .cloned()
+            .collect();
+        let shape_changed = |key: &Key| key.1.is_none() && changed_shape.contains(&key.0);
+        let queued = pending.queue.len();
+        pending
             .queue
-            .iter()
-            .filter(|s| !current.contains_key(&s.key))
-            .count();
-        self.dropped.fetch_add(absent as u64, Ordering::Relaxed);
-        pending.queue.retain(|s| current.contains_key(&s.key));
+            .retain(|s| current.contains_key(&s.key) && !shape_changed(&s.key));
+        self.dropped
+            .fetch_add((queued - pending.queue.len()) as u64, Ordering::Relaxed);
         // A removal invalidates a reader's snapshot, but there is no reading
         // to publish. Forget the old value so a returning row is seen again.
         pending.seen.retain(|key, _| {
@@ -158,33 +180,42 @@ impl QuotaSamples {
             if !present {
                 metadata_changes.remove(&key.0);
                 self.watches
-                    .changed(&key.0, key.1.as_deref(), key.2.as_deref());
+                    .changed(&key.0, key.1.as_deref(), key.2.as_deref(), key.3.as_deref());
             }
             present
         });
         pending.current = current;
+        pending.several_accountless = several_accountless;
         let changed = pending
             .current
             .iter()
-            .filter(|(key, entry)| pending.seen.get(*key) != Some(*entry))
-            .map(|(key, entry)| (key.clone(), entry.clone()))
+            .filter_map(|(key, entry)| {
+                let reading_changed = pending.seen.get(key) != Some(entry);
+                (reading_changed || shape_changed(key))
+                    .then(|| (key.clone(), entry.clone(), reading_changed))
+            })
             .collect::<Vec<_>>();
-        for (key, entry) in changed {
-            metadata_changes.remove(&key.0);
-            self.watches
-                .changed(&key.0, key.1.as_deref(), key.2.as_deref());
-            pending.seen.insert(key.clone(), entry.clone());
+        for (key, entry, reading_changed) in changed {
+            if reading_changed {
+                metadata_changes.remove(&key.0);
+                self.watches
+                    .changed(&key.0, key.1.as_deref(), key.2.as_deref(), key.3.as_deref());
+                pending.seen.insert(key.clone(), entry.clone());
+            }
             self.enqueue(&mut pending, key, entry);
         }
         for provider in metadata_changes {
-            self.watches.changed(&provider, None, None);
+            self.watches.changed(&provider, None, None, None);
         }
         drop(pending);
         self.wake.notify_one();
     }
 
     fn enqueue(&self, pending: &mut Pending, key: Key, mut body: Value) {
-        let seq = pending.seq.entry(key.clone()).or_default();
+        let seq = pending
+            .seq
+            .entry((key.0.clone(), key.1.clone(), key.2.clone()))
+            .or_default();
         *seq = seq.checked_add(1).expect("quota sample sequence exhausted");
         body["epoch"] = json!(self.epoch);
         body["seq"] = json!(*seq);
@@ -199,6 +230,13 @@ impl QuotaSamples {
         // Only present for a seat, so every other sample keeps its id.
         if let Some(person) = &key.2 {
             identity.insert("person", json!(person));
+        }
+        let credential = key
+            .3
+            .as_deref()
+            .filter(|_| pending.several_accountless.contains(&key.0));
+        if let Some(credential) = credential {
+            identity.insert("credential", json!(credential));
         }
         // These keys are ASCII, values are strings or exact unsigned integers.
         // The sorted map is their JCS spelling, without float rounding
@@ -222,6 +260,9 @@ impl QuotaSamples {
         }
         if let Some(person) = &key.2 {
             headers.insert("person".into(), person.clone());
+        }
+        if let Some(credential) = credential {
+            headers.insert("credential".into(), credential.to_owned());
         }
         let sample = Sample {
             key,
@@ -717,6 +758,123 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    const BARE: &str = "apikey:deepseek";
+    const SERVER: &str = "apikey:deepseek:server";
+    const VECTOR_EPOCH: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn stored_key(id: &str, percent: f64) -> ProviderUsage {
+        let label = (id == SERVER).then_some("server");
+        let value = json!({
+            "provider":"deepseek", "apiProvider":"deepseek", "credentialRef":id,
+            "source":"vault", "fetchedAt":"2026-01-15T12:00:00.000000000+00:00",
+            "sameKey":if id == SERVER { "server-only-fixture-key" } else { "shared-fixture-key" },
+            "usage":{"primary":{"usedPercent":percent,"windowMinutes":60,"windowKind":"hourly","resetsAt":"2026-01-15T13:00:00Z"}},
+        });
+        let mut row: ProviderUsage = serde_json::from_value(value).unwrap();
+        row.label = label.map(str::to_owned);
+        row
+    }
+
+    fn watch_samples(samples: &QuotaSamples) {
+        let watch = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+            5,
+            7,
+            91,
+            Vec::new(),
+        )
+        .unwrap();
+        samples.watches.subscribe(&watch).unwrap();
+        samples.watches.try_next().unwrap();
+    }
+
+    fn assert_stored_key_identity(sample: &Sample, id: &str, seq: u64, several: bool) {
+        let mut identity = json!({"provider":"deepseek", "epoch":VECTOR_EPOCH, "seq":seq});
+        let mut headers = Headers::from([
+            ("provider".into(), "deepseek".into()),
+            ("epoch".into(), VECTOR_EPOCH.into()),
+            ("kind".into(), "quota_sampled".into()),
+            ("seq".into(), seq.to_string()),
+        ]);
+        if several {
+            identity["credential"] = json!(id);
+            headers.insert("credential".into(), id.into());
+        }
+        assert_eq!(sample.headers, headers);
+        assert_eq!(
+            sample.id,
+            ContentDigest::of_bytes(&serde_json::to_vec(&identity).unwrap()).to_string()
+        );
+        assert_eq!(sample.body["credentialRef"], id);
+    }
+
+    #[tokio::test]
+    async fn stored_key_bus_identity_preserves_legacy_bytes_through_one_two_and_one() {
+        let samples = QuotaSamples::new(VECTOR_EPOCH.into());
+        let bare = stored_key(BARE, 10.0);
+        let server = stored_key(SERVER, 70.0);
+        samples.observe(taken(vec![bare.clone()])).await;
+        {
+            let pending = samples.pending.lock().unwrap();
+            assert_stored_key_identity(pending.queue.front().unwrap(), BARE, 1, false);
+        }
+        watch_samples(&samples);
+        samples
+            .observe(taken(vec![bare.clone(), server.clone()]))
+            .await;
+        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 2, true);
+        assert_stored_key_identity(&samples.pending.lock().unwrap().queue[0], SERVER, 3, true);
+        let added = samples.watches.try_next().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&added.body).unwrap()["credentialRef"],
+            SERVER
+        );
+        assert!(samples.watches.try_next().is_none());
+
+        samples.observe(taken(vec![bare])).await;
+        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 4, false);
+        assert!(samples.pop().is_none());
+        let removed = samples.watches.try_next().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&removed.body).unwrap()["credentialRef"],
+            SERVER
+        );
+        assert!(samples.watches.try_next().is_none());
+
+        samples.observe(taken(vec![server])).await;
+        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 5, false);
+        assert!(samples.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn committed_stored_key_bus_vector_matches() {
+        let samples = QuotaSamples::new(VECTOR_EPOCH.into());
+        let bare = stored_key(BARE, 10.0);
+        samples
+            .observe(taken(vec![bare.clone(), stored_key(SERVER, 70.0)]))
+            .await;
+        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 1, true);
+        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 2, true);
+        samples
+            .observe(taken(vec![bare, stored_key(SERVER, 75.0)]))
+            .await;
+        let sample = samples.pop().unwrap();
+        assert_stored_key_identity(&sample, SERVER, 3, true);
+        assert!(samples.pop().is_none());
+        let bytes = serde_json::to_vec(&json!({"event_key":sample.id, "digest":sample.digest.to_string(), "headers":sample.headers, "body":sample.body})).unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/quota-wire-v6/bus-change.json");
+        if std::env::var("INSULA_WRITE_VECTORS").as_deref() == Ok("1") {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(path).expect("generate the bus sample first"),
+            bytes
+        );
+    }
+
     #[tokio::test]
     async fn account_metadata_never_enters_a_sample() {
         let samples = QuotaSamples::new("epoch".into());
@@ -1031,7 +1189,7 @@ mod tests {
             .observe(taken(vec![entry(None, "2026-01-01T00:00:00Z")]))
             .await;
         let first = samples.pop().unwrap();
-        assert_eq!(first.key, ("deepseek".into(), None, None));
+        assert_eq!(first.key, ("deepseek".into(), None, None, None));
         assert!(!first.headers.contains_key("account"));
         samples
             .observe(taken(vec![entry(None, "2026-01-01T00:01:00Z")]))
