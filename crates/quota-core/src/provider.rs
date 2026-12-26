@@ -205,6 +205,10 @@ pub struct FetchAttempt {
     /// `fetchedAt` does not pretend the cached value was observed during this
     /// fetch attempt.
     pub value_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Until when the value may be shown. Normally absent: a reading is kept
+    /// through failures without a limit. Set for a copy that another program
+    /// stops updating without a sign.
+    pub value_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Optional provider/account labels attached to a successful usage fetch.
     pub account_info: Option<AccountInfo>,
     /// Optional read-only reset inventory attached to a successful usage fetch.
@@ -265,6 +269,7 @@ impl FetchAttempt {
             source: Some(source.into()),
             usage: Ok(usage),
             value_observed_at: None,
+            value_expires_at: None,
             account_info: None,
             saved_resets: None,
             pools: None,
@@ -287,6 +292,7 @@ impl FetchAttempt {
             source,
             usage: Err(error),
             value_observed_at: None,
+            value_expires_at: None,
             account_info: None,
             saved_resets: None,
             pools: None,
@@ -356,6 +362,7 @@ impl FetchAttempt {
             source: None,
             usage: Err(fetch_error),
             value_observed_at: None,
+            value_expires_at: None,
             account_info: None,
             saved_resets: None,
             pools: None,
@@ -382,6 +389,13 @@ impl FetchAttempt {
     /// Preserve the source's wall timestamp when serving its cached value.
     pub fn with_value_observed_at(mut self, observed_at: chrono::DateTime<chrono::Utc>) -> Self {
         self.value_observed_at = Some(observed_at);
+        self
+    }
+
+    /// Withhold the value once this time has passed, also when no later poll
+    /// brings another one.
+    pub fn with_value_expires_at(mut self, expires_at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.value_expires_at = Some(expires_at);
         self
     }
 
@@ -440,6 +454,7 @@ impl FetchAttempt {
                     source,
                     usage,
                     value_observed_at: None,
+                    value_expires_at: None,
                     account_info,
                     saved_resets,
                     pools: entry.spend,

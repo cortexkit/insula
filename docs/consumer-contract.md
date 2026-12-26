@@ -609,8 +609,9 @@ exchanges its refresh tokens.
 
 Guarantees:
 
-- **No upper bound on age.** On a transient failure this module keeps serving
-  the last healthy window. Retries back off from 60 s to at most 15 minutes,
+- **No upper bound on age**, except for an Antigravity sidebar reading
+  ([4.2](#sizing-a-staleness-threshold)). On a transient failure this module keeps
+  serving the last healthy window. Retries back off from 60 s to at most 15 minutes,
   but that caps how often it retries, not how long it serves: a provider down
   for six hours serves a six-hour-old window. `fetchedAt` is the only age, and
   it is authoritative without limit.
@@ -727,9 +728,10 @@ failing; whether the producer is failing is answered by health
 
 **Sidebar-backed readings age by design.** The Antigravity plugin polls quota
 and publishes a sidebar snapshot. A quota group is served only while its
-observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`); an
-undated group means no reading yet. Groups age independently, and `fetchedAt`
-carries the oldest served group's `checkedAt`, never the file's publication
+observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`), also when
+no later poll succeeds: the entry then keeps its account and `fetchedAt`, without
+`usage`, as `local_source_unavailable`. An undated group means no reading yet.
+Groups age independently, and `fetchedAt` carries the oldest served group's `checkedAt`, never the file's publication
 time or the time this module read it. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
@@ -742,7 +744,8 @@ paid-tier evidence, so a matching fresh sidebar outranks the cloud's standard
 pool. An absent tier is unknown, not paid.
 
 **Proven by:** `a_healthy_slot_stays_fresh_across_its_whole_refresh_cycle`,
-`freshness_is_computed_from_last_success`.
+`freshness_is_computed_from_last_success`,
+`a_held_sidebar_reading_is_withheld_after_one_hour_and_a_live_one_is_not`.
 
 ### 4.3 `stale`: a reading preserved through failure
 
@@ -787,7 +790,7 @@ and no `usage`. Which failures degrade is decided by `classify` in
 | a contained panic in a provider fetch | non-transient | degrades |
 | HTTP 429, any 5xx, network error | transient | keeps serving the last window, marked `stale`, if identity is unchanged |
 | fetch deadline | transient | keeps serving the last window, marked `stale`, if identity can still be attributed (see below) |
-| a local source (editor, app) not reachable | transient | keeps serving the last window, marked `stale` |
+| a local source (editor, app) not reachable | transient | keeps serving the last window, marked `stale`; a sidebar reading for one hour at most ([4.2](#sizing-a-staleness-threshold)) |
 
 A transient failure on a slot that has **never** succeeded has nothing to
 serve, so it degrades like any other: a provider whose first fetch times out
@@ -854,7 +857,7 @@ Notes on single rows:
   not `credential_absent`.
 - `upstream_failed` and `local_source_unavailable` are rare on a degraded entry,
   because both are transient: seeing either means the slot never had a healthy
-  window to fall back on.
+  window to fall back on, or that a sidebar reading passed its one-hour limit.
 - For DeepSeek's local OpenCode auth-store fallback, a missing API key is
   `credential_absent`; a store read or decode fault retains the store's error
   class (`local_source_unavailable` or `credential_unusable`).

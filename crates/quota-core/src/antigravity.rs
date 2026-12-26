@@ -2655,6 +2655,7 @@ impl AntigravityProvider {
             self.note_lane(handle_name, "plugin-cache");
             return FetchAttempt::success(observed, PLUGIN_SOURCE, usage)
                 .with_value_observed_at(checked_at)
+                .with_value_expires_at(checked_at + CACHED_QUOTA_MAX_AGE)
                 .with_account_info(account_info);
         }
         FetchAttempt::failure(
@@ -2836,6 +2837,7 @@ impl AntigravityProvider {
             self.note_lane(&lane_key, "plugin-cache");
             return FetchAttempt::success(observed, "vault", usage)
                 .with_value_observed_at(updated_at)
+                .with_value_expires_at(updated_at + CACHED_QUOTA_MAX_AGE)
                 .with_account_info(account_info);
         }
 
@@ -6128,6 +6130,70 @@ mod plugin_lane_tests {
             ),
             "fetchedAt must say when the plugin read the value, not when we read its cache"
         );
+    }
+
+    /// The limit also holds for a sidebar reading that was recent when it was
+    /// read. The account keeps its entry. A live editor reading has no limit.
+    #[tokio::test]
+    async fn a_held_sidebar_reading_is_withheld_after_one_hour_and_a_live_one_is_not() {
+        use std::sync::atomic::AtomicI64;
+
+        let email = "a@example.test";
+        let checked_at = Utc::now() - chrono::Duration::minutes(5);
+        let checked_at =
+            DateTime::<Utc>::from_timestamp_millis(checked_at.timestamp_millis()).unwrap();
+        let ahead = Arc::new(AtomicI64::new(0));
+        let mut provider = AntigravityProvider::new();
+        provider.set_local_endpoints(Vec::new());
+        provider.set_override_accounts(vec![cached_free_account(email, checked_at)]);
+        let minutes = Arc::clone(&ahead);
+        provider.now = Arc::new(move || {
+            Utc::now()
+                + chrono::Duration::minutes(minutes.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        registry.refresh_tick(&cancel).await;
+
+        // The plugin stops. Later polls find nothing recent and fail.
+        ahead.store(60, std::sync::atomic::Ordering::SeqCst);
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+        let key = crate::store::SlotKey::new(
+            PROVIDER_NAME,
+            CredentialHandle::new(format!("plugin:{email}")),
+        );
+        let held = registry.store.lock().unwrap().get(&key).unwrap().clone();
+        assert_eq!(held.error_class, Some("local_source_unavailable"));
+        assert_eq!(
+            held.value_expires_at,
+            Some(checked_at + chrono::Duration::hours(1))
+        );
+
+        // Move the limit instead of the clock that readers use.
+        let show = |limit| {
+            let mut store = registry.store.lock().unwrap();
+            let mut slot = held.clone();
+            slot.value_expires_at = limit;
+            assert!(store.publish_if_current(&key, held.incarnation, held.attempt_sequence, slot));
+        };
+        let second = chrono::Duration::seconds(1);
+        for limit in [Some(Utc::now() + second * 60), None] {
+            show(limit);
+            let snapshot = registry.usage_snapshot(None).await;
+            assert!(snapshot.entries[0].usage.is_some(), "{limit:?}");
+            assert!(snapshot.entries[0].stale.is_some(), "{limit:?}");
+        }
+        show(Some(Utc::now() - second));
+        let snapshot = registry.usage_snapshot(None).await;
+        let entry = &snapshot.entries[0];
+        assert!(entry.usage.is_none(), "a reading past the limit was shown");
+        assert_eq!(
+            entry.error_class.as_deref(),
+            Some("local_source_unavailable")
+        );
+        assert_eq!(entry.account.as_deref(), Some(email));
+        assert_eq!(snapshot.complete_providers, [PROVIDER_NAME]);
     }
 
     /// A cache older than the bound is ignored and a paid account stays withheld.

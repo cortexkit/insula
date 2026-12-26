@@ -359,6 +359,32 @@ fn credential_ref(key: &SlotKey) -> Option<String> {
         .then(|| key.handle.stable_id().to_string())
 }
 
+/// Replace a reading that is past its source's time limit with the reason. The
+/// account keeps its entry: it still exists, only its figures are unknown.
+fn withhold_expired_reading(
+    key: &SlotKey,
+    slot: &mut ProviderSlot,
+    read_at: chrono::DateTime<chrono::Utc>,
+) {
+    let expired = slot.value_expires_at.is_some_and(|limit| read_at > limit);
+    let shows_usage = slot
+        .entry
+        .as_ref()
+        .is_some_and(|entry| entry.usage.is_some());
+    if !(expired && shows_usage) {
+        return;
+    }
+    let error = provider::FetchError::LocalSourceUnavailable(
+        "the last local reading is too old to describe the current quota".to_string(),
+    );
+    slot.entry = Some(ProviderUsage::degraded_with_class(
+        &key.provider,
+        &error,
+        error.error_class(),
+    ));
+    slot.status = SlotStatus::Degraded;
+}
+
 fn relax_usage_for_read(entry: &mut ProviderUsage, slot: &ProviderSlot, read_now: Instant) {
     if !(slot.relax_eligible && slot.is_fresh(read_now)) {
         return;
@@ -1231,7 +1257,9 @@ impl Registry {
             .live_config
             .as_ref()
             .is_some_and(|config| !config.codex().is_enabled());
+        let read_at = chrono::Utc::now();
         for (key, slot) in &mut snapshot {
+            withhold_expired_reading(key, slot, read_at);
             slot.relax_eligible &= !(codex_unrelaxed && key.provider == codex::PROVIDER_NAME);
             // Read before the mutable borrow: the disclosure describes the SLOT,
             // and the entry it lands on is a clone of an earlier successful read.

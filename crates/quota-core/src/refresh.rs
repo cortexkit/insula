@@ -271,6 +271,9 @@ pub struct ProviderSlot {
     /// horizons -- where a monotonic clock is the right tool and a wall clock that
     /// can jump is not. This field exists only to be published.
     pub last_success_wall: Option<DateTime<Utc>>,
+    /// Until when the held reading may be shown, if its source sets a limit. It
+    /// stays with the reading through failures; readers withhold it afterwards.
+    pub value_expires_at: Option<DateTime<Utc>>,
     /// When the CURRENT run of consecutive failures began, cleared on success.
     ///
     /// Distinct from `last_attempt_at`, which moves on every retry: during an
@@ -364,6 +367,7 @@ impl ProviderSlot {
             relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
+            value_expires_at: None,
             last_attempt_at: None,
             last_poll_completed_at: None,
             poll_window_used_percent: [None; 2],
@@ -774,6 +778,7 @@ fn next_slot_after_attempt_inner(
             relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
+            value_expires_at: None,
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
             poll_window_used_percent: [None; 2],
@@ -918,6 +923,7 @@ fn next_slot_after_attempt_inner(
             // Read now rather than derived, so a suspend cannot shift it. Only
             // the published wall timestamp may inherit the source's value-time.
             last_success_wall: Some(value_observed_at.unwrap_or_else(Utc::now)),
+            value_expires_at: attempt.value_expires_at,
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
             last_call_observation_at: if account_changed {
@@ -1049,6 +1055,7 @@ fn next_slot_after_attempt_inner(
                 } else {
                     retry_base.last_success_wall
                 },
+                value_expires_at: retry_base.value_expires_at,
                 last_attempt_at: Some(attempt_start),
                 last_poll_completed_at: Some(completed),
                 poll_window_used_percent: if status == SlotStatus::StaleTransient {
@@ -1509,6 +1516,7 @@ mod tests {
             source: Some("test".to_string()),
             usage,
             value_observed_at: None,
+            value_expires_at: None,
             account_info: None,
             saved_resets: None,
             pools: None,
