@@ -41,7 +41,7 @@
 //! provider's entries into a single unlabelled one, so one lane's reading would
 //! hide the other's.
 //!
-//! Credential: a vault deposit under `apikey:vercel` when one exists, otherwise
+//! Credential: a vault deposit under `apikey:vercel` or `apikey:vercel-ai-gateway`, otherwise
 //! `AI_GATEWAY_API_KEY`, the variable upstream and models.dev both document.
 
 use async_trait::async_trait;
@@ -408,7 +408,7 @@ impl VercelProvider {
     /// Log the Token Pass fields this reading could not use, when they differ
     /// from the last reading's. Returns the line logged.
     ///
-    /// The line names fields and never quotes a value from the reply.
+    /// The line names fields and never quotes a reply value or a record suffix.
     fn note_unreadable(&self, handle_id: &str, fields: Vec<&'static str>) -> Option<String> {
         let mut last = self
             .unreadable
@@ -421,8 +421,13 @@ impl VercelProvider {
         if last.get(handle_id) == Some(&fields) {
             return None;
         }
+        let label = handle_id
+            .splitn(3, ':')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(":");
         let line = format!(
-            "{LOG_TAG} warning: vercel Token Pass partly unreadable ({handle_id}): {}",
+            "{LOG_TAG} warning: vercel Token Pass partly unreadable ({label}): {}",
             fields.join(", ")
         );
         eprintln!("{line}");
@@ -484,7 +489,7 @@ impl VercelProvider {
                 None,
                 Some("vault".to_string()),
                 FetchError::CredentialUnusable(
-                    "the apikey:vercel deposit holds no AI Gateway key".to_string(),
+                    "the vault deposit holds no AI Gateway key".to_string(),
                 ),
             );
         }
@@ -495,6 +500,12 @@ impl VercelProvider {
             .timeout(REQUEST_TIMEOUT)
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
+            .map_err(|error| match error {
+                FetchError::ProviderStatus(status, _) => {
+                    FetchError::ProviderStatus(status, String::new())
+                }
+                other => other,
+            })
             .and_then(|response| normalize_credits(&response.body));
         if let Err(error) = &result {
             crate::credential_source::report_vault_auth_failure(
@@ -512,7 +523,9 @@ impl VercelProvider {
             return FetchAttempt::failure(
                 None,
                 None,
-                FetchError::NoSession(format!("no {KEY_ENV} and no apikey:vercel vault deposit")),
+                FetchError::NoSession(format!(
+                    "no {KEY_ENV} and no apikey:vercel or apikey:vercel-ai-gateway vault deposit"
+                )),
             );
         };
         let result = JsonRequest::get(self.credits_url())
@@ -722,6 +735,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_catalogue_gateway_key_reads_credits_unless_the_existing_key_is_listed() {
+        let id = "apikey:vercel-ai-gateway:fixture";
+        let (base, served) = routes(|_, _| (200, CREDITS.as_bytes().to_vec())).await;
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(id, "apikey")]);
+        let (source, _) = MockSource::serving(&[(id, credential("stored-gateway-key", 4))]);
+        let provider = provider(
+            Some(source),
+            Arc::clone(&loader),
+            &base,
+            &[(KEY_ENV, "env-gateway-key")],
+        );
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider.fetch_handle(&handles[0]).await;
+        assert!(attempt.usage.is_ok());
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        {
+            let requests = served.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].path, "/v1/credits");
+            assert_eq!(
+                requests[0].authorization.as_deref(),
+                Some("Bearer stored-gateway-key")
+            );
+        }
+
+        let second = "apikey:vercel-ai-gateway:second";
+        loader.install_rows_for_test(&[(id, "apikey"), (second, "apikey")]);
+        assert!(loader.refused_deposits(PROVIDER_NAME).is_some());
+        loader.install_rows_for_test(&[
+            (id, "apikey"),
+            (second, "apikey"),
+            ("apikey:vercel", "apikey"),
+        ]);
+        assert_eq!(provider.handles().unwrap(), [vault_handle()]);
+        assert!(loader.refused_deposits(PROVIDER_NAME).is_none());
+        let warning = loader.warning().unwrap();
+        assert!(warning.contains("skipped 2 `apikey:vercel-ai-gateway` deposits"));
+        assert!(!warning.contains(id) && !warning.contains(second));
+    }
+
+    #[tokio::test]
     async fn the_environment_key_reads_the_balance_without_a_vault() {
         let (base, served) = routes(|_, _| (200, CREDITS.as_bytes().to_vec())).await;
         let provider = provider(
@@ -771,6 +827,7 @@ mod tests {
             );
             let attempt = provider.fetch_handle(&vault_handle()).await;
             let error = attempt.usage.unwrap_err();
+            assert!(!error.to_string().contains("private-response"));
             assert_eq!(error.error_class(), class, "HTTP {status}: {error:?}");
             // 429 and 5xx keep the last reading served while they last.
             assert_eq!(

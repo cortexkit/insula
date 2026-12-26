@@ -257,26 +257,14 @@ fn evaluate(
         Ok(SnapshotReadback::Granted(installed)) => installed,
     };
 
-    let cursor_oauth_present = installed
-        .credential_ids
-        .iter()
-        .any(|id| quota_core::vault_handles::handle_id_names_family(id, "oauth:cursor"));
-    // An OpenCode API key is opencodego's only lane when present, so the shared
-    // `cookie:opencode.ai` deposits are not expected to serve opencodego then
-    // (they still serve `opencode`).
-    let opencode_api_key_present = installed
-        .credential_ids
-        .iter()
-        .any(|id| quota_core::vault_handles::handle_id_names_family(id, "apikey:opencode-go"));
-    let ollama_api_key_present = installed
-        .credential_ids
-        .iter()
-        .any(|id| quota_core::vault_handles::handle_id_names_family(id, "apikey:ollama-cloud"));
-    // Sessions of MiMo's old console are ignored beside one of the new console.
-    let mimo_console_present = installed
-        .credential_ids
-        .iter()
-        .any(|id| quota_core::vault_handles::handle_id_names_family(id, "cookie:mimo.mi.com"));
+    let outranked = |family: &str, provider: &str| {
+        quota_core::vault_handles::family_is_outranked(family, provider, |better| {
+            installed
+                .credential_ids
+                .iter()
+                .any(|id| quota_core::vault_handles::handle_id_names_family(id, better))
+        })
+    };
     let mimo_api_providers: Vec<_> = installed
         .credential_ids
         .iter()
@@ -293,9 +281,10 @@ fn evaluate(
     let mut identityless_families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     // Families of which the module accepts several deposits: it learns whose each
     // one is, or publishes no row for them.
-    for (prefix, _) in families {
+    for (prefix, provider) in families {
         if (prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
             && !is_enrichment(prefix)
+            && !outranked(prefix, provider)
             && !matches!(
                 *prefix,
                 "cookie:platform.claude.com" | "apikey:openai-session" | "cookie:xiaomimimo.com"
@@ -353,34 +342,11 @@ fn evaluate(
         routed += providers.len();
         for provider in providers {
             routed_providers.insert(provider);
-            let precedence_suppressed = (cursor_oauth_present
-                && quota_core::vault_handles::handle_id_names_family(
-                    credential_id,
-                    "cookie:cursor.com",
-                ))
-                || (opencode_api_key_present
-                    && provider == "opencodego"
-                    && quota_core::vault_handles::handle_id_names_family(
-                        credential_id,
-                        "cookie:opencode.ai",
-                    ))
-                || (ollama_api_key_present
-                    && provider == "ollama"
-                    && quota_core::vault_handles::handle_id_names_family(
-                        credential_id,
-                        "cookie:ollama.com",
-                    ))
-                || (!mimo_api_providers.is_empty()
-                    && provider == "mimo"
-                    && quota_core::vault_handles::handle_id_names_family(
-                        credential_id,
-                        "cookie:mimo.mi.com",
-                    ))
-                || ((mimo_console_present || !mimo_api_providers.is_empty())
-                    && quota_core::vault_handles::handle_id_names_family(
-                        credential_id,
-                        "cookie:xiaomimimo.com",
-                    ));
+            let precedence_suppressed = families.iter().any(|(family, reader)| {
+                *reader == provider
+                    && quota_core::vault_handles::handle_id_names_family(credential_id, family)
+                    && outranked(family, reader)
+            });
             if !dual_lane.iter().any(|(name, _)| *name == provider)
                 && !precedence_suppressed
                 && !refused_ids.contains(credential_id.as_str())
@@ -1238,6 +1204,25 @@ mod tests {
             ENUMERATED_UNSUPPORTED,
         );
         assert_eq!(dark_budget.exit_code, 1, "{dark_budget:?}");
+    }
+
+    #[test]
+    fn the_catalogue_vercel_key_is_expected_unless_the_existing_key_is_listed() {
+        let alias = "apikey:vercel-ai-gateway:fixture";
+        for ids in [
+            vec![alias],
+            vec![alias, "apikey:vercel-ai-gateway:second", "apikey:vercel"],
+        ] {
+            let report = evaluate(
+                granted(&ids),
+                usage(vec![healthy("vercel", "vault")]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            );
+            assert_eq!(report.exit_code, 0, "{report:?}");
+            assert_eq!(report.counts.unwrap().expected, 1);
+        }
     }
 
     #[test]

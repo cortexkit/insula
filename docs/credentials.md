@@ -75,7 +75,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:minimax-coding-plan` | `minimax` |
 | `apikey:muse` | `muse` |
 | `cookie:dev.meta.ai` | `muse` (idle-window enrichment only; `llama_dev_sess`) |
-| `apikey:vercel` | `vercel` (the AI Gateway key) |
+| `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |
 | `apikey:vercel-budget` | `vercel-budget` (an access token and team id) |
 | `apikey:soniox` | `soniox` (an organization API key) |
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
@@ -297,7 +297,9 @@ or file below.
 The Vercel personal budget needs an access token and the team whose budget it
 reads, so its deposit under `apikey:vercel-budget` is a JSON object,
 `{"token": "<access token>", "team_id": "<team id or slug>"}`. The AI Gateway
-key for the team's credit balance is a separate deposit under `apikey:vercel`.
+key for the team's credit balance is a separate deposit. `ck auth login` stores
+it as `apikey:vercel-ai-gateway`. If the older `apikey:vercel` family is also
+listed, that one is read instead, even if the vault can't serve it.
 They are separate families, never one id with an account suffix: each
 credential is sent only to its own host.
 

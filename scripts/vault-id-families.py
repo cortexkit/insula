@@ -226,6 +226,11 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:sakana", "apikey:sakana:fixture", "apikey:sakana-other", "cookie:console.sakana.ai")]
     [['sakana'], ['sakana'], [], []]
+
+    Vercel Gateway keys and personal budget tokens have separate readers:
+
+    >>> [claims(cid, fams) for cid in ("apikey:vercel", "apikey:vercel-ai-gateway:fixture", "apikey:vercel-budget")]
+    [['vercel'], ['vercel'], ['vercel-budget']]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

@@ -2270,8 +2270,10 @@ provider, the identity-less one would collapse both into one unlabelled entry
 ([9.1](#an-absent-account-is-never-a-statement-that-the-account-is-gone)).
 Each entry fails, goes stale and recovers on its own.
 
-**`vercel`**, from the AI Gateway key (`apikey:vercel` or
-`AI_GATEWAY_API_KEY`), sent only to `ai-gateway.vercel.sh`:
+**`vercel`**, from the AI Gateway key, sent only to `ai-gateway.vercel.sh`.
+The vault reads `apikey:vercel` before `apikey:vercel-ai-gateway`; it reads
+`AI_GATEWAY_API_KEY` only when neither family is listed. An unreadable or
+rejected preferred key does not switch the reading to another key:
 
 ```json
 "usage": {},

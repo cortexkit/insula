@@ -4,7 +4,7 @@
 //! scoped-list call and installs its result here before asking any provider for
 //! handles. Reads never perform I/O and never clear the retained snapshot.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // team id for the personal budget: the two credentials go to different
     // hosts and are read by different providers.
     ("apikey:vercel", "vercel"),
+    ("apikey:vercel-ai-gateway", "vercel"),
     ("apikey:vercel-budget", "vercel-budget"),
     // A Soniox organization API key. Project keys cannot read organization
     // billing, so a project key deposited here reads as credential_rejected.
@@ -123,6 +124,7 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// families named last. A deposit that is listed but can't be used still counts:
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    ("apikey:vercel-ai-gateway", "vercel", &["apikey:vercel"]),
     ("cookie:cursor.com", "cursor", &["oauth:cursor"]),
     (
         SILICONFLOW_CN_COOKIE,
@@ -137,6 +139,17 @@ const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
     (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", MIMO_TOKEN_PLANS),
     (MIMO_RETIRED_CONSOLE_COOKIE, "mimo", &[MIMO_CONSOLE_COOKIE]),
 ];
+
+/// Whether a different family takes precedence for this reader. The listing,
+/// not the ability to fetch a key, decides which family owns the lane.
+pub fn family_is_outranked(family: &str, provider: &str, present: impl Fn(&str) -> bool) -> bool {
+    OUTRANKED_FAMILIES
+        .iter()
+        .filter(|(lower, reader, _)| *lower == family && *reader == provider)
+        .flat_map(|(_, _, better)| *better)
+        .copied()
+        .any(present)
+}
 
 /// Several deposits of one family whose owners can't be told apart. None of
 /// them is read, which is not the same as none being stored.
@@ -298,6 +311,7 @@ struct ProviderHandleSnapshot {
     /// The providers whose own lane is refused. A family that a provider ignores
     /// because of a better one isn't among them.
     refused: HashMap<ProviderKind, RefusedDeposits>,
+    outranked: BTreeMap<(&'static str, &'static str), usize>,
 }
 
 impl ProviderHandleSnapshot {
@@ -526,6 +540,15 @@ impl VaultHandleLoader {
             .map(|row| row.credential_id.clone())
             .collect();
         let (mapped, mapping_warning) = map_handles(&snapshot.rows);
+        for (&(family, provider), &count) in &mapped.outranked {
+            if state.mapped.outranked.get(&(family, provider)) != Some(&count) {
+                eprintln!(
+                    "{} {}",
+                    crate::LOG_TAG,
+                    skipped_family(family, provider, count)
+                );
+            }
+        }
         state.warning = if snapshot.rows.is_empty() {
             Some("scoped grant is empty".to_string())
         } else {
@@ -1006,9 +1029,16 @@ pub fn handle_id_names_family(id: &str, prefix: &str) -> bool {
 }
 
 fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<String>) {
+    let outranked = |family: &str, provider: &str| {
+        family_is_outranked(family, provider, |better| {
+            rows.iter()
+                .any(|row| handle_id_names_family(&row.credential_id, better))
+        })
+    };
     let mut refused_families: Vec<(&'static str, Vec<&str>)> = CREDENTIAL_FAMILIES
         .iter()
         .filter(|(prefix, _)| prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
+        .filter(|(prefix, provider)| !outranked(prefix, provider))
         // Console sessions resolve an organization UUID before publishing. Other
         // cookie/key lanes cannot distinguish two deposits from the same owner.
         .filter(|(prefix, _)| *prefix != "cookie:platform.claude.com")
@@ -1046,17 +1076,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
-    let outranked = |family: &str, provider: &str| {
-        OUTRANKED_FAMILIES
-            .iter()
-            .filter(|(lower, reader, _)| *lower == family && *reader == provider)
-            .flat_map(|(_, _, better)| *better)
-            .any(|better| {
-                rows.iter()
-                    .any(|row| handle_id_names_family(&row.credential_id, better))
-            })
-    };
-
     let mut mapped = ProviderHandleSnapshot::default();
     for (family, provider) in CREDENTIAL_FAMILIES {
         let refused = refused_families.iter().find(|(name, _)| name == family);
@@ -1074,7 +1093,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     refused_families.dedup_by(|later, earlier| later.1 == earlier.1);
 
     let mut unsupported = Vec::new();
-    let mut ignored_cursor_cookie = Vec::new();
     for row in rows {
         // Enrichment deposits are read from the snapshot by the matching usage
         // lane. Enumerating one would collapse labelled Claude usage into an
@@ -1084,9 +1102,6 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
             .iter()
             .any(|(family, _)| handle_id_names_family(&row.credential_id, family))
         {
-            continue;
-        }
-        if refused_ids.contains(row.credential_id.as_str()) {
             continue;
         }
         let readers: Vec<_> = CREDENTIAL_FAMILIES
@@ -1099,9 +1114,12 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
         }
         for (family, provider) in readers {
             if outranked(family, provider) {
-                if *provider == "cursor" {
-                    ignored_cursor_cookie.push(row.credential_id.clone());
+                if family.starts_with("apikey:") || *provider == "cursor" {
+                    *mapped.outranked.entry((family, provider)).or_default() += 1;
                 }
+                continue;
+            }
+            if refused_ids.contains(row.credential_id.as_str()) {
                 continue;
             }
             if let Some(kind) = provider_kind(provider) {
@@ -1121,12 +1139,8 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
             ids.join(",")
         ));
     }
-    if !ignored_cursor_cookie.is_empty() {
-        ignored_cursor_cookie.sort();
-        warnings.push(format!(
-            "ignored cursor cookie deposits because oauth:cursor is present [{}]",
-            ignored_cursor_cookie.join(",")
-        ));
+    for (&(family, provider), &count) in &mapped.outranked {
+        warnings.push(skipped_family(family, provider, count));
     }
     if !unsupported.is_empty() {
         unsupported.sort();
@@ -1137,6 +1151,15 @@ fn map_handles(rows: &[ScopedRowState]) -> (ProviderHandleSnapshot, Option<Strin
     }
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     (mapped, warning)
+}
+
+fn skipped_family(family: &str, provider: &str, count: usize) -> String {
+    if provider == "cursor" {
+        return format!(
+            "ignored cursor cookie deposits (`{family}`, {count}) because oauth:cursor is present"
+        );
+    }
+    format!("{provider}: skipped {count} `{family}` deposits because a preferred family is present")
 }
 
 #[cfg(test)]
