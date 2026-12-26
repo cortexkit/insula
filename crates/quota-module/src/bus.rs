@@ -194,7 +194,9 @@ impl QuotaSamples {
             ("epoch".into(), self.epoch.clone()),
             ("seq".into(), seq.to_string()),
         ]);
-        if let Some(account) = &key.1 {
+        // The bus delivers headers to every subscriber, so an account id that is
+        // an email address stays in the body, which a reader has to fetch.
+        if let Some(account) = key.1.as_ref().filter(|account| !account.contains('@')) {
             headers.insert("account".into(), account.clone());
         }
         if let Some(person) = &key.2 {
@@ -708,6 +710,69 @@ mod tests {
         let encoded = serde_json::to_string(&s.body).unwrap();
         assert!(!encoded.contains("private@example.com"));
         assert!(!s.headers.values().any(|v| v.contains("private")));
+    }
+
+    /// The body is the row of `usage.get` without `accountInfo`. An account that
+    /// is an email address is named there and to local watches, never in the
+    /// headers.
+    #[tokio::test]
+    async fn a_sample_has_exactly_the_agreed_body_and_headers() {
+        let row = |account: &str| {
+            json!({
+                "provider":"antigravity", "apiProvider":"google", "account":account,
+                "personId":"person-1", "credentialRef":"antigravity:google:label",
+                "source":"vault", "fetchedAt":"2026-01-01T00:00:00Z",
+                "stale":{"since":"2026-01-01T00:05:00Z","class":"upstream_failed"},
+                "usage":{"primary":{"usedPercent":25.0}},
+                "spend":[{"id":"credits","label":"Credits","funding":"purchased","basis":"reported"}],
+                "savedResets":{"availableCount":1,"credits":[]},
+                "errorClass":"upstream_failed", "error":"synthetic failure",
+            })
+        };
+        for (account, named_in_headers) in [("account-1", true), ("person@example.com", false)] {
+            let mut served = row(account);
+            served["accountInfo"] = json!({"email":"private@example.com","orgName":"private org"});
+            let samples = QuotaSamples::new("epoch".into());
+            let watch = subc_protocol::Frame::build(
+                subc_protocol::FrameType::Request,
+                subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+                5,
+                7,
+                91,
+                Vec::new(),
+            )
+            .unwrap();
+            samples.watches.subscribe(&watch).unwrap();
+            samples.watches.try_next().unwrap();
+            samples
+                .observe(taken(vec![serde_json::from_value(served).unwrap()]))
+                .await;
+
+            let sample = samples.pop().unwrap();
+            let mut body = row(account);
+            body["epoch"] = json!("epoch");
+            body["seq"] = json!(1);
+            assert_eq!(sample.body, body);
+            let mut headers = vec![
+                ("kind", "quota_sampled"),
+                ("provider", "antigravity"),
+                ("person", "person-1"),
+                ("epoch", "epoch"),
+                ("seq", "1"),
+            ];
+            if named_in_headers {
+                headers.push(("account", account));
+            }
+            let headers: Headers = headers
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            assert_eq!(sample.headers, headers);
+
+            let notice = samples.watches.try_next().unwrap();
+            let notice: Value = serde_json::from_slice(&notice.body).unwrap();
+            assert_eq!(notice["account"], account);
+        }
     }
 
     /// Two seats of one workspace are two samples, each carrying a `person`
