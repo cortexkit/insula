@@ -209,8 +209,10 @@ with `ADMISSION=2` (sheddable):
 ```
 
 Notice 1 is queued immediately, with no `provider` or `account`: read
-`usage.get` now. Later notices name one changed or removed `(provider, account)`
-entry. They omit `account` when the entry has none, and add `personId` only for
+`usage.get` now. Later notices name a changed or removed `(provider, account)`
+entry, or just a provider that gained or lost completeness or whose automatic
+saved-reset policy (`savedResetUse`) changed.
+They omit `account` when the entry has none, and add `personId` only for
 one seat of a Codex workspace split per person (section 8.5). They carry no quota data or
 account metadata. An unchanged turn emits nothing, and account metadata alone
 does not trigger a notice. Removals do not enqueue a `quota_sampled` body
@@ -353,7 +355,9 @@ automatic rules, **not** the account bound or journal. Its reservation still
 counts toward the automatic rules. The chosen credential lane is re-resolved and its current Codex
 identity checked before spending, so a rotated credential cannot spend for a stale
 row. Vault-backed Codex requests use OpenAI's default endpoint; the Codex CLI's
-`chatgpt_base_url` applies only to its local login. After a provider attempt, all
+`chatgpt_base_url` applies only to its local login. An absent `config.toml` uses
+the default endpoint. An unreadable one stops both polling and redemption for the
+local login before any request is sent. After a provider attempt, all
 lanes for that account are made due for refresh;
 the normal refresher publishes the new row and `usage.watch` invalidation. The
 operation reply does not wait for that refreshed reading.
@@ -409,6 +413,7 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
 | `provider_refused` | the provider refused the redemption, for ChatGPT with any 4xx status including 429, or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
 | `provider_unavailable` | timeout, transport failure, 5xx, for Claude 429, or unavailable journal/credential/organization; also while the account can't be read, while it isn't known yet whose every sign-in of the provider is (after insula has started, or while the vault doesn't answer), when the sign-in that was asked was just replaced and another one has the account, or when a request without `person_id` was first sent for one person of a workspace that is one row now. Retry the same id |
+| `local_source_unavailable` | The selected local Codex login's `config.toml` could not be read. No request was sent. After restoring access, retry the same id |
 
 An unsuccessful provider attempt leaves the record pending rather than guessing
 whether a credit was spent. For example:
@@ -446,8 +451,10 @@ its parameters are read. It isn't offered to phones or apps.
 
 Unknown members are ignored. A malformed request gets `invalid_request`.
 
-insula polls each account whose own poll is older than 60 seconds, waits 15 seconds
-at most, and decides by
+insula polls each account whose own poll is older than 60 seconds or used a
+credential version older than the one the vault now lists. It waits 15 seconds
+at most. A failed vault listing or unreadable local source leaves the account set or reading
+unknown for this decision. Insula decides by
 [its own rule](#saved-resets-one-rule-for-chatgpt-and-claude). The answer comes
 within 45 seconds:
 
@@ -470,7 +477,7 @@ doesn't allow that.
 | `no_fitting_reset` | no listed account has a saved reset that brings back all its used-up limits |
 | `recently_used` | one was used less than 10 minutes ago for this provider, or 30 minutes for this account; `retry_after_ms` says how long to wait |
 | `declined` | the provider didn't accept it; nothing was used |
-| `in_doubt` | the provider's answer didn't arrive; insula repeats the same request itself |
+| `in_doubt` | the question didn't finish in time, so don't assume no reset was used; if a send may have reached the provider, insula records its answer or repeats the same request |
 | `failed` | something else; nothing was sent |
 
 Treat an unknown `reason` like `failed`, and an unknown `outcome` like `none`. A lost
@@ -514,6 +521,11 @@ Unix-millisecond value time, not delivery time. `headers` is an optional lowerca
 string map; `frame` is an optional JSON object. Rows are decoded independently and
 capped at 16 KiB when serialized. Bad rows do not refuse siblings.
 
+After the identity behind a credential id changes, a reply without `account`
+is ignored for 15 minutes. A reply whose value time is at or before the change
+is still ignored after those 15 minutes. For a ChatGPT workspace with several
+people, the same rule applies even with `account`, which names only the workspace.
+
 Claustrum must supply `vouched: {"principal":"enrolled:synthetic",
 "credentialId":"chatgpt:openai:synthetic"}`. The vouched credential must equal
 the row's key. No other writer may carry `vouched`. The vouched principal is
@@ -528,7 +540,7 @@ Reply: `{"result":{"accepted":1,"ignored":[]}}`. Ignored rows carry `reason` and
 | `invalid_observation` | malformed row, timestamp, frame, missing key, or row over 16 KiB |
 | `unsupported_provider` | no parser; only `claude` and `codex` are supported |
 | `unknown_credential` | no matching vault slot for this provider/key |
-| `account_mismatch` | supplied account differs from the slot's resolved account |
+| `account_mismatch` | supplied account differs from the slot's resolved account, or the reply cannot distinguish identities after a replacement |
 | `no_poll_reading_yet` | no successful usable poll with resolved identity |
 | `future_reading` | value time is more than 60 seconds ahead of insula's clock |
 | `older_than_held` | value time is older than or equal to the held reading |
@@ -752,6 +764,8 @@ that are still recent enough. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
 Sidebar versions other than v2 (including v1) need a plugin update.
+Only enabled accounts can keep the sidebar roster current. Quota observations
+more than five minutes ahead of insula's clock do not count for that decision.
 Changing `CACHED_QUOTA_MAX_AGE` is a contract change: consumers
 (astrocyte's `window_sample` insert) rely on over-age readings being withheld.
 
@@ -1699,7 +1713,8 @@ insula names the reset that it uses (`credit_id`, `grant_id`). The only exceptio
 a [press for a ChatGPT reset](#usageuse_saved_reset-explicit-phone-redemption) while
 the account's list can't be read. After a use it
 reads the account again at once. The person gets a notice from the module that keeps
-notices, never with an email address.
+notices, never with an email address. On orderly shutdown, insula logs the provider
+for each notice whose delivery was not confirmed, without naming the account.
 
 The log has one line per new use, with what it was decided on, because the poll
 afterwards replaces that reading: the reset's kind and end, the windows with their
@@ -3361,7 +3376,9 @@ A successful enumeration that finds no credentials names the provider with no
 entries; that is the only way a provider is cleared outright.
 
 A provider **not** named is **unknown, never empty**. Its entries are as usable
-as any other. A cold start names nobody.
+as any other. A cold start names nobody. A provider that can read from the vault
+cannot claim completeness until the vault answers a listing with permission to
+enumerate credentials. Local readings may still be shown.
 
 - **The survivor set is every labelled entry, including degraded ones.**
   Usability decides which windows you store, never which accounts you keep.
@@ -3405,6 +3422,10 @@ is kept and completeness is computed against it. `vaultEnumerationFailure` is
 then non-null and `retainedVaultSnapshotAgeSecs` gives the retained listing's
 age. A consumer that prunes accounts can read both to judge how current the
 claim is.
+
+Each reply uses one vault listing for identities and display names. If that
+listing is newer than the slot inventory, vault-backed providers do not claim
+completeness until that inventory has been reconciled.
 
 #### `savedResetUse` says when saved resets are used
 

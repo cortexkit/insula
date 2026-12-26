@@ -3,7 +3,7 @@
 //! paused; the journal's times are moved back instead of waiting.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use serde_json::{json, Value};
 
@@ -51,6 +51,7 @@ struct Stand {
     /// Held while polls stay unanswered.
     polls: tokio::sync::Mutex<()>,
     poll_count: AtomicUsize,
+    record_version: AtomicU64,
     /// Runs once, after the decision and before the journal is reached.
     before_sending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -84,7 +85,8 @@ impl UsageProvider for Shared {
             .unwrap()
             .1
             .clone();
-        let observed = Some(AccountObservation::new(Some(id.to_owned()), None));
+        let version = self.0.record_version.load(Ordering::SeqCst);
+        let observed = Some(AccountObservation::new(Some(id.to_owned()), Some(version)));
         if let Some(fails) = account.fails {
             return FetchAttempt::failure(observed, None, fails());
         }
@@ -242,6 +244,7 @@ impl Fixture {
             answers: tokio::sync::Mutex::default(),
             polls: tokio::sync::Mutex::default(),
             poll_count: AtomicUsize::new(0),
+            record_version: AtomicU64::new(1),
             before_sending: Mutex::default(),
         });
         let mut fixture = Self {
@@ -538,6 +541,71 @@ async fn a_question_polls_what_is_older_than_a_minute_at_once_and_waits_15_secon
         .all(|(_, slot)| slot.last_failure_class.is_none()));
 
     assert_eq!(fixture.word().await, "used");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_caller_stops_waiting_even_if_the_decision_has_not_returned() {
+    let (_decision, reply) = watch::channel(None);
+    let start = scheduler_now();
+    let deadline = start + ANSWER_WITHIN;
+    let answer = tokio::time::timeout_at(
+        (deadline + Duration::from_secs(1)).into(),
+        Registry::await_reset_answer(reply, deadline),
+    )
+    .await
+    .expect("a stuck decision must not hold the caller open");
+    assert_eq!(answer, Answer::None(Refusal::new(Reason::InDoubt)));
+    assert!(scheduler_now() < deadline + Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_stops_waits_for_current_vault_evidence_from_every_account() {
+    use crate::credential_source::{CredentialSource, ScopedRowState, ScopedSnapshot};
+    use crate::vault_handles::VaultHandleLoader;
+
+    struct Connected;
+    impl CredentialSource for Connected {}
+
+    let mut fixture = Fixture::new(
+        "claude",
+        "when_work_stops",
+        &[(A, at_limit("claude", "ra")), (B, at_limit("claude", "rb"))],
+    )
+    .await;
+    let loader = Arc::new(VaultHandleLoader::default());
+    let registry = Arc::get_mut(&mut fixture.registry).unwrap();
+    registry.attach_credential_source(Arc::new(Connected));
+    registry.attach_vault_handle_loader(loader.clone());
+    let install = |second_version| {
+        let row = |id: &str, version| ScopedRowState {
+            credential_id: id.into(),
+            credential_type: "oauth".into(),
+            record_version: version,
+            state: "active".into(),
+            account_id: Some(id.into()),
+            person_id: None,
+        };
+        loader.install_snapshot(
+            ScopedSnapshot {
+                grants: 1,
+                rows: vec![row(A, 1), row(B, second_version)],
+            },
+            scheduler_now(),
+        );
+        lock(&fixture.registry.store).vault_listing_generation = loader.listing_generation();
+    };
+    install(1);
+    loader.retain_after_failure("locked");
+    assert_eq!(word(&fixture.ask(&[A]).await), "reading_unknown");
+    assert!(fixture.sent().is_empty());
+
+    lock(&fixture.stand.accounts)[1].1 = with_room();
+    fixture.stand.record_version.store(2, Ordering::SeqCst);
+    install(2);
+    let before = fixture.stand.poll_count.load(Ordering::SeqCst);
+    assert_eq!(word(&fixture.ask(&[A]).await), "account_has_room");
+    assert_eq!(fixture.stand.poll_count.load(Ordering::SeqCst), before + 1);
+    assert!(fixture.sent().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1064,9 +1132,14 @@ async fn nothing_is_sent_when_the_computer_slept_after_the_decision() {
         why: Why::WorkWouldStop,
     };
     let needs = SavedResetUse::WhenWorkStops;
-    let late = fixture
-        .registry
-        .send("codex", &seats[0], what, needs, false, decided);
+    let late = fixture.registry.send(
+        "codex",
+        &seats[0],
+        what,
+        needs,
+        SendConditions::default(),
+        decided,
+    );
     assert_eq!(late.await, OrderResult::NotPermitted);
     assert!(fixture.sent().is_empty());
 }

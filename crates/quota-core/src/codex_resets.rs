@@ -742,6 +742,7 @@ pub enum SavedResetError {
     RecentlyReset(DateTime<Utc>),
     ProviderRefused(String),
     ProviderUnavailable(String),
+    LocalSourceUnavailable,
     /// The request named something this provider cannot spend, such as a
     /// missing or unknown saved-reset kind.
     InvalidRequest(String),

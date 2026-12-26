@@ -140,6 +140,7 @@ use refresh::{
     ProviderSlot, SlotStatus, FETCH_BLACKOUT_HORIZON, STALL_HORIZON,
 };
 use store::{AuthoritativeHandles, SlotKey, SlotStore};
+use vault_handles::VaultHandleLoader;
 
 /// Use the timer's monotonic clock for slot scheduling and age comparisons.
 /// Outside a paused test runtime, Tokio uses the ordinary std clock.
@@ -1183,11 +1184,11 @@ impl Registry {
     /// Accounts the vault holds for `provider`, normalised, for the providers
     /// whose failing non-vault lanes must not speak for a vault account. Empty
     /// for every other provider, and when no vault is wired.
-    fn vault_held_accounts(&self, provider: &str) -> HashSet<String> {
+    fn vault_held_accounts(loader: Option<&VaultHandleLoader>, provider: &str) -> HashSet<String> {
         if provider != codex::PROVIDER_NAME {
             return HashSet::new();
         }
-        let Some(loader) = self.vault_handle_loader.as_ref() else {
+        let Some(loader) = loader else {
             return HashSet::new();
         };
         loader
@@ -1218,13 +1219,19 @@ impl Registry {
     /// for every other slot (other providers, the local lane, a merged
     /// workspace).
     fn codex_seat_person(&self, key: &SlotKey, account: &str) -> Option<String> {
+        Self::codex_seat_person_in(self.vault_handle_loader.as_deref(), key, account)
+    }
+
+    fn codex_seat_person_in(
+        loader: Option<&VaultHandleLoader>,
+        key: &SlotKey,
+        account: &str,
+    ) -> Option<String> {
         if key.provider != codex::PROVIDER_NAME {
             return None;
         }
         let credential_id = key.handle.vault_credential_id()?;
-        self.vault_handle_loader
-            .as_ref()?
-            .codex_seat_person(credential_id, account)
+        loader?.codex_seat_person(credential_id, account)
     }
 
     /// The name under which `provider`'s account goes out.
@@ -1236,8 +1243,16 @@ impl Registry {
     /// not when a lane is read: the lanes are read at different times, and a name
     /// from before a change of the listing would show the account twice.
     fn published_account(&self, provider: &str, account: &str) -> String {
+        Self::published_account_in(self.vault_handle_loader.as_deref(), provider, account)
+    }
+
+    fn published_account_in(
+        loader: Option<&VaultHandleLoader>,
+        provider: &str,
+        account: &str,
+    ) -> String {
         if provider == antigravity::PROVIDER_NAME {
-            let listed = self.vault_handle_loader.as_ref().and_then(|loader| {
+            let listed = loader.and_then(|loader| {
                 loader.listed_account(provider, |listed| {
                     antigravity::account_key(listed).as_deref() == Some(account)
                 })
@@ -1491,15 +1506,26 @@ impl Registry {
     /// than no claim at all: it authorises a consumer to delete accounts the
     /// array does not support.
     pub async fn usage_snapshot(&self, provider_filter: Option<&str>) -> UsageSnapshot {
-        let (mut snapshot, enumerated_ok, refused_deposits, number) = {
+        let (mut snapshot, enumerated_ok, refused_deposits, vault, number) = {
             let store = self
                 .store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let vault = self
+                .vault_handle_loader
+                .as_ref()
+                .map(|loader| loader.capture_listing());
+            let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
+                listing.handle_state() != vault_handles::VaultHandleState::Answered
+                    || listing.listing_generation() != store.vault_listing_generation
+            });
             let enumerated_ok: Vec<bool> = self
                 .providers
                 .iter()
-                .map(|provider| store.enumeration_succeeded(provider.name.as_str()))
+                .map(|provider| {
+                    store.enumeration_succeeded(&provider.name)
+                        && !(vault_unconfirmed && vault_handles::reads_from_vault(&provider.name))
+                })
                 .collect();
             // Under the lock, so the numbers follow the states they were taken of.
             let number = self
@@ -1510,9 +1536,11 @@ impl Registry {
                 store.snapshot(),
                 enumerated_ok,
                 store.refused_deposits().clone(),
+                vault,
                 number,
             )
         };
+        let vault = vault.as_ref();
         // The published figure is OpenAI's own unless `codex.auto_use_resets` is
         // on and `codex.saved_resets` is absent. Checked here too, because a poll
         // from before a change of the settings may still carry the relaxation.
@@ -1613,7 +1641,7 @@ impl Registry {
             // window. Only codex is filtered: it is the provider this was
             // observed on, and whose account ids are normalised identically on
             // both sides of the comparison.
-            let vault_accounts = self.vault_held_accounts(name);
+            let vault_accounts = Self::vault_held_accounts(vault, name);
             let mut suppressed_accounts: Vec<&str> = Vec::new();
             let mut skipped_a_slot = false;
             let slots: Vec<_> = slots
@@ -1637,9 +1665,13 @@ impl Registry {
                     // reading of an allowance a seat already publishes. So it
                     // never speaks for such a workspace, serving or not.
                     if !key.handle.is_vault()
-                        && slot
-                            .account_id()
-                            .is_some_and(|account| self.codex_people_known(name, account))
+                        && slot.account_id().is_some_and(|account| {
+                            name == codex::PROVIDER_NAME
+                                && vault.is_some_and(|listing| {
+                                    listing.codex_workspace_people(account)
+                                        != vault_handles::CodexWorkspacePeople::NotKnown
+                                })
+                        })
                     {
                         suppressed_accounts.extend(slot.account_id());
                         return false;
@@ -1650,7 +1682,8 @@ impl Registry {
                         && slot.entry.as_ref().is_some_and(|entry| {
                             entry.usage.is_some()
                                 && slot.account_id().is_some_and(|account| {
-                                    entry.person_id != self.codex_seat_person(key, account)
+                                    entry.person_id
+                                        != Self::codex_seat_person_in(vault, key, account)
                                 })
                         })
                     {
@@ -1839,7 +1872,7 @@ impl Registry {
                 let person = if entry.usage.is_some() {
                     entry.person_id.clone()
                 } else {
-                    self.codex_seat_person(key, account_id)
+                    Self::codex_seat_person_in(vault, key, account_id)
                 };
                 let seat = (account_id.to_string(), person);
                 contenders
@@ -1909,7 +1942,7 @@ impl Registry {
                         fill_subscription_dates(&mut entry, lanes);
                     }
                     let (account_id, person_id) = seat;
-                    entry.account = Some(self.published_account(name, &account_id));
+                    entry.account = Some(Self::published_account_in(vault, name, &account_id));
                     entry.person_id = person_id;
                     entry.api_provider = api_provider_for_slot(key);
                     entry.credential_ref = credential_ref(key);
@@ -2068,14 +2101,13 @@ impl Registry {
             self.credential_source.as_ref(),
             self.vault_handle_loader.as_ref(),
         ) {
-            if slept {
-                // A connection to the vault can die in a sleep without a sign. One
-                // question finds that out and replaces it. Otherwise the first eight
-                // accounts would wait on it together, and none of them could be
-                // read. The answer isn't needed: the watch below reads the list.
-                let _ = source.list_scoped().await;
-            }
-            match source.refresh_scoped().await {
+            let listing = if slept {
+                // List credentials after waking even if the vault sent no watch notice.
+                Some(source.list_scoped().await)
+            } else {
+                source.refresh_scoped().await
+            };
+            match listing {
                 Some(Ok(snapshot)) => {
                     let installed = loader.install_snapshot(snapshot, turn_start);
                     authoritative_vault_install = installed.authoritative;
@@ -2104,6 +2136,10 @@ impl Registry {
             }
         }
 
+        let listing = self
+            .vault_handle_loader
+            .as_ref()
+            .map(|loader| loader.capture_listing());
         // Each provider either enumerated its full set (`Ok`) or failed, possibly
         // still naming handles it knows exist (`Err` with `known`).
         let mut partial: Vec<(&str, Vec<CredentialHandle>)> = Vec::new();
@@ -2153,10 +2189,7 @@ impl Registry {
                         .map(|handles| (provider.name.as_str(), handles))
                 },
             ));
-        let vault_listing = self
-            .vault_handle_loader
-            .as_ref()
-            .and_then(|loader| loader.snapshot());
+        let vault_listing = listing.as_ref().and_then(VaultHandleLoader::snapshot);
         let listed_rows: HashMap<_, _> = vault_listing
             .iter()
             .flat_map(|listing| &listing.rows)
@@ -2168,6 +2201,37 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             store.reconcile_batch(&authoritative, turn_start);
+            store.vault_listing_generation = listing
+                .as_ref()
+                .map_or(0, VaultHandleLoader::listing_generation);
+            if let Some(listing) = listing.as_ref() {
+                let listed_at = moment::Moment::now();
+                for (provider, handles) in [
+                    ("codex", listing.codex_handles()),
+                    ("claude", listing.anthropic_handles()),
+                ] {
+                    for handle in handles.into_iter().flatten() {
+                        let Some(id) = handle.vault_credential_id() else {
+                            continue;
+                        };
+                        let Some(row) = listed_rows.get(id) else {
+                            continue;
+                        };
+                        if let Some(account) = listed_account_id(provider, row) {
+                            store
+                                .reply_identities
+                                .entry(id.to_owned())
+                                .or_default()
+                                .note(
+                                    account,
+                                    row.person_id.clone().filter(|_| provider == "codex"),
+                                    Some(row.record_version),
+                                    listed_at,
+                                );
+                        }
+                    }
+                }
+            }
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
             }
@@ -2639,7 +2703,29 @@ impl Registry {
                 store.record_not_comparable(reason)
             }
         }
-        store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next);
+        let reply_identity = if matches!(key.provider.as_str(), "claude" | "codex") {
+            key.handle
+                .vault_credential_id()
+                .zip(next.observation.clone())
+        } else {
+            None
+        };
+        if store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next) {
+            if let Some((id, observed)) = reply_identity {
+                if let Some(account) = observed.account_id {
+                    store
+                        .reply_identities
+                        .entry(id.to_owned())
+                        .or_default()
+                        .note(
+                            account,
+                            observed.person_id,
+                            observed.record_version,
+                            moment::Moment::now(),
+                        );
+                }
+            }
+        }
     }
 
     fn report_slot_failure(

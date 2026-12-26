@@ -118,21 +118,50 @@ pub fn spawn(
     registry: Arc<Registry>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let mut uses = registry.automatic_saved_reset_uses();
+    let uses = registry.automatic_saved_reset_uses();
     tokio::spawn(async move {
         // Its connection is opened with the first notice.
         let route = PostRoute::new(NOTICES_MODULE_ID, connection_file, claims);
-        let all = async {
-            while let Some(used) = uses.recv().await {
-                let one_of_several = registry.has_several_accounts(&used.provider);
-                deliver(&route, &used, one_of_several).await;
-            }
+        post_pending_notices(
+            &route,
+            uses,
+            cancel,
+            |provider| registry.has_several_accounts(provider),
+            |provider| eprintln!("{LOG_TAG} delivery of a {provider} saved reset notice was not confirmed before shutdown"),
+        )
+        .await;
+    })
+}
+
+async fn post_pending_notices(
+    route: &impl Post,
+    mut uses: tokio::sync::mpsc::UnboundedReceiver<AutomaticUse>,
+    cancel: CancellationToken,
+    one_of_several: impl Fn(&str) -> bool,
+    mut abandoned: impl FnMut(&str),
+) {
+    let in_flight = loop {
+        let used = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break None,
+            used = uses.recv() => match used {
+                Some(used) => used,
+                None => return,
+            },
         };
         tokio::select! {
-            _ = cancel.cancelled() => {}
-            _ = all => {}
+            biased;
+            _ = deliver(route, &used, one_of_several(&used.provider)) => {}
+            _ = cancel.cancelled() => break Some(used),
         }
-    })
+    };
+    uses.close();
+    if let Some(used) = in_flight {
+        abandoned(&used.provider);
+    }
+    while let Ok(used) = uses.try_recv() {
+        abandoned(&used.provider);
+    }
 }
 
 #[cfg(test)]
@@ -286,5 +315,48 @@ mod tests {
         let (count, took) = tries(vec![]).await;
         assert!(count > 2);
         assert_eq!(took, TRY_FOR);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_the_in_flight_and_queued_notices_by_provider() {
+        struct Interrupted(CancellationToken);
+
+        impl Post for Interrupted {
+            async fn post(&self, _: &Value) -> Result<(), Undelivered> {
+                self.0.cancel();
+                std::future::pending().await
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender
+            .send(used(
+                "claude",
+                Some("oauth:anthropic:first"),
+                Why::BeforeExpiry,
+                None,
+            ))
+            .unwrap();
+        sender
+            .send(used(
+                "codex",
+                Some("chatgpt:openai:second"),
+                Why::WorkWouldStop,
+                None,
+            ))
+            .unwrap();
+        let mut abandoned = Vec::new();
+        post_pending_notices(
+            &Interrupted(cancel.clone()),
+            receiver,
+            cancel,
+            |_| false,
+            |provider| {
+                abandoned.push(provider.to_owned());
+            },
+        )
+        .await;
+        assert_eq!(abandoned, ["claude", "codex"]);
     }
 }

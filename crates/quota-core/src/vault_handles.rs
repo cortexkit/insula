@@ -386,12 +386,13 @@ impl VaultHandleState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LoaderState {
     phase: VaultHandleState,
     snapshot: Option<ScopedSnapshot>,
     mapped: ProviderHandleSnapshot,
     installed_at: Option<Instant>,
+    listing_generation: u64,
     /// Since when the first answer is awaited.
     awaited_since: Option<Instant>,
     /// The first refusal since the last answer; see [`NOT_GRANTED_GRACE`].
@@ -460,6 +461,26 @@ impl Default for VaultHandleLoader {
 }
 
 impl VaultHandleLoader {
+    /// Freeze both the listed identities and the mapping used to interpret them.
+    pub(crate) fn capture_listing(&self) -> Self {
+        Self {
+            state: Mutex::new(self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+        }
+    }
+
+    pub(crate) fn listing_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .listing_generation
+    }
+
+    pub(crate) fn current_listing_generation(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.snapshot.is_some() && state.enumeration_failure.is_none())
+            .then_some(state.listing_generation)
+    }
+
     /// Declare that a real credential source is wired to this loader, so an
     /// empty mapping must not be read as "no vault credentials" until the vault
     /// has answered once.
@@ -579,6 +600,9 @@ impl VaultHandleLoader {
         } else {
             mapping_warning
         };
+        if state.snapshot.as_ref() != Some(&snapshot) {
+            state.listing_generation += 1;
+        }
         state.snapshot = Some(snapshot);
         state.mapped = mapped;
         state.installed_at = Some(now);
@@ -766,6 +790,18 @@ impl VaultHandleLoader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rows = codex_workspace_rows(&state, account_id);
         workspace_people(&rows)
+    }
+
+    pub(crate) fn codex_has_multiple_people(&self, account_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = codex_workspace_rows(&state, account_id);
+        let mut people = rows
+            .iter()
+            .filter_map(|row| row.person_id.as_deref())
+            .filter(|id| !id.is_empty());
+        people
+            .next()
+            .is_some_and(|first| people.any(|person| person != first))
     }
 
     /// The person the Codex vault credential `credential_id` speaks for, when
@@ -997,6 +1033,12 @@ pub fn cookie_family_for(provider: &str) -> Option<&'static str> {
         .iter()
         .find(|(prefix, name)| *name == provider && prefix.starts_with("cookie:"))
         .map(|(prefix, _)| *prefix)
+}
+
+pub(crate) fn reads_from_vault(provider: &str) -> bool {
+    CREDENTIAL_FAMILIES
+        .iter()
+        .any(|(_, name)| *name == provider)
 }
 
 fn provider_kind(name: &str) -> Option<ProviderKind> {

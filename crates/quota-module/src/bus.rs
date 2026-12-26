@@ -2,7 +2,7 @@
 //! queue and body cache let serving and credential refresh outlive a bus outage.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -15,7 +15,7 @@ use base64::Engine;
 use cortexkit_bus_naming::AccountNames;
 use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
 use cortexkit_bus_trait::{ContentDigest, Headers, Stream};
-use quota_core::UsageSnapshot;
+use quota_core::{saved_resets::SavedResetUse, UsageSnapshot};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -49,6 +49,8 @@ struct Pending {
     queue: VecDeque<Sample>,
     current: BTreeMap<Key, Value>,
     seen: HashMap<Key, Value>,
+    complete: BTreeSet<String>,
+    reset_use: BTreeMap<&'static str, SavedResetUse>,
     seq: HashMap<Key, u64>,
     bodies: VecDeque<Sample>,
 }
@@ -128,6 +130,20 @@ impl QuotaSamples {
             return;
         }
         pending.newest = snapshot.number;
+        let complete: BTreeSet<_> = snapshot.complete_providers.into_iter().collect();
+        let reset_use: BTreeMap<_, _> = snapshot.saved_reset_use.into_iter().flatten().collect();
+        let mut metadata_changes: BTreeSet<_> = pending
+            .complete
+            .symmetric_difference(&complete)
+            .cloned()
+            .collect();
+        for &provider in pending.reset_use.keys().chain(reset_use.keys()) {
+            if pending.reset_use.get(provider) != reset_use.get(provider) {
+                metadata_changes.insert(provider.to_owned());
+            }
+        }
+        pending.complete = complete;
+        pending.reset_use = reset_use;
         let absent = pending
             .queue
             .iter()
@@ -140,6 +156,7 @@ impl QuotaSamples {
         pending.seen.retain(|key, _| {
             let present = current.contains_key(key);
             if !present {
+                metadata_changes.remove(&key.0);
                 self.watches
                     .changed(&key.0, key.1.as_deref(), key.2.as_deref());
             }
@@ -153,10 +170,14 @@ impl QuotaSamples {
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>();
         for (key, entry) in changed {
+            metadata_changes.remove(&key.0);
             self.watches
                 .changed(&key.0, key.1.as_deref(), key.2.as_deref());
             pending.seen.insert(key.clone(), entry.clone());
             self.enqueue(&mut pending, key, entry);
+        }
+        for provider in metadata_changes {
+            self.watches.changed(&provider, None, None);
         }
         drop(pending);
         self.wake.notify_one();
@@ -894,6 +915,60 @@ mod tests {
         let sample = samples.pop().unwrap();
         assert_eq!(sample.key.1.as_deref(), Some("removed"));
         assert_eq!(sample.body["seq"], 2);
+    }
+
+    #[tokio::test]
+    async fn watches_see_completeness_and_reset_policy_changes_without_new_samples() {
+        let samples = QuotaSamples::new("epoch".into());
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+            5,
+            7,
+            91,
+            br#"{"method":"usage.watch"}"#.to_vec(),
+        )
+        .unwrap();
+        let mut snapshot = UsageSnapshot {
+            number: 1,
+            saved_reset_use: Some([
+                ("claude", SavedResetUse::ByHand),
+                ("codex", SavedResetUse::ByHand),
+            ]),
+            ..UsageSnapshot::default()
+        };
+        samples.observe(snapshot.clone()).await;
+        samples.watches.subscribe(&frame).unwrap();
+        samples.watches.try_next().unwrap();
+
+        snapshot.number += 1;
+        snapshot.complete_providers.push("claude-console".into());
+        samples.observe(snapshot.clone()).await;
+        let next = samples
+            .watches
+            .try_next()
+            .expect("an empty provider became authoritative");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&next.body).unwrap()["provider"],
+            "claude-console"
+        );
+
+        snapshot.number += 1;
+        snapshot.saved_reset_use.as_mut().unwrap()[1].1 = SavedResetUse::BeforeExpiry;
+        samples.observe(snapshot.clone()).await;
+        let next = samples
+            .watches
+            .try_next()
+            .expect("the Codex reset policy changed");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&next.body).unwrap()["provider"],
+            "codex"
+        );
+
+        snapshot.number += 1;
+        samples.observe(snapshot).await;
+        assert!(samples.watches.try_next().is_none());
+        assert!(samples.pop().is_none());
     }
 
     /// A turn that is overtaken between its snapshot and its offer must not put
