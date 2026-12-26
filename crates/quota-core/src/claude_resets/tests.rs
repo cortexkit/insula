@@ -262,6 +262,124 @@ impl Fixture {
     }
 }
 
+/// The real provider behind two sign-ins of one account.
+struct TwoSignIns(crate::anthropic::AnthropicProvider, &'static str);
+
+#[async_trait::async_trait]
+impl UsageProvider for TwoSignIns {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
+        Ok(vec![handle(), CredentialHandle::scoped(self.1, "oauth")])
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> crate::provider::FetchAttempt {
+        self.0.fetch_handle(handle).await
+    }
+
+    async fn use_saved_reset(
+        &self,
+        handle: &CredentialHandle,
+        account_id: &str,
+        person_id: Option<&str>,
+        request_id: &str,
+        kind: Option<&str>,
+    ) -> SavedResetResult {
+        self.0
+            .use_saved_reset(handle, account_id, person_id, request_id, kind)
+            .await
+    }
+}
+
+/// Only the newer of the two readings states a grant, and `usage.get` shows
+/// that one. The press must reach it, no matter in which order the two
+/// sign-ins are listed.
+#[tokio::test]
+async fn a_press_uses_the_sign_in_whose_reading_is_shown() {
+    const OTHER_BEARER: &str = "synthetic-other-bearer";
+    for other_id in ["oauth:anthropic:a-first", "oauth:anthropic:z-last"] {
+        for other_is_newer in [true, false] {
+            let grant = mock::grant(
+                "grant-shown",
+                "2099-01-01T00:00:00Z",
+                json!({"type": "session"}),
+            );
+            let with_grant = mock::usage_body(mock::eligible(vec![grant], None));
+            let without = mock::usage_body(mock::eligible(vec![], None));
+            let (first, other) = if other_is_newer {
+                (without, with_grant)
+            } else {
+                (with_grant, without)
+            };
+            let server = MockAnthropic::start(first).await;
+            server.set_usage_for(OTHER_BEARER, other);
+            let temp = crate::tests::ResetTempDir::with_prefix("ck-claude-reset", "two");
+            let source = Arc::new(MockSource {
+                other: Some((other_id, OTHER_BEARER, ACCOUNT)),
+                ..MockSource::default()
+            });
+            let provider = crate::anthropic::AnthropicProvider::redemption_fixture(
+                source,
+                &server.base,
+                temp.path().join("redemptions.json"),
+                None,
+            );
+            let registry = crate::Registry::new(vec![Box::new(TwoSignIns(provider, other_id))]);
+            registry
+                .refresh_tick(&tokio_util::sync::CancellationToken::new())
+                .await;
+            let set_newer = |newer: &str| {
+                let mut store = registry.store.lock().unwrap();
+                for (key, mut slot) in store.snapshot() {
+                    let age = if key.handle.stable_id() == newer {
+                        1
+                    } else {
+                        90
+                    };
+                    slot.last_success_wall = Some(Utc::now() - chrono::Duration::seconds(age));
+                    assert!(store.publish_if_current(
+                        &key,
+                        slot.incarnation,
+                        slot.attempt_sequence,
+                        slot
+                    ));
+                }
+            };
+            let (newer, older) = if other_is_newer {
+                (other_id, mock::CREDENTIAL_ID)
+            } else {
+                (mock::CREDENTIAL_ID, other_id)
+            };
+            set_newer(newer);
+            let shown = registry.get_usage(Some("claude")).await;
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].credential_ref.as_deref(), Some(newer));
+
+            let press = || {
+                registry.use_saved_reset(
+                    "claude",
+                    ACCOUNT,
+                    None,
+                    "phone-request-0001",
+                    Some("session"),
+                )
+            };
+            let (outcome, at) = press().await.unwrap();
+            assert_eq!(outcome, ConsumeOutcome::Reset, "{newer} is shown");
+            assert_eq!(server.redeems().len(), 1);
+            assert!(server.redeems()[0].contains("\"grant_id\":\"grant-shown\""));
+
+            // The same request again is answered by the journal, although the
+            // other sign-in is the one shown now.
+            set_newer(older);
+            assert_eq!(press().await.unwrap(), (outcome, at));
+            assert_eq!(server.redeems().len(), 1);
+        }
+    }
+}
+
 fn two_session_grants() -> Value {
     mock::eligible(
         vec![
