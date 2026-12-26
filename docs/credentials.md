@@ -92,6 +92,12 @@ The authoritative list is `CREDENTIAL_FAMILIES` in
 `crates/quota-core/src/vault_handles.rs`. A record id may carry an account
 suffix after the family (`oauth:anthropic:<account>`).
 
+Most API keys and web sessions don't say whose they are, and the suffix is only a
+label. Keep one deposit in such a family. With several, insula reads none of them
+and no local or environment key instead, and the provider's entry asks you to keep
+one. As soon as one is left, insula reads it again. See the
+[consumer contract](consumer-contract.md#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault).
+
 ### Tripo API keys
 
 Deposit the plain API key as `apikey:tripo` or `apikey:tripo:<account>`. It is
@@ -227,8 +233,8 @@ the capture URL for each domain is in the
 [cookie-capture table](consumer-contract.md#depositing-a-session-cookie-which-url-to-capture-against).
 Rules that follow from how those lanes read identity:
 
-- a domain that supplies usage windows takes one deposit; a second deposit for
-  the same domain is refused when the vault listing is installed. Re-capturing
+- a domain that supplies usage windows takes one deposit; with a second one for
+  the same domain, neither is read. Re-capturing
   replaces the record (`ck auth put --replace`) rather than adding a suffix;
 - a `cookie:claude.ai` deposit uses the same account suffix as its
   `oauth:anthropic:<account>` login, and is used only after its owner is

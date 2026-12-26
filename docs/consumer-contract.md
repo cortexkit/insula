@@ -852,7 +852,9 @@ Notes on single rows:
 
 - `credential_unusable` is also what a vault credential reports once the vault
   has marked it as needing re-authentication; this module does not refresh
-  OAuth tokens itself.
+  OAuth tokens itself. An entry with neither `account` nor `credentialRef` can
+  also mean that several stored keys can't be told apart
+  ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)).
 - `local_source_unavailable` exists so that `credential_absent` keeps one
   meaning. A provider that reads a running application would otherwise appear
   and disappear as someone opens and closes it, while `credential_absent` is a
@@ -3004,8 +3006,9 @@ and local mock servers, not a live account.
 not the account behind it, so never join it to `account` or to the vault's
 account id. It exists for entries with no `account`: a bare API key carries no
 identity, so a consumer keeping per-lane history keys such an entry by
-`(provider, credentialRef)`, and a second key for the same provider shows up as
-a second lane instead of merging into the first. On an account read through two
+`(provider, credentialRef)`. Several keys of one family that name no owner don't
+become several lanes: none of them is read
+([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)). On an account read through two
 lanes, it names the lane whose reading won. The label was chosen when the
 credential was stored and can read like a nickname, so a redacting renderer
 hides it.
@@ -3222,8 +3225,24 @@ unlabelled row. Such providers are listed in `withoutHandles`. **Retain, do not
 prune**: the accounts are not gone, and a provider that emitted nothing cannot
 be named in `completeProviders`.
 
+**Several stored keys that can't be told apart are not an empty vault.** Most API
+keys and web sessions don't say whose they are, so with two of one family insula
+reads neither, and no local or environment key steps in. While that lasts, the
+provider is not named in `completeProviders`, health counts it as `degraded`, and
+one entry says why: `credential_unusable`, no `account`, no `credentialRef`, and
+an `error` that asks to keep one of them. **Retain, do not prune** here too.
+Readings of a provider's other families stay beside it. A reading without an
+`account` takes the entry's place, because a provider has at most one unlabelled
+entry. As soon as one key is left, it is read at once. A provider is only affected
+where the refused family would be read: two `cookie:opencode.ai` sessions stop
+`opencode`, but not an `opencodego` that has a key.
+
 **Proven by:** `an_error_before_any_install_preserves_an_existing_vault_slot`,
-`known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`.
+`known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`,
+`a_second_stored_key_is_a_conflict_and_not_an_empty_vault`,
+`a_conflict_leaves_the_providers_other_family_readable`,
+`a_conflict_is_noted_only_where_the_provider_cannot_tell`,
+`two_sessions_stop_the_cli_login_but_not_the_environment_key`.
 
 <a id="completeproviders-is-how-an-account-may-be-removed"></a>
 
@@ -3239,6 +3258,7 @@ including removing accounts the entries do not name. A provider is named only
 when all of these hold:
 
 - its latest handle enumeration succeeded;
+- none of its stored keys was refused because they can't be told apart;
 - every handle resolved an account identity;
 - no account was withheld or still pending;
 - the accounts emitted equal that inventory as a set (two credentials resolving
@@ -3705,8 +3725,8 @@ A cookie-backed provider reads its web session only from the vault. Cerebellum
 captures a login in a throwaway browser and deposits it as
 `cookie:<domain>:<account>` (or a bare `cookie:<domain>`). Without a deposit the
 cookie lane is unconfigured. A cookie usage lane without in-band account identity
-takes **one** deposit; a second deposit for the same domain is refused when the
-listing is installed. `claude-console` is the exception: each session resolves an
+takes **one** deposit; with a second one for the same domain, neither is read
+([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)). `claude-console` is the exception: each session resolves an
 organization UUID, so several deposits can serve distinct organizations. Two
 deposits resolving the same organization produce one row. Account-suffixed
 deposits take precedence over a bare deposit.

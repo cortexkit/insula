@@ -60,7 +60,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// usage reading for no longer than this.
 const DETAIL_TIMEOUT: Duration = Duration::from_secs(3);
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
-const TOKEN_PLAN_CONFLICT: &str = "mimo-token-plan-conflict";
 pub(crate) const CONSOLE_MOVED: &str = "mimo-console-moved";
 const MAX_SAFE_CREDIT_COUNT: u64 = (1 << 53) - 1;
 
@@ -562,38 +561,28 @@ impl UsageProvider for MimoProvider {
             return Ok(Vec::new());
         }
         let deposits = self.handle_loader.mimo_handles()?;
-        let mut keys = deposits
+        // The loader maps the key of at most one region, and a session only when
+        // no key is listed.
+        if let Some(key) = deposits
             .iter()
-            .filter(|handle| Region::for_handle(handle).is_some());
-        let Some(key) = keys.next() else {
-            // The loader maps old-console deposits only when no new one exists.
-            // Any number of them says the same thing, so they share one row.
-            let retired = deposits.iter().any(|handle| {
-                handle
-                    .vault_credential_id()
-                    .is_some_and(|id| handle_id_names_family(id, MIMO_RETIRED_CONSOLE_COOKIE))
-            });
-            if retired {
-                return Ok(vec![CredentialHandle::Named(CONSOLE_MOVED.to_string())]);
-            }
-            return self.vault.handles();
-        };
-        // Neither endpoint identifies its owner; all deposits compete for one
-        // row. More than one key is a configuration error, not a tie-break.
-        if keys.next().is_some() {
-            return Ok(vec![CredentialHandle::Named(
-                TOKEN_PLAN_CONFLICT.to_string(),
-            )]);
+            .find(|handle| Region::for_handle(handle).is_some())
+        {
+            return Ok(vec![key.clone()]);
         }
-        Ok(vec![key.clone()])
+        // Any number of old-console deposits says the same thing, so they share
+        // one row.
+        let retired = deposits.iter().any(|handle| {
+            handle
+                .vault_credential_id()
+                .is_some_and(|id| handle_id_names_family(id, MIMO_RETIRED_CONSOLE_COOKIE))
+        });
+        if retired {
+            return Ok(vec![CredentialHandle::Named(CONSOLE_MOVED.to_string())]);
+        }
+        self.vault.handles()
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
-        if matches!(handle, CredentialHandle::Named(name) if name == TOKEN_PLAN_CONFLICT) {
-            return FetchAttempt::failure(None, Some("vault".to_string()), FetchError::CredentialUnusable(
-                "mimo: conflicting Token Plan keys (xiaomi-token-plan-cn or xiaomi-token-plan-sgp); keep only one deposit".to_string(),
-            ));
-        }
         if matches!(handle, CredentialHandle::Named(name) if name == CONSOLE_MOVED) {
             return FetchAttempt::failure(None, Some("vault".to_string()), FetchError::CredentialUnusable(
                 "mimo: the MiMo console moved to mimo.mi.com and the deposited xiaomimimo.com session no longer works; sign in at mimo.mi.com and deposit that session as cookie:mimo.mi.com".to_string(),

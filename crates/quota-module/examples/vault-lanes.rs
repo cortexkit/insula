@@ -292,17 +292,13 @@ fn evaluate(
         .collect();
     let mut identityless_families: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     // Families of which the module accepts several deposits: it learns whose each
-    // one is, keeps them apart itself, or publishes no row for them.
+    // one is, or publishes no row for them.
     for (prefix, _) in families {
         if (prefix.starts_with("cookie:") || prefix.starts_with("apikey:"))
             && !is_enrichment(prefix)
             && !matches!(
                 *prefix,
-                "cookie:platform.claude.com"
-                    | "apikey:openai-session"
-                    | "apikey:xiaomi-token-plan-cn"
-                    | "apikey:xiaomi-token-plan-sgp"
-                    | "cookie:xiaomimimo.com"
+                "cookie:platform.claude.com" | "apikey:openai-session" | "cookie:xiaomimimo.com"
             )
         {
             identityless_families.entry(prefix).or_default();

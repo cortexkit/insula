@@ -10,6 +10,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 
 use crate::provider::CredentialHandle;
+use crate::vault_handles::RefusedDeposits;
 
 /// How many drop records the ring holds.
 ///
@@ -175,6 +176,8 @@ pub struct SlotStore {
     /// has none. Both leave the provider with no fresh handle list, so without
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
+    /// Providers whose stored deposits can't be told apart, as of the last turn.
+    refused_deposits: HashMap<String, RefusedDeposits>,
     created_at: Instant,
     last_tick_at: Option<Instant>,
     next_incarnation: u128,
@@ -280,6 +283,7 @@ impl SlotStore {
         Self {
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
+            refused_deposits: HashMap::new(),
             created_at: now,
             last_tick_at: None,
             next_incarnation: 1,
@@ -357,6 +361,20 @@ impl SlotStore {
         for (provider, handles) in &authoritative.ordered {
             self.insert_missing(provider, handles, now);
         }
+    }
+
+    /// Record which providers have deposits that can't be told apart. Called after
+    /// [`Self::reconcile_batch`]: their refused handles are gone by then, but the
+    /// accounts behind them still exist, so the enumeration can't count as the
+    /// whole account set.
+    pub(crate) fn note_refused_deposits(&mut self, refused: HashMap<String, RefusedDeposits>) {
+        self.enumerated_ok
+            .retain(|provider| !refused.contains_key(provider));
+        self.refused_deposits = refused;
+    }
+
+    pub(crate) fn refused_deposits(&self) -> &HashMap<String, RefusedDeposits> {
+        &self.refused_deposits
     }
 
     /// Give handles a failed enumeration still knows about a slot, without

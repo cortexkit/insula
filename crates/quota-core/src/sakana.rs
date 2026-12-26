@@ -58,7 +58,7 @@ use crate::credential_source::{
 };
 use crate::http::{provider_client_without_redirects, JsonRequest};
 use crate::provider::{AccountObservation, CredentialHandle, FetchAttempt, HandlesError};
-use crate::vault_handles::{handle_id_names_family, VaultHandleLoader};
+use crate::vault_handles::VaultHandleLoader;
 use crate::{
     env,
     model::{Amount, Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Usage},
@@ -66,7 +66,6 @@ use crate::{
 };
 
 pub const PROVIDER_NAME: &str = "sakana";
-const API_KEY_FAMILY: &str = "apikey:sakana";
 const API_KEY_ENV: &[&str] = &["CODEXBAR_SAKANA_API_KEY"];
 const USAGE_URL: &str = "https://api.sakana.ai/v1/usage";
 /// The largest integer a JavaScript number holds exactly, upstream's bound for
@@ -570,18 +569,6 @@ impl SakanaProvider {
         }
     }
 
-    /// Whether the vault lists any key of this family.
-    ///
-    /// The handle mapping alone cannot answer that: it refuses two deposits of
-    /// one identity-less family by mapping neither, which looks the same as no
-    /// deposit at all.
-    fn vault_lists_a_key(&self) -> bool {
-        self.handle_loader
-            .installed_credential_ids()
-            .iter()
-            .any(|id| handle_id_names_family(id, API_KEY_FAMILY))
-    }
-
     async fn read_api(&self, key: &str) -> Result<(Usage, Option<Vec<Pool>>), FetchError> {
         // The key goes to one origin only, so no redirect is followed.
         let http = provider_client_without_redirects()?;
@@ -721,10 +708,7 @@ impl UsageProvider for SakanaProvider {
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         if self.credential_source.is_some() {
             let vault = self.handle_loader.sakana_handles()?;
-            // With competing deposits the mapping is empty while keys exist.
-            // That publishes no row, and vault health names the family; reading
-            // the environment instead could show some other account.
-            if !vault.is_empty() || self.vault_lists_a_key() {
+            if !vault.is_empty() {
                 return Ok(vault);
             }
         }
@@ -824,7 +808,9 @@ mod tests {
 
     /// Refresh once through the registry and return the published rows.
     async fn wire(provider: SakanaProvider) -> Vec<Value> {
-        let registry = Registry::new(vec![Box::new(provider)]);
+        let loader = Arc::clone(&provider.handle_loader);
+        let mut registry = Registry::new(vec![Box::new(provider)]);
+        registry.attach_vault_handle_loader(loader);
         registry.refresh_tick(&CancellationToken::new()).await;
         registry
             .get_usage(Some("sakana"))
@@ -1049,7 +1035,6 @@ mod tests {
         let env = [(KEY, "env-key"), (COOKIE, "session=fixture")];
         let deposits = ["apikey:sakana", KEY_ID];
         let setup = setup(200, SUBSCRIPTION, &deposits, "vault-key", &env).await;
-        assert!(setup.provider.handles().unwrap().is_empty());
         assert!(setup
             .provider
             .handle_loader
@@ -1057,6 +1042,12 @@ mod tests {
             .is_some_and(|warning| {
                 warning.contains("multiple identity-less credentials name `apikey:sakana`")
             }));
+        let rows = wire(setup.provider).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["errorClass"], "credential_unusable");
+        assert!(rows[0].get("credentialRef").is_none(), "{rows:?}");
+        assert!(setup.api.lock().unwrap().is_empty());
+        assert!(setup.billing.lock().unwrap().is_empty());
     }
 
     /// Before the vault has answered, nobody knows whether a key exists.

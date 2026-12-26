@@ -483,6 +483,13 @@ pub trait UsageProvider: Send + Sync {
         Ok(vec![CredentialHandle::implicit()])
     }
 
+    /// Whether this provider has a key of its own that it reads instead of the
+    /// vault's `family`. Then deposits of that family that can't be told apart
+    /// don't matter to it.
+    fn own_key_replaces(&self, _family: &str) -> bool {
+        false
+    }
+
     /// Resolve and fetch one credential handle.
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt;
 
