@@ -109,10 +109,11 @@ pub(crate) fn auth_path_from(
 /// the environment that produces it.
 pub(crate) fn path_or_refusal(path: Option<PathBuf>) -> Result<PathBuf, FetchError> {
     path.ok_or_else(|| {
-        FetchError::LocalSourceUnavailable(
+        FetchError::known(
             "cannot locate opencode's auth file: neither XDG_DATA_HOME nor a home \
              directory could be resolved for this process"
                 .to_string(),
+            crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
         )
     })
 }
@@ -181,7 +182,10 @@ fn read_database_provider_at(
     provider: &str,
 ) -> Result<Option<DatabaseCredential>, FetchError> {
     let unavailable = |error| {
-        FetchError::LocalSourceUnavailable(format!("reading OpenCode opencode.db: {error}"))
+        FetchError::known(
+            format!("reading OpenCode opencode.db: {error}"),
+            crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
+        )
     };
     let Some(connection) = open_database_at(path)? else {
         return Ok(None);
@@ -206,7 +210,10 @@ fn read_database_provider_at(
 
 fn open_database_at(path: &std::path::Path) -> Result<Option<Connection>, FetchError> {
     let unavailable = |error| {
-        FetchError::LocalSourceUnavailable(format!("reading OpenCode opencode.db: {error}"))
+        FetchError::known(
+            format!("reading OpenCode opencode.db: {error}"),
+            crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
+        )
     };
     match std::fs::metadata(path) {
         Ok(_) => {}
@@ -254,7 +261,10 @@ fn go_unusable(reason: &str) -> FetchError {
 
 fn go_database_unavailable() -> FetchError {
     // SQLite diagnostics can contain row contents. Keep tokens out of errors.
-    FetchError::LocalSourceUnavailable("cannot read OpenCode CLI credential database".into())
+    FetchError::known(
+        "cannot read OpenCode CLI credential database".into(),
+        crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
+    )
 }
 
 fn read_go_credential_at(
@@ -347,13 +357,15 @@ fn read_go_legacy_at(path: &std::path::Path) -> Result<Option<String>, FetchErro
         Ok(data) => data,
         Err(ReadError::Missing(_)) => return Ok(None),
         Err(ReadError::Refused(reason)) => {
-            return Err(FetchError::LocalSourceUnavailable(format!(
-                "cannot read OpenCode auth.json: {reason}"
-            )))
+            return Err(FetchError::known(
+                format!("cannot read OpenCode auth.json: {reason}"),
+                crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
+            ))
         }
         Err(ReadError::Io(_)) => {
-            return Err(FetchError::LocalSourceUnavailable(
+            return Err(FetchError::known(
                 "cannot read OpenCode auth.json".into(),
+                crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
             ))
         }
     };
@@ -418,9 +430,10 @@ fn read_json_provider_at(
         Ok(data) => data,
         Err(ReadError::Missing(_)) => return Ok(None),
         Err(ReadError::Refused(reason)) => {
-            return Err(FetchError::LocalSourceUnavailable(format!(
-                "reading the opencode auth store: {reason}"
-            )))
+            return Err(FetchError::known(
+                format!("reading the opencode auth store: {reason}"),
+                crate::causes::KnownCause::unreadable_file(crate::causes::Program::OpenCode),
+            ))
         }
         // The path is deliberately not interpolated: this error string reaches
         // the wire, and it would carry the operating-system username.
@@ -743,7 +756,7 @@ mod tests {
             std::fs::remove_file(dir.path().join("auth.json")).unwrap();
             let error = read_provider_at(&dir.path().join("auth.json"), "anthropic")
                 .expect_err("a broken database is unavailable, not absent");
-            assert!(matches!(error, FetchError::LocalSourceUnavailable(_)));
+            assert!(error.is_legacy(crate::causes::Legacy::LocalUnavailable));
             assert!(error.to_string().contains("opencode.db"));
         }
     }
@@ -873,7 +886,7 @@ mod tests {
         let error = read_provider_at(&occupied, "anthropic")
             .expect_err("an unreadable auth store must not report as absent");
         assert!(
-            matches!(error, FetchError::LocalSourceUnavailable(_)),
+            error.is_legacy(crate::causes::Legacy::LocalUnavailable),
             "expected LocalSourceUnavailable, got {error:?}"
         );
 
@@ -910,8 +923,12 @@ mod tests {
         let general = read_json_provider_at(&path, "deepseek");
         let legacy_go = read_go_legacy_at(&path);
         assert!(
-            matches!(general, Err(FetchError::LocalSourceUnavailable(_)))
-                && matches!(legacy_go, Err(FetchError::LocalSourceUnavailable(_))),
+            general
+                .as_ref()
+                .is_err_and(|error| error.is_legacy(crate::causes::Legacy::LocalUnavailable))
+                && legacy_go
+                    .as_ref()
+                    .is_err_and(|error| error.is_legacy(crate::causes::Legacy::LocalUnavailable)),
             "both readers must refuse the oversized store: general={general:?}; \
              legacy_go={legacy_go:?}"
         );

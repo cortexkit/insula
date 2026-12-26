@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 
+use crate::causes::{Known, KnownCause, Legacy, LoginLegacy};
 use crate::credential_source::VaultGetError;
 use crate::model::{AccountInfo, Pool, ProviderUsage, SavedResets, Usage};
 
@@ -230,6 +231,9 @@ pub struct FetchAttempt {
     /// The slot may relax raw percentages only while this success remains fresh.
     pub relax_eligible: bool,
     pub credential_resolution: CredentialResolution,
+    pub(crate) vault_failure: Option<VaultGetError>,
+    /// Origin when the lane can use more than one kind of credential.
+    pub(crate) credential_kind: Option<crate::causes::CredentialKind>,
     /// Set when the upstream refused this fetch as rate limited (HTTP 429), so
     /// the scheduler can use the upstream's requested wait, within its own
     /// bounds, rather than retrying on the generic transient ladder. `None` for every other outcome.
@@ -285,6 +289,8 @@ impl FetchAttempt {
             pools: None,
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
+            vault_failure: None,
+            credential_kind: None,
             rate_limited: None,
             retry_after: None,
             limit_reading: None,
@@ -311,6 +317,8 @@ impl FetchAttempt {
             pools: None,
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
+            vault_failure: None,
+            credential_kind: None,
             rate_limited: None,
             retry_after: None,
             limit_reading: None,
@@ -390,6 +398,8 @@ impl FetchAttempt {
             pools: None,
             relax_eligible: false,
             credential_resolution: CredentialResolution::Unverified,
+            vault_failure: Some(error),
+            credential_kind: None,
             rate_limited: None,
             retry_after: None,
             limit_reading: None,
@@ -408,8 +418,9 @@ impl FetchAttempt {
         let ended_in_vault =
             self.sign_in_rejected && self.credential_resolution == CredentialResolution::Unverified;
         if web && ended_in_vault {
-            self.usage = Err(FetchError::CredentialUnusable(
+            self.usage = Err(FetchError::known(
                 "Store a new web sign-in with `ck auth put`. This one has ended.".to_string(),
+                KnownCause::WebLoginEnded(LoginLegacy::Unusable),
             ));
         }
     }
@@ -517,6 +528,8 @@ impl FetchAttempt {
                     pools: entry.spend,
                     relax_eligible: false,
                     credential_resolution: CredentialResolution::Verified,
+                    vault_failure: None,
+                    credential_kind: None,
                     rate_limited: None,
                     retry_after: None,
                     limit_reading: None,
@@ -664,8 +677,12 @@ pub enum FetchError {
     /// `(no response body)` to match the `Unauthorized` phrasing, so "said nothing"
     /// and "we did not look" stay distinguishable.
     ProviderStatus(u16, String),
-    /// Transport or upstream error.
+    /// An error reaching the service, with the old upstream class and detail.
+    Unreachable(String),
+    /// The provider answered but the fetch failed.
     Upstream(String),
+    /// The origin knows a specific cause in addition to the old error shape.
+    Known(Known),
     /// An upstream failure with a fixed, user-facing instruction, not reply text.
     UpstreamAction(&'static str),
     /// The response was not the shape we expected.
@@ -688,6 +705,21 @@ pub enum FetchError {
 }
 
 impl FetchError {
+    pub(crate) fn known(detail: String, cause: KnownCause) -> Self {
+        Self::Known(Known { cause, detail })
+    }
+
+    pub(crate) fn is_legacy(&self, legacy: Legacy) -> bool {
+        match self {
+            Self::CredentialUnusable(_) => legacy == Legacy::Unusable,
+            Self::Unauthorized(_) => legacy == Legacy::Unauthorized,
+            Self::LocalSourceUnavailable(_) => legacy == Legacy::LocalUnavailable,
+            Self::Upstream(_) | Self::Unreachable(_) => legacy == Legacy::Upstream,
+            Self::Known(known) => known.cause.legacy() == legacy,
+            _ => false,
+        }
+    }
+
     /// Name the stage that produced this error, preserving its variant.
     ///
     /// For providers making several calls per fetch, where every call can fail
@@ -717,6 +749,8 @@ impl FetchError {
             }
             Self::Unauthorized(m) => Self::Unauthorized(format!("{stage}: {m}")),
             Self::Upstream(m) => Self::Upstream(format!("{stage}: {m}")),
+            Self::Unreachable(m) => Self::Unreachable(format!("{stage}: {m}")),
+            Self::Known(known) => Self::known(format!("{stage}: {}", known.detail), known.cause),
             Self::UpstreamAction(_) => self,
             Self::Decode(m) => Self::Decode(format!("{stage}: {m}")),
             Self::Internal(m) => Self::Internal(format!("{stage}: {m}")),
@@ -734,6 +768,9 @@ impl FetchError {
         match self {
             Self::ProviderStatus(status, _) => *status == 401,
             Self::Unauthorized(detail) => detail.starts_with("HTTP 401"),
+            Self::Known(known) if known.cause.legacy() == Legacy::Unauthorized => {
+                known.detail.starts_with("HTTP 401")
+            }
             _ => false,
         }
     }
@@ -757,9 +794,11 @@ impl FetchError {
             Self::NoQuotaReported(_) => "no_quota_reported",
             Self::LocalSourceUnavailable(_) => "local_source_unavailable",
             Self::Unauthorized(_) | Self::ProviderStatus(401 | 403, _) => "credential_rejected",
-            Self::ProviderStatus(..) | Self::Upstream(_) | Self::UpstreamAction(_) => {
-                "upstream_failed"
-            }
+            Self::ProviderStatus(..)
+            | Self::Upstream(_)
+            | Self::Unreachable(_)
+            | Self::UpstreamAction(_) => "upstream_failed",
+            Self::Known(known) => known.cause.legacy().class(),
             Self::Decode(_) => "decode_failed",
             Self::Internal(_) => "internal_error",
         }
@@ -898,7 +937,13 @@ impl std::fmt::Display for FetchError {
                     )
                 }
             }
-            Self::Upstream(m) => write!(f, "upstream error: {}", detail(m)),
+            Self::Upstream(m) | Self::Unreachable(m) => write!(f, "upstream error: {}", detail(m)),
+            Self::Known(known) => write!(
+                f,
+                "{}: {}",
+                known.cause.legacy().prefix(),
+                detail(&known.detail)
+            ),
             Self::UpstreamAction(message) => f.write_str(message),
             Self::Decode(m) => write!(f, "decode error: {}", detail(m)),
             Self::Internal(m) => write!(f, "internal error: {}", detail(m)),
@@ -970,6 +1015,8 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::Unreachable("x".into()),
+            FetchError::known("x".into(), KnownCause::NeedsOwner),
             FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
         ];
@@ -987,7 +1034,9 @@ mod tests {
                 }
                 FetchError::ProviderStatus(..)
                 | FetchError::Upstream(_)
+                | FetchError::Unreachable(_)
                 | FetchError::UpstreamAction(_) => "upstream_failed",
+                FetchError::Known(_) => "credential_unusable",
                 FetchError::Decode(_) => "decode_failed",
                 FetchError::Internal(_) => "internal_error",
             };
@@ -1051,6 +1100,8 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::Unreachable("x".into()),
+            FetchError::known("x".into(), KnownCause::NeedsOwner),
             FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
             FetchError::Internal("x".into()),
@@ -1067,6 +1118,8 @@ mod tests {
                 | FetchError::Unauthorized(_)
                 | FetchError::ProviderStatus(..)
                 | FetchError::Upstream(_)
+                | FetchError::Unreachable(_)
+                | FetchError::Known(_)
                 | FetchError::UpstreamAction(_)
                 | FetchError::Decode(_)
                 | FetchError::Internal(_) => {}
@@ -1129,6 +1182,8 @@ mod tests {
             FetchError::ProviderStatus(401, String::new()),
             FetchError::ProviderStatus(500, String::new()),
             FetchError::Upstream("x".into()),
+            FetchError::Unreachable("x".into()),
+            FetchError::known("x".into(), KnownCause::NeedsOwner),
             FetchError::UpstreamAction("Try again later."),
             FetchError::Decode("x".into()),
             FetchError::Internal("x".into()),
@@ -1145,6 +1200,8 @@ mod tests {
                 | FetchError::Unauthorized(_)
                 | FetchError::ProviderStatus(..)
                 | FetchError::Upstream(_)
+                | FetchError::Unreachable(_)
+                | FetchError::Known(_)
                 | FetchError::UpstreamAction(_)
                 | FetchError::Decode(_)
                 | FetchError::Internal(_) => {}

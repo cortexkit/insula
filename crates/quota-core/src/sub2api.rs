@@ -122,9 +122,10 @@ fn settings_from_values(
     // The variable is set and non-empty; the value is just not a usable base
     // URL. That is a configuration someone can fix, not an absent credential.
     let base_url = validate_base_url(&raw_base_url).ok_or_else(|| {
-        FetchError::CredentialUnusable(
+        FetchError::known(
             "Set SUB2API_BASE_URL to a plain https:// address, or http:// on this computer."
                 .to_string(),
+            crate::causes::KnownCause::AddressNotAllowed,
         )
     })?;
     Ok((api_key, base_url))

@@ -511,24 +511,40 @@ impl Registry {
         let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
         // For Copilot: the vault answered, so it may have asked GitHub.
         let vault_answered = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.source.as_deref() == Some("vault"));
-        let mut next = match outcome {
-            FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
-                &prev,
+        let explain = |attempt: &FetchAttempt| {
+            crate::causes::for_attempt(
                 &unit.key.provider,
-                *attempt,
-                attempt_start,
+                &unit.key.handle,
+                attempt,
+                vault.failure,
+                prev.rate_limited_until,
                 completed_at,
-            ),
+            )
+        };
+        let causes;
+        let mut next = match outcome {
+            FetchOutcome::Attempt(attempt) => {
+                causes = explain(&attempt);
+                next_slot_after_attempt(
+                    &prev,
+                    &unit.key.provider,
+                    *attempt,
+                    attempt_start,
+                    completed_at,
+                )
+            }
             FetchOutcome::TimedOut => {
-                let error = provider::FetchError::Upstream(format!(
+                let error = provider::FetchError::Unreachable(format!(
                     "fetch exceeded {}ms deadline",
                     fetch_deadline.as_millis()
                 ));
+                let attempt = FetchAttempt::failure(None, None, error);
+                causes = explain(&attempt);
                 if self.listing_shows_the_same_sign_in(&unit.key, &prev) {
                     next_slot_after_attempt(
                         &prev,
                         &unit.key.provider,
-                        FetchAttempt::failure(None, None, error),
+                        attempt,
                         attempt_start,
                         completed_at,
                     )
@@ -536,7 +552,7 @@ impl Registry {
                     next_slot_after_unverified_failure(
                         &prev,
                         &unit.key.provider,
-                        error,
+                        attempt.usage.expect_err("a timed out fetch failed"),
                         attempt_start,
                         completed_at,
                     )
@@ -546,15 +562,23 @@ impl Registry {
             // decode failure would tell consumers the upstream sent a
             // malformed payload and send anyone investigating to the
             // provider's API rather than to this module.
-            FetchOutcome::Panicked => next_slot_after_unverified_failure(
-                &prev,
-                &unit.key.provider,
-                provider::FetchError::Internal("provider fetch panicked".to_string()),
-                attempt_start,
-                completed_at,
-            ),
+            FetchOutcome::Panicked => {
+                let error = provider::FetchError::Internal("provider fetch panicked".to_string());
+                let attempt = FetchAttempt::failure(None, None, error);
+                causes = explain(&attempt);
+                next_slot_after_unverified_failure(
+                    &prev,
+                    &unit.key.provider,
+                    attempt.usage.expect_err("a panicked fetch failed"),
+                    attempt_start,
+                    completed_at,
+                )
+            }
             FetchOutcome::Cancelled => return false,
         };
+        if let Some(entry) = &mut next.entry {
+            entry.causes = causes;
+        }
         if kept_without_vault {
             // The provider wasn't asked, so its pace after repeated failures
             // doesn't apply: a vault that is back is noticed within a minute.

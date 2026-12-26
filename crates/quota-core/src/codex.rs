@@ -767,7 +767,10 @@ fn dirs_home() -> Option<PathBuf> {
 fn read_local_config(home: &std::path::Path) -> Result<Option<String>, FetchError> {
     use crate::local_file::{self, ReadError};
     let unavailable = |reason| {
-        FetchError::LocalSourceUnavailable(format!("cannot read codex config.toml: {reason}"))
+        FetchError::known(
+            format!("cannot read codex config.toml: {reason}"),
+            crate::causes::KnownCause::unreadable_file(crate::causes::Program::Codex),
+        )
     };
     let path = home.join("config.toml");
     match local_file::read(&path) {
@@ -786,7 +789,10 @@ fn read_local_config(home: &std::path::Path) -> Result<Option<String>, FetchErro
 
 fn require_codex_home(home: Option<PathBuf>) -> Result<PathBuf, FetchError> {
     home.ok_or_else(|| {
-        FetchError::LocalSourceUnavailable("cannot resolve CODEX_HOME or $HOME/.codex".to_string())
+        FetchError::known(
+            "cannot resolve CODEX_HOME or $HOME/.codex".to_string(),
+            crate::causes::KnownCause::unreadable_file(crate::causes::Program::Codex),
+        )
     })
 }
 
@@ -859,13 +865,15 @@ async fn send_codex_request(
         if !says_workspace_is_closed(&error) {
             error
         } else if preserve_provider_status {
-            FetchError::CredentialUnusable(
+            FetchError::known(
                 "This ChatGPT workspace is closed. Remove its sign-in: `ck auth logout`."
                     .to_string(),
+                crate::causes::KnownCause::WorkspaceClosed,
             )
         } else {
-            FetchError::CredentialUnusable(
+            FetchError::known(
                 "This ChatGPT workspace is closed. Remove its sign-in: `codex logout`.".to_string(),
+                crate::causes::KnownCause::WorkspaceClosed,
             )
         }
     })
@@ -876,7 +884,11 @@ async fn send_codex_request(
 fn says_workspace_is_closed(error: &FetchError) -> bool {
     let detail = match error {
         FetchError::ProviderStatus(402, body) => body,
-        FetchError::Upstream(detail) if detail.starts_with("HTTP 402") => detail,
+        FetchError::Upstream(detail) | FetchError::Unreachable(detail)
+            if detail.starts_with("HTTP 402") =>
+        {
+            detail
+        }
         _ => return false,
     };
     detail.contains("deactivated_workspace")
@@ -1305,8 +1317,12 @@ impl CodexProvider {
             let home = self.resolved_codex_home().ok_or_else(|| {
                 SavedResetError::ProviderUnavailable("no home folder to look in".into())
             })?;
-            let data = crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
-                .map_err(refused)?;
+            let data = crate::env::read_credential_file(
+                &home.join("auth.json"),
+                "codex auth.json",
+                crate::causes::Program::Codex,
+            )
+            .map_err(refused)?;
             let config_toml =
                 read_local_config(&home).map_err(|_| SavedResetError::LocalSourceUnavailable)?;
             (
@@ -1764,7 +1780,11 @@ impl UsageProvider for CodexProvider {
                 let resolved = tokio::task::spawn_blocking(move || {
                     let home = require_codex_home(codex_home)?;
                     let auth_path = home.join("auth.json");
-                    let data = crate::env::read_credential_file(&auth_path, "codex auth.json")?;
+                    let data = crate::env::read_credential_file(
+                        &auth_path,
+                        "codex auth.json",
+                        crate::causes::Program::Codex,
+                    )?;
                     let credentials = parse_credentials(&data)?;
                     let config_toml = read_local_config(&home)?;
                     Ok::<_, FetchError>((ServedCodexContext::local(credentials), config_toml))
@@ -1803,10 +1823,14 @@ impl UsageProvider for CodexProvider {
                 // insula never renews this sign-in, and nothing else in the entry
                 // says that it isn't one of the vault's.
                 if attempt.sign_in_rejected {
-                    attempt.usage = Err(FetchError::Unauthorized(
+                    attempt.usage = Err(FetchError::known(
                         "Run `codex login`, or `codex logout` if unused. The Codex CLI's \
                          auth.json was refused."
                             .to_string(),
+                        crate::causes::KnownCause::LocalLoginEnded(
+                            crate::causes::Program::Codex,
+                            crate::causes::LoginLegacy::Unauthorized,
+                        ),
                     ));
                 }
                 attempt
@@ -1883,6 +1907,7 @@ impl UsageProvider for CodexProvider {
                 return SavedResetResult {
                     result: Ok(outcome),
                     consume_attempted: false,
+                    no_reset_left: false,
                 }
             }
             Ok(None) => {}
@@ -2145,7 +2170,7 @@ mod tests {
         server.abort();
         assert!(matches!(
             reading.usage,
-            Err(FetchError::LocalSourceUnavailable(_))
+            Err(error) if error.is_legacy(crate::causes::Legacy::LocalUnavailable)
         ));
         assert_eq!(
             result.result,
@@ -2163,7 +2188,7 @@ mod tests {
         std::os::unix::fs::symlink("missing.toml", home.path().join("config.toml")).unwrap();
         assert!(matches!(
             read_local_config(home.path()),
-            Err(FetchError::LocalSourceUnavailable(_))
+            Err(error) if error.is_legacy(crate::causes::Legacy::LocalUnavailable)
         ));
     }
 
@@ -3119,7 +3144,7 @@ mod tests {
         let raw = br#"{ "auth_mode": "chatgpt", "tokens": {} }"#;
         let error = parse_credentials(raw).expect_err("an empty token set cannot authenticate");
         assert!(
-            matches!(error, FetchError::CredentialUnusable(_)),
+            error.is_legacy(crate::causes::Legacy::Unusable),
             "{error:?}"
         );
         assert_eq!(error.error_class(), "credential_unusable");

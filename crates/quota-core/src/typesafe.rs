@@ -41,7 +41,10 @@ fn malformed() -> FetchError {
 }
 
 fn expired() -> FetchError {
-    FetchError::Unauthorized("TypeSafe session expired; capture a fresh billing session".into())
+    FetchError::known(
+        "TypeSafe session expired; capture a fresh billing session".into(),
+        crate::causes::KnownCause::WebLoginEnded(crate::causes::LoginLegacy::Unauthorized),
+    )
 }
 
 fn amount(raw: &RawValue) -> Result<Amount, FetchError> {

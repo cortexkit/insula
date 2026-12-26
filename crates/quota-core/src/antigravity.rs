@@ -362,12 +362,13 @@ fn cloud_lane_must_withhold(
 /// editor is closed. The local-only policy and its existing diagnostic are
 /// retained even though the daily summary was measured reading the editor pool.
 fn paid_tier_usage_unavailable() -> FetchError {
-    FetchError::LocalSourceUnavailable(
+    FetchError::known(
         "this account holds a paid Antigravity tier, but neither a matching local \
          editor session nor a recent plugin sidebar reading is available: the cloud credential \
          is entitled to the standard tier and would describe a pool this account \
          does not use"
             .to_string(),
+        crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
     )
 }
 
@@ -766,7 +767,10 @@ fn process_scan() -> Option<BoundedCommand> {
 /// running": a stalled process table says nothing about whether the editor is
 /// open.
 fn could_not_look(what: &str, error: &SubprocessError) -> FetchError {
-    FetchError::LocalSourceUnavailable(format!("could not {what}: {error}"))
+    FetchError::known(
+        format!("could not {what}: {error}"),
+        crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
+    )
 }
 
 /// List the running Antigravity servers.
@@ -784,10 +788,13 @@ async fn discover_servers_with_command(
         Err(error) => return Err(could_not_look("list processes", &error)),
     };
     if !output.status.success() {
-        return Err(FetchError::LocalSourceUnavailable(format!(
-            "could not list processes: `ps` exited with {}",
-            output.status
-        )));
+        return Err(FetchError::known(
+            format!(
+                "could not list processes: `ps` exited with {}",
+                output.status
+            ),
+            crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
+        ));
     }
     Ok(parse_process_list(&String::from_utf8_lossy(&output.stdout)))
 }
@@ -813,8 +820,9 @@ async fn discover_servers(scan: &Option<BoundedCommand>) -> Result<Vec<LocalServ
             .collect())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    Err(FetchError::LocalSourceUnavailable(
+    Err(FetchError::known(
         "could not list processes: no native enumerator".into(),
+        crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
     ))
 }
 
@@ -829,8 +837,9 @@ async fn discover_ports(pid: i32) -> Result<Vec<u16>, FetchError> {
         .into_iter()
         .find(|p| std::path::Path::new(p).exists());
     let Some(lsof) = lsof else {
-        return Err(FetchError::LocalSourceUnavailable(
+        return Err(FetchError::known(
             "could not list listening ports: no lsof binary on this machine".to_string(),
+            crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
         ));
     };
     let scan = BoundedCommand::new(
@@ -866,8 +875,9 @@ async fn discover_ports(pid: i32) -> Result<Vec<u16>, FetchError> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 async fn discover_ports(_pid: i32) -> Result<Vec<u16>, FetchError> {
-    Err(FetchError::LocalSourceUnavailable(
+    Err(FetchError::known(
         "could not list listening ports: no native enumerator".into(),
+        crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
     ))
 }
 
@@ -2246,10 +2256,8 @@ struct RemoteQuotaBucket {
 /// next tick, and stale-serving through them is what the refresher already does
 /// correctly.
 fn summary_unavailable(error: &FetchError) -> bool {
-    matches!(
-        error,
-        FetchError::ProviderStatus(403 | 404, _) | FetchError::Unauthorized(_)
-    )
+    matches!(error, FetchError::ProviderStatus(403 | 404, _))
+        || error.is_legacy(crate::causes::Legacy::Unauthorized)
 }
 
 fn parse_remote_quota(body: &[u8]) -> Result<Usage, FetchError> {
@@ -2461,7 +2469,7 @@ pub struct AntigravityProvider {
     /// process scan admits one child at a time, so a second handle racing the
     /// first would otherwise be refused as "still running" and report a
     /// could-not-look error during an ordinary, healthy tick.
-    local_cache: tokio::sync::Mutex<Option<(std::time::Instant, Result<LocalProbe, String>)>>,
+    local_cache: tokio::sync::Mutex<Option<(std::time::Instant, Result<LocalProbe, FetchError>)>>,
     /// macOS uses bounded `ps`; other platforms enumerate natively. Tests can
     /// substitute a command to simulate a stalled process table.
     process_scan: Option<BoundedCommand>,
@@ -2605,7 +2613,12 @@ impl AntigravityProvider {
                 return FetchAttempt::failure(
                     None,
                     Some(PLUGIN_SOURCE.to_string()),
-                    FetchError::LocalSourceUnavailable(reason),
+                    FetchError::known(
+                        reason,
+                        crate::causes::KnownCause::NoRecentReading(
+                            crate::causes::Program::Antigravity,
+                        ),
+                    ),
                 );
             }
         };
@@ -2679,9 +2692,10 @@ impl AntigravityProvider {
         FetchAttempt::failure(
             observed,
             Some(PLUGIN_SOURCE.to_string()),
-            FetchError::LocalSourceUnavailable(
+            FetchError::known(
                 "no dated, recent Antigravity sidebar quota is available for this account"
                     .to_string(),
+                crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
             ),
         )
         .with_account_info(account_info)
@@ -2721,9 +2735,7 @@ impl AntigravityProvider {
                     if code_assist.rejects_client_for_consumer_tier() {
                         // Unauthorized publishes credential_rejected without claiming
                         // an HTTP 401, so this semantic refusal is not reported to the vault.
-                        return Err(FetchError::Unauthorized(
-                            "Google rejects this login's OAuth client for the account's plan; sign in again".to_string(),
-                        ));
+                        return Err(FetchError::known("Google rejects this login's OAuth client for the account's plan; sign in again".to_string(), crate::causes::KnownCause::SignInEnded));
                     }
                     note_code_assist_shape(&code_assist);
                 }
@@ -2982,7 +2994,7 @@ impl AntigravityProvider {
         let mut cache = self.local_cache.lock().await;
         if let Some((taken_at, probe)) = cache.as_ref() {
             if taken_at.elapsed() < Duration::from_secs(2) {
-                return probe.clone().map_err(FetchError::LocalSourceUnavailable);
+                return probe.clone();
             }
         }
 
@@ -2991,9 +3003,12 @@ impl AntigravityProvider {
         // discovery reuse its answer instead of starting their own.
         *cache = Some((
             std::time::Instant::now(),
-            probe.as_ref().cloned().map_err(|error| match error {
-                FetchError::LocalSourceUnavailable(reason) => reason.clone(),
-                other => other.to_string(),
+            probe.as_ref().cloned().map_err(|error| {
+                if error.is_legacy(crate::causes::Legacy::LocalUnavailable) {
+                    error.clone()
+                } else {
+                    FetchError::LocalSourceUnavailable(error.to_string())
+                }
             }),
         ));
         probe
@@ -3157,12 +3172,16 @@ impl UsageProvider for AntigravityProvider {
             // only to pick a message would double the `ps` children per fetch,
             // and on a stalled process table every extra one is a stuck child.
             if !probe.servers_found {
-                return Err(FetchError::LocalSourceUnavailable(
+                return Err(FetchError::known(
                     "no Antigravity language server or agy CLI process running".to_string(),
+                    crate::causes::KnownCause::ProgramNotRunning(
+                        crate::causes::Program::Antigravity,
+                    ),
                 ));
             }
-            Err(FetchError::LocalSourceUnavailable(
+            Err(FetchError::known(
                 "no Antigravity loopback port served quota".to_string(),
+                crate::causes::KnownCause::NoRecentReading(crate::causes::Program::Antigravity),
             ))
         }
         .await;
@@ -3480,7 +3499,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(could_not_look("list processes", &error), FetchError::LocalSourceUnavailable(reason) if reason.contains("could not list processes"))
+            could_not_look("list processes", &error)
+                .is_legacy(crate::causes::Legacy::LocalUnavailable)
+                && could_not_look("list processes", &error)
+                    .to_string()
+                    .contains("could not list processes")
         );
         assert!(linux_processes(&proc.0, uid, std::time::Instant::now()).is_err());
         assert!(linux_ports(&proc.0, 42, std::time::Instant::now()).is_err());
@@ -3687,7 +3710,7 @@ mod tests {
             .usage
             .expect_err("consumer-client refusal must withhold placeholder quota");
         assert_eq!(error.error_class(), "credential_rejected");
-        assert!(matches!(error, FetchError::Unauthorized(_)));
+        assert!(error.is_legacy(crate::causes::Legacy::Unauthorized));
         assert!(error.to_string().contains("OAuth client"));
         assert!(error.to_string().contains("sign in again"));
         assert_eq!(mock.preflight_requests.load(Ordering::Relaxed), 1);
@@ -5937,7 +5960,7 @@ mod plugin_lane_tests {
             .await
             .usage
             .expect_err("without a reading the plugin lane is unavailable");
-        assert!(matches!(error, FetchError::LocalSourceUnavailable(_)));
+        assert!(error.is_legacy(crate::causes::Legacy::LocalUnavailable));
         assert_eq!(classify(&error), FetchClass::Transient);
     }
 
@@ -6137,7 +6160,7 @@ mod plugin_lane_tests {
             let attempt = provider.fetch_handle(&handle).await;
             assert!(matches!(
                 attempt.usage,
-                Err(FetchError::LocalSourceUnavailable(_))
+                Err(ref error) if error.is_legacy(crate::causes::Legacy::LocalUnavailable)
             ));
             assert_eq!(attempt.value_observed_at, None);
         }
@@ -6280,7 +6303,7 @@ mod plugin_lane_tests {
             .usage
             .expect_err("no reading without the sidebar");
         assert!(
-            matches!(error, FetchError::LocalSourceUnavailable(_)),
+            error.is_legacy(crate::causes::Legacy::LocalUnavailable),
             "must not read as signed out (credential_absent), got {error:?}"
         );
     }
@@ -6440,7 +6463,7 @@ mod plugin_lane_tests {
             .usage
             .expect_err("a stale cache must fall through to paid-tier withholding");
 
-        assert!(matches!(error, FetchError::LocalSourceUnavailable(_)));
+        assert!(error.is_legacy(crate::causes::Legacy::LocalUnavailable));
         assert_eq!(attempt.value_observed_at, None);
     }
 
@@ -6466,7 +6489,7 @@ mod plugin_lane_tests {
             .usage
             .expect_err("account A's cache must not be published for account B");
 
-        assert!(matches!(error, FetchError::LocalSourceUnavailable(_)));
+        assert!(error.is_legacy(crate::causes::Legacy::LocalUnavailable));
         assert_eq!(attempt.value_observed_at, None);
     }
 
@@ -6594,7 +6617,7 @@ mod plugin_lane_tests {
                 .fetch_handle(&CredentialHandle::new("plugin:a@example.test"))
                 .await
                 .usage,
-            Err(FetchError::LocalSourceUnavailable(_))
+            Err(ref error) if error.is_legacy(crate::causes::Legacy::LocalUnavailable)
         ));
     }
 
@@ -6696,6 +6719,11 @@ mod plugin_lane_tests {
     fn local_unavailable_reason(attempt: FetchAttempt) -> String {
         match attempt.usage {
             Err(FetchError::LocalSourceUnavailable(reason)) => reason,
+            Err(FetchError::Known(known))
+                if known.cause.legacy() == crate::causes::Legacy::LocalUnavailable =>
+            {
+                known.detail
+            }
             other => panic!("expected LocalSourceUnavailable, got {other:?}"),
         }
     }

@@ -98,7 +98,7 @@ mod usage_watch_tests;
 /// next check; a tick already past its decision is not recalled.
 const CONFIG_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Answer `--version` / `--help` before anything else, and exit.
+/// Answer informational flags before reading settings or registering.
 ///
 /// This binary is normally SPAWNED BY THE DAEMON with a connection file, so
 /// every other path here assumes supervision. But an installer has to identify
@@ -125,6 +125,14 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
                         .expect("the manifest serializes for registration too"),
                 )
             }
+            Some("--causes") => {
+                return Some(
+                    quota_core::causes::list()
+                        .to_json()
+                        .trim_end_matches('\n')
+                        .to_owned(),
+                );
+            }
             Some("--help" | "-h") => {
                 return Some(format!(
                     "{name} {version}\n\n\
@@ -138,7 +146,8 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
                      FLAGS:\n    \
                        -V, --version    print the version and exit\n    \
                        -h, --help       print this message and exit\n    \
-                       --manifest       print the module manifest as JSON and exit\n\n\
+                       --manifest       print the module manifest as JSON and exit\n    \
+                       --causes         print the cause list as JSON and exit\n\n\
                      ENVIRONMENT:\n    \
                        SUBC_MODULE_ID   module id to register under (default: {module})\n\
                        CK_QUOTA_STATE_DIR  redemption journal directory",
@@ -1573,14 +1582,17 @@ async fn handle_usage_request(
             .unwrap_or_else(|p| p.into_inner())
             .contains(&(channel, epoch));
         if !admitted {
-            return send_route_error(
+            return send_route_error_body(
                 writer,
                 serve,
                 reply,
-                "forbidden",
                 // Wording pinned by the published phone vectors (quota-phone-v2.1,
                 // error-forbidden.json); the desktop admission is in the contract.
-                "usage.use_saved_reset requires reserved:callosum with fed-phone: harness",
+                reset_error_with_cause(
+                    "forbidden",
+                    "usage.use_saved_reset requires reserved:callosum with fed-phone: harness",
+                    quota_core::causes::UsageCause::NotFromHere,
+                ),
             )
             .await;
         }
@@ -1617,17 +1629,24 @@ async fn handle_usage_request(
                 .as_deref()
                 .is_some_and(|kind| quota_core::claude_resets::known_kind(kind).is_some())
             {
-                return send_route_error(
-                    writer,
-                    serve,
-                    reply,
-                    "invalid_request",
-                    &format!(
-                        "kind is required for claude and must be one of {}",
-                        quota_core::claude_resets::KINDS.join(", ")
-                    ),
-                )
-                .await;
+                let message = format!(
+                    "kind is required for claude and must be one of {}",
+                    quota_core::claude_resets::KINDS.join(", ")
+                );
+                if kind.is_none() {
+                    return send_route_error_body(
+                        writer,
+                        serve,
+                        reply,
+                        reset_error_with_cause(
+                            "invalid_request",
+                            &message,
+                            quota_core::causes::UsageCause::KindNeeded,
+                        ),
+                    )
+                    .await;
+                }
+                return send_route_error(writer, serve, reply, "invalid_request", &message).await;
             }
             if !quota_core::claude_resets::valid_request_id(&request_id) {
                 return send_route_error(
@@ -1655,7 +1674,18 @@ async fn handle_usage_request(
             )
             .await
         {
-            Ok((outcome, redeemed_at)) => {
+            Ok((outcome, redeemed_at, no_reset_left)) => {
+                let mut body = saved_reset_reply(
+                    outcome,
+                    &request_id,
+                    &quota_core::rfc3339_canonical(redeemed_at),
+                    person_id.as_deref(),
+                );
+                if no_reset_left || outcome == quota_core::codex_resets::ConsumeOutcome::NoCredit {
+                    body["result"]["causes"] =
+                        json!(quota_core::causes::UsageCause::NoResetLeft { provider }
+                            .to_wire(Some(quota_core::causes::Started::from("no"))));
+                }
                 let response = Frame::build_with_version(
                     ver,
                     FrameType::Response,
@@ -1663,13 +1693,7 @@ async fn handle_usage_request(
                     channel,
                     epoch,
                     corr,
-                    serde_json::to_vec(&saved_reset_reply(
-                        outcome,
-                        &request_id,
-                        &quota_core::rfc3339_canonical(redeemed_at),
-                        person_id.as_deref(),
-                    ))
-                    .map_err(ModuleError::Json)?,
+                    serde_json::to_vec(&body).map_err(ModuleError::Json)?,
                 )
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
                 serve.record_served();
@@ -2002,7 +2026,7 @@ fn saved_reset_error_body(
             "person_required",
             "this account has one row per person; name the person_id".to_string(),
         ),
-        RecentlyReset(_) => (
+        RecentlyReset(_) | RecentlySpent(_) => (
             "recently_reset",
             "account has a reservation within 30 minutes".to_string(),
         ),
@@ -2010,8 +2034,13 @@ fn saved_reset_error_body(
             "recently_reset",
             "Anthropic reports this account's saved resets are cooling down".to_string(),
         ),
-        ProviderRefused(_) | ProviderDeclined { .. } => ("provider_refused", refused.to_string()),
-        ProviderUnavailable(_) => (
+        ProviderRefused(_) | UndecidedRefusal(_) | ProviderDeclined { .. } => {
+            ("provider_refused", refused.to_string())
+        }
+        ProviderUnavailable(_)
+        | UnavailableRefusal(_)
+        | ResetAnswerMissing(_)
+        | ResetNotRecorded(_) => (
             "provider_unavailable",
             "saved reset is temporarily unavailable; retry the same request_id".to_string(),
         ),
@@ -2025,20 +2054,117 @@ fn saved_reset_error_body(
     // Structured details ride in subc's own `ErrorBody.detail` field, so any
     // reader decoding the fleet's error type (callosum's relay to the phone)
     // keeps them. A hand-added member of another name would be dropped.
-    let detail = match error {
-        RecentlyReset(at) => Some(json!({"last_reset_at": quota_core::rfc3339_canonical(at)})),
+    let cause = saved_reset_error_cause(&error, provider);
+    let mut detail = match error {
+        RecentlyReset(at) | RecentlySpent(at) => {
+            Some(json!({"last_reset_at": quota_core::rfc3339_canonical(at)}))
+        }
         ProviderCooldown(Some(until)) => {
             Some(json!({"cooldown_until": quota_core::rfc3339_canonical(until)}))
         }
-        ProviderRefused(excerpt) => Some(json!({"excerpt": excerpt})),
+        ProviderRefused(excerpt) | UndecidedRefusal(excerpt) => Some(json!({"excerpt": excerpt})),
         ProviderDeclined { result, reason } => Some(json!({"result": result, "reason": reason})),
         _ => None,
     };
+    if let Some((cause, started)) = cause {
+        detail.get_or_insert_with(|| json!({}))["causes"] = json!(cause.to_wire(Some(started)));
+    }
     let mut body = ErrorBody::new(code, &message);
     if let Some(detail) = detail {
         body = body.with_detail(detail);
     }
     serde_json::to_value(body).expect("error bodies serialize")
+}
+
+fn reset_error_with_cause(
+    code: &str,
+    message: &str,
+    cause: quota_core::causes::UsageCause,
+) -> serde_json::Value {
+    let body = ErrorBody::new(code, message).with_detail(json!({
+        "causes": cause.to_wire(Some(quota_core::causes::Started::from("no"))),
+    }));
+    serde_json::to_value(body).expect("error bodies serialize")
+}
+
+fn saved_reset_error_cause(
+    error: &quota_core::codex_resets::SavedResetError,
+    provider_id: &str,
+) -> Option<(quota_core::causes::UsageCause, quota_core::causes::Started)> {
+    use quota_core::{
+        causes::{Program, Started, UsageCause},
+        codex_resets::SavedResetError::*,
+    };
+    let provider = provider_id.to_owned();
+    let quote = |words: &str| {
+        let text: String = words
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        (!text.is_empty()).then_some(text)
+    };
+    let (cause, started) = match error {
+        UnknownAccount => (UsageCause::AccountGone, Started::NO),
+        PersonRequired => (UsageCause::PersonNeeded, Started::NO),
+        RecentlySpent(at) => (
+            UsageCause::ResetUsedRecently {
+                provider,
+                until: at
+                    .checked_add_signed(chrono::Duration::seconds(
+                        quota_core::codex_resets::SPEND_BOUND_SECS,
+                    ))
+                    .and_then(quota_core::causes::unix_millis),
+            },
+            Started::NO,
+        ),
+        ProviderCooldown(until) => (
+            UsageCause::ResetUsedRecently {
+                provider,
+                until: until.and_then(quota_core::causes::unix_millis),
+            },
+            Started::NO,
+        ),
+        ProviderRefused(excerpt) => (
+            UsageCause::ResetRefused {
+                provider,
+                said: quote(excerpt),
+            },
+            Started::NO,
+        ),
+        ProviderDeclined { reason, .. } => (
+            UsageCause::ResetRefused {
+                provider,
+                said: reason.as_deref().and_then(quote),
+            },
+            Started::NO,
+        ),
+        UnavailableRefusal(_) => (
+            UsageCause::ResetRefused {
+                provider,
+                said: None,
+            },
+            Started::NO,
+        ),
+        UndecidedRefusal(_) | ResetAnswerMissing(_) => (
+            UsageCause::ResetAnswerMissing { provider },
+            Started::UNKNOWN,
+        ),
+        ResetNotRecorded(_) => (UsageCause::ResetNotRecorded { provider }, Started::YES),
+        LocalSourceUnavailable => (
+            UsageCause::LocalFileUnreadable {
+                program: Program::Codex,
+            },
+            Started::NO,
+        ),
+        ProviderUnavailable(_) | RecentlyReset(_) | InvalidRequest(_) | UnsupportedProvider => {
+            return None
+        }
+    };
+    Some((cause, Started::from(started)))
 }
 
 async fn send_route_error_body(

@@ -540,7 +540,11 @@ pub(crate) fn value_time_supersedes(
 /// Classify a fetch failure for stale-serving and scheduling.
 pub fn classify(err: &FetchError) -> FetchClass {
     match err {
-        FetchError::Upstream(_) | FetchError::UpstreamAction(_) => FetchClass::Transient,
+        FetchError::Upstream(_) | FetchError::Unreachable(_) | FetchError::UpstreamAction(_) => FetchClass::Transient,
+        FetchError::Known(known) => match known.cause.legacy() {
+            crate::causes::Legacy::Upstream | crate::causes::Legacy::LocalUnavailable => FetchClass::Transient,
+            crate::causes::Legacy::Unusable | crate::causes::Legacy::Unauthorized => FetchClass::NonTransient,
+        },
         // The local program may be running again at any moment, so a cached
         // window keeps being served rather than being replaced by a degraded
         // entry every time someone closes an application.
@@ -650,6 +654,7 @@ fn healthy_entry(
         // "ok" sentinel: the field answers why an entry is degraded, and a
         // healthy entry is not.
         error_class: None,
+        causes: None,
         // Set at READ time, not here. This entry is built from a successful
         // fetch, and whether it is later served through a failure is a property
         // of the slot at the moment it is read -- storing it now would freeze
@@ -1856,6 +1861,8 @@ mod tests {
             pools: None,
             relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
+            vault_failure: None,
+            credential_kind: None,
             rate_limited: None,
             retry_after: None,
             limit_reading: None,

@@ -17,27 +17,45 @@ const FETCHED_AT: &str = "2026-01-15T12:00:00Z";
 const FAILED_AT: &str = "2026-01-15T12:05:00Z";
 const WATCH_EPOCH: &str = "00000000-0000-4000-8000-000000000001";
 
-fn legacy_usage_checksums(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+fn legacy_usage_checksums(files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    with_checksums(project_legacy(files, true))
+}
+
+fn project_legacy(mut files: Vec<(String, Vec<u8>)>, strip_names: bool) -> Vec<(String, Vec<u8>)> {
     // Keep the older published vectors byte-for-byte; the newest set pins the
     // exact handler response including the optional vault names.
     for (name, bytes) in &mut files {
-        if !name.starts_with("usage-get") || !name.ends_with(".json") {
+        if !name.ends_with(".json") {
             continue;
         }
         let mut reply: Value = serde_json::from_slice(bytes).unwrap();
         let mut changed = false;
-        if let Some(rows) = reply["result"].as_array_mut() {
+        if let Some(rows) = reply.get_mut("result").and_then(Value::as_array_mut) {
             for entry in rows {
                 let entry = entry.as_object_mut().unwrap();
-                changed |= entry.remove("label").is_some();
-                changed |= entry.remove("sameKey").is_some();
+                changed |= entry.remove("causes").is_some();
+                if strip_names {
+                    changed |= entry.remove("label").is_some();
+                    changed |= entry.remove("sameKey").is_some();
+                }
+            }
+        }
+        if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+            changed |= result.remove("causes").is_some();
+        }
+        if let Some(detail) = reply.get_mut("detail").and_then(Value::as_object_mut) {
+            if detail.remove("causes").is_some() {
+                changed = true;
+                if detail.is_empty() {
+                    reply.as_object_mut().unwrap().remove("detail");
+                }
             }
         }
         if changed {
             *bytes = serde_json::to_vec(&reply).unwrap();
         }
     }
-    with_checksums(files)
+    files
 }
 
 struct VectorProvider {
@@ -791,7 +809,7 @@ async fn generated_v6_files() -> Vec<(String, Vec<u8>)> {
         "bus-change.json".into(),
         std::fs::read(bus).expect("generate the bus sample first"),
     ));
-    with_checksums(files)
+    with_checksums(project_legacy(files, false))
 }
 
 #[tokio::test(start_paused = true)]
@@ -801,4 +819,106 @@ async fn committed_quota_wire_v6_vectors_match() {
         generated_v6_files().await,
         "committed_quota_wire_v6_vectors_match",
     );
+}
+
+const V7_README: &str = "# Quota wire v7: structured causes\n\n\
+`usage-get.json` shows a failed row and a stale row with its last good figures.\n\
+`error-kind_needed.json` is a refusal before sending a consume request;\n\
+`error-reset_refused.json` is a decided refusal from the provider.\n\
+`error-reset_answer_missing.json` follows a consume POST that received no reply.\n\
+`nothing-to-reset.json` comes from a complete, empty grant inventory. The receipt\n\
+time is pinned to keep this sample independent of the test clock.\n\n\
+These are synthetic accounts and a loopback provider, not live quotas or resets.\n";
+
+#[tokio::test]
+async fn committed_quota_wire_v7_vectors_match() {
+    use super::claude_saved_reset_tests::{
+        claude_fixture, claude_fixture_with_grants, claude_params, RESOLVED_AT,
+    };
+    use super::saved_reset_tests::{bind, call, callosum};
+    let rows = vector_registry().await;
+    let mut wire = Wire::with_registry(false, 65536, rows).await;
+    wire.send(request(5, 1, 702, USAGE_GET_OP, false)).await;
+    let usage = wire.recv().await;
+    assert_eq!(usage.header.ty, FrameType::Response);
+    let parsed: Value = serde_json::from_slice(&usage.body).unwrap();
+    let entries = parsed["result"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| entry["usage"].is_null() && entry["causes"].is_array()));
+    assert!(entries.iter().any(|entry| entry["stale"].is_object()
+        && entry["usage"].is_object()
+        && entry["causes"].is_array()));
+    let mut files = vec![
+        ("README.md".into(), V7_README.as_bytes().to_vec()),
+        ("usage-get.json".into(), usage.body),
+    ];
+    wire.stop().await;
+    wire.finish().await;
+
+    let live = claude_fixture().await;
+    let mut wire = Wire::with_registry(false, 65536, live.registry.clone()).await;
+    bind(&mut wire, 1, callosum(), Some("fed-phone:synthetic-fp")).await;
+    let mut no_kind = claude_params();
+    no_kind.as_object_mut().unwrap().remove("kind");
+    let no_kind = call(&mut wire, 1, no_kind).await;
+    assert_reset_cause(&no_kind, "invalid_request", "kind_needed", "no");
+    assert!(live.server.redeems().is_empty());
+    files.push(("error-kind_needed.json".into(), no_kind.body));
+
+    live.server
+        .set_reply(200, r#"{"result":"ineligible","reason":"tier"}"#);
+    let refused = call(&mut wire, 1, claude_params()).await;
+    assert_reset_cause(&refused, "provider_refused", "reset_refused", "no");
+    files.push(("error-reset_refused.json".into(), refused.body));
+
+    live.server.drop_redeem_replies();
+    let no_answer = call(&mut wire, 1, claude_params()).await;
+    assert_reset_cause(
+        &no_answer,
+        "provider_unavailable",
+        "reset_answer_missing",
+        "unknown",
+    );
+    assert_eq!(live.server.redeems().len(), 2);
+    files.push(("error-reset_answer_missing.json".into(), no_answer.body));
+    wire.stop().await;
+    wire.finish().await;
+
+    let empty =
+        claude_fixture_with_grants(quota_core::claude_resets::mock::eligible(vec![], None)).await;
+    let mut wire = Wire::with_registry(false, 65536, empty.registry.clone()).await;
+    bind(&mut wire, 1, callosum(), Some("fed-phone:synthetic-fp")).await;
+    let reply = call(&mut wire, 1, claude_params()).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert!(empty.server.redeems().is_empty());
+    let mut body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["result"]["outcome"], "nothing_to_reset");
+    assert_eq!(body["result"]["causes"][0]["code"], "no_reset_left");
+    assert_eq!(body["result"]["causes"][0]["started"], "no");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(body["result"]["redeemed_at"].as_str().unwrap())
+            .is_ok()
+    );
+    body["result"]["redeemed_at"] = json!(RESOLVED_AT);
+    files.push((
+        "nothing-to-reset.json".into(),
+        serde_json::to_vec(&body).unwrap(),
+    ));
+    wire.stop().await;
+    wire.finish().await;
+
+    assert_committed_vectors(
+        "quota-wire-v7",
+        with_checksums(files),
+        "committed_quota_wire_v7_vectors_match",
+    );
+}
+
+fn assert_reset_cause(frame: &Frame, outer: &str, code: &str, started: &str) {
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], outer);
+    assert_eq!(body["detail"]["causes"][0]["code"], code);
+    assert_eq!(body["detail"]["causes"][0]["started"], started);
 }

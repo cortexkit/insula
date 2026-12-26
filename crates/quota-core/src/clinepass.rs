@@ -69,7 +69,12 @@ fn no_plan_or(error: FetchError) -> FetchError {
     const NO_PLAN: &str = "no plan history found";
     let no_plan = match &error {
         FetchError::ProviderStatus(404, body) => body.contains(NO_PLAN),
-        FetchError::Upstream(message) => message.contains("404") && message.contains(NO_PLAN),
+        FetchError::Upstream(message) | FetchError::Unreachable(message) => {
+            message.contains("404") && message.contains(NO_PLAN)
+        }
+        FetchError::Known(known) if known.cause.legacy() == crate::causes::Legacy::Upstream => {
+            known.detail.contains("404") && known.detail.contains(NO_PLAN)
+        }
         _ => false,
     };
     if no_plan {

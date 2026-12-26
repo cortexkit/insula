@@ -267,8 +267,9 @@ fn console_cookies(jar: &CookieJar) -> Result<String, FetchError> {
             .insert(name, &cookie.value)
             .is_some_and(|previous| previous != cookie.value)
         {
-            return Err(FetchError::CredentialUnusable(
+            return Err(FetchError::known(
                 "Store one session of mimo.mi.com again. This one mixes two sign-ins.".to_string(),
+                crate::causes::KnownCause::KeyUnreadable,
             ));
         }
     }
@@ -579,9 +580,10 @@ impl UsageProvider for MimoProvider {
             return FetchAttempt::failure(
                 None,
                 Some("vault".to_string()),
-                FetchError::CredentialUnusable(
+                FetchError::known(
                     "Store a mimo.mi.com session as cookie:mimo.mi.com. The old console is closed."
                         .to_string(),
+                    crate::causes::KnownCause::KeyUnreadable,
                 ),
             );
         }

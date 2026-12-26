@@ -158,8 +158,9 @@ fn normalize(body: &[u8], region: Region) -> Result<(Option<String>, Pool), Fetc
         // As with HTTP 410, this is a query refusal, not zero credit.
         20092 => return Err(retired()),
         30014 => {
-            return Err(FetchError::Unauthorized(
+            return Err(FetchError::known(
                 "siliconflow: API key rejected".to_string(),
+                crate::causes::KnownCause::KeyRefused,
             ))
         }
         20000
@@ -248,14 +249,16 @@ fn check_console_status(response: &HttpResponse) -> Result<(), FetchError> {
         || ((300..400).contains(&status)
             && response.header("location").is_some_and(is_login_redirect))
     {
-        return Err(FetchError::Unauthorized(
+        return Err(FetchError::known(
             "siliconflow: sign in to the China console and re-capture the cookie".into(),
+            crate::causes::KnownCause::WebLoginEnded(crate::causes::LoginLegacy::Unauthorized),
         ));
     }
     match status {
         200 => Ok(()),
-        403 => Err(FetchError::Upstream(
+        403 => Err(FetchError::known(
             "siliconflow: console balance forbidden; check the account's billing access".into(),
+            crate::causes::KnownCause::Refused,
         )),
         _ => Err(FetchError::Upstream(format!(
             "siliconflow: console balance query returned HTTP {status}"

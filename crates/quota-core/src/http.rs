@@ -95,7 +95,7 @@ pub(crate) fn transport_error(error: reqwest::Error) -> FetchError {
         parts.push(cause.to_string());
         source = cause.source();
     }
-    FetchError::Upstream(parts.join(": "))
+    FetchError::Unreachable(parts.join(": "))
 }
 
 /// How far to walk a transport error's source chain.
@@ -152,10 +152,10 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FetchError {
 
 fn status_error_from_excerpt(status: u16, excerpt: &str) -> FetchError {
     let detail = status_detail(status, excerpt);
-    if status == 401 || status == 403 {
-        FetchError::Unauthorized(detail)
-    } else {
-        FetchError::Upstream(detail)
+    match status {
+        401 | 403 => FetchError::Unauthorized(detail),
+        429 => FetchError::known(detail, crate::causes::KnownCause::ProviderAsksToWait(None)),
+        _ => FetchError::Upstream(detail),
     }
 }
 
@@ -712,8 +712,9 @@ impl JsonRequest {
     ///
     /// Error mapping (uniform silent-degrade contract):
     /// - 401/403 → [`FetchError::Unauthorized`]
+    /// - 429 → [`FetchError::Known`] with the old upstream error class
     /// - other non-2xx → [`FetchError::Upstream`] (with a short body excerpt)
-    /// - transport/timeout → [`FetchError::Upstream`]
+    /// - transport/timeout → [`FetchError::Unreachable`]
     /// - 2xx with an empty body → [`FetchError::Upstream`] (see below)
     pub async fn send(self, client: &reqwest::Client) -> Result<Vec<u8>, FetchError> {
         // The empty-body rule is applied by `send_full`, which every classifying
@@ -726,6 +727,24 @@ impl JsonRequest {
     /// `x-ratelimit-reset-*`). Same uniform error mapping as [`send`](Self::send).
     pub async fn send_full(self, client: &reqwest::Client) -> Result<HttpResponse, FetchError> {
         let raw = self.send_raw(client).await?;
+        if raw.status == 429 {
+            let now = chrono::Utc::now();
+            let until = raw
+                .header("retry-after")
+                .and_then(|value| retry_after_seconds(value, now))
+                .filter(|&seconds| {
+                    u64::try_from(seconds).is_ok_and(|seconds| {
+                        Duration::from_secs(seconds) <= crate::refresh::RETRY_AFTER_SANITY_LIMIT
+                    })
+                })
+                .and_then(chrono::Duration::try_seconds)
+                .and_then(|delay| now.checked_add_signed(delay))
+                .and_then(crate::causes::unix_millis);
+            return Err(FetchError::known(
+                status_detail(429, &refusal_excerpt(&raw.body)),
+                crate::causes::KnownCause::ProviderAsksToWait(until),
+            ));
+        }
         if !(200..300).contains(&raw.status) {
             return Err(status_error(raw.status, &raw.body));
         }
@@ -1138,7 +1157,7 @@ mod tests {
             .await
             .expect_err("a connection to a closed port must fail");
 
-        let FetchError::Upstream(message) = transport_error(error) else {
+        let FetchError::Unreachable(message) = transport_error(error) else {
             panic!("a transport failure is transient, not a verdict on the credential");
         };
 
@@ -1645,7 +1664,7 @@ mod tests {
         assert!(!text.contains("127.0.0.1"), "host leaked: {text}");
         // Not vacuous: the error still describes the failure, so this cannot
         // pass by producing an empty string.
-        assert!(matches!(error, FetchError::Upstream(_)));
+        assert!(matches!(error, FetchError::Unreachable(_)));
         assert!(!text.is_empty());
         assert!(text.contains("error sending request"), "unexpected: {text}");
     }

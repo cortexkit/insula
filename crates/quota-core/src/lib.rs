@@ -16,6 +16,7 @@ pub mod amp;
 pub mod anthropic;
 pub mod antigravity;
 pub mod call_observations;
+pub mod causes;
 pub mod chatbox;
 pub mod claude_console;
 pub mod claude_resets;
@@ -319,11 +320,10 @@ fn withhold_expired_reading(
     let error = provider::FetchError::LocalSourceUnavailable(
         "the last local reading is too old to describe the current quota".to_string(),
     );
-    slot.entry = Some(ProviderUsage::degraded_with_class(
-        &key.provider,
-        &error,
-        error.error_class(),
-    ));
+    let mut entry = ProviderUsage::degraded_with_class(&key.provider, &error, error.error_class());
+    entry.causes = causes::Program::for_provider(&key.provider)
+        .map(|program| causes::UsageCause::NoRecentReading { program }.to_wire(None));
+    slot.entry = Some(entry);
     slot.status = SlotStatus::Degraded;
 }
 
@@ -1218,7 +1218,11 @@ impl Registry {
         request_id: &str,
         kind: Option<&str>,
     ) -> Result<
-        (codex_resets::ConsumeOutcome, chrono::DateTime<chrono::Utc>),
+        (
+            codex_resets::ConsumeOutcome,
+            chrono::DateTime<chrono::Utc>,
+            bool,
+        ),
         codex_resets::SavedResetError,
     > {
         use codex_resets::SavedResetError;
@@ -1239,7 +1243,7 @@ impl Registry {
         if let Some(journal) = fetcher.fetcher.reset_journal() {
             use codex_resets::KnownRequest;
             match journal.known_request(provider, account, person.as_deref(), request_id) {
-                Ok(Some(KnownRequest::Answered(outcome, at))) => return Ok((outcome, at)),
+                Ok(Some(KnownRequest::Answered(outcome, at))) => return Ok((outcome, at, false)),
                 Ok(Some(KnownRequest::Unfinished { person_id })) => person = person.or(person_id),
                 Ok(None) => {}
                 Err(error) => return Err(SavedResetError::ProviderUnavailable(error.to_string())),
@@ -1304,10 +1308,13 @@ impl Registry {
             .fetcher
             .use_saved_reset(&key.handle, &id, seat_person.as_deref(), request_id, kind)
             .await;
+        let result_with_facts = result
+            .result
+            .map(|(outcome, at)| (outcome, at, result.no_reset_left));
         // The sign-in that was asked is gone or somebody else's since its last poll.
-        let replaced = matches!(result.result, Err(SavedResetError::UnknownAccount));
+        let replaced = matches!(result_with_facts, Err(SavedResetError::UnknownAccount));
         if !(result.consume_attempted || replaced) {
-            return result.result;
+            return result_with_facts;
         }
         let held_by_another = {
             let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
@@ -1321,7 +1328,7 @@ impl Registry {
         };
         self.saved_resets.want_turn();
         match replaced {
-            false => result.result,
+            false => result_with_facts,
             // After that poll, a repeat finds the other sign-in.
             true if held_by_another => Err(SavedResetError::ProviderUnavailable(
                 "the sign-in was replaced".into(),
@@ -1487,6 +1494,9 @@ impl Registry {
                 #[cfg(test)]
                 before_fetched_at_format();
                 entry.fetched_at = fetched_at;
+                if stale.is_none() && entry.error.is_none() {
+                    entry.causes = None;
+                }
                 entry.stale = stale;
             }
         }
@@ -2381,7 +2391,11 @@ impl Registry {
             if account.is_some() {
                 refused.credential_resolution = provider::CredentialResolution::Verified;
             }
+            let causes = causes::for_attempt(&key.provider, &key.handle, &refused, None, None, now);
             let mut next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            if let Some(entry) = &mut next.entry {
+                entry.causes = causes;
+            }
             // The listing itself says whose sign-in ended, so nothing is left to
             // confirm, and the entry holds no reading that could be another's.
             next.label_in_flux &= account.is_none();

@@ -138,9 +138,10 @@ fn app_auth_db_path_from(
             // kept rather than an absent or broken credential.
             cortexkit_paths::env_absolute_path(&crate::env::LookupEnv(lookup), "APPDATA")
                 .map_err(|_| {
-                    FetchError::LocalSourceUnavailable(
+                    FetchError::known(
                         "cursor app auth store: APPDATA is set but not an absolute path"
                             .to_string(),
+                        crate::causes::KnownCause::unreadable_file(crate::causes::Program::Cursor),
                     )
                 })?
                 .or(home.map(|home| home.join("AppData").join("Roaming")))

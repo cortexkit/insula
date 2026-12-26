@@ -579,7 +579,7 @@ fn a_merged_row_spend_holds_every_seat_after_the_split() {
                         reset_now() + chrono::Duration::minutes(5)
                     )
                     .unwrap(),
-                ManualReservation::RecentlyReset(_)
+                ManualReservation::RecentlySpent(_)
             ),
             "{seat} must be held by the merged-row spend"
         );
@@ -611,7 +611,7 @@ fn a_seat_spend_holds_the_merged_row_after_a_merge() {
                 reset_now() + chrono::Duration::minutes(5)
             )
             .unwrap(),
-        ManualReservation::RecentlyReset(_)
+        ManualReservation::RecentlySpent(_)
     ));
 }
 
@@ -733,7 +733,7 @@ fn an_old_journal_record_without_a_person_loads_as_the_merged_form() {
         journal
             .reserve_manual(&first_seat(), "seat-0001", reset_now())
             .unwrap(),
-        ManualReservation::RecentlyReset(_)
+        ManualReservation::RecentlySpent(_)
     ));
 }
 

@@ -176,13 +176,15 @@ fn normalize(body: &[u8], workspace_id: &str) -> Result<Usage, FetchError> {
 fn check_status(status: u16) -> Result<(), FetchError> {
     match status {
         200 => Ok(()),
-        401 => Err(FetchError::Unauthorized(
+        401 => Err(FetchError::known(
             "OpenDesign session expired; sign in again at https://open-design.ai/cloud/login"
                 .into(),
+            crate::causes::KnownCause::WebLoginEnded(crate::causes::LoginLegacy::Unauthorized),
         )),
         // Signing in again cannot grant billing permission to the same login.
-        403 => Err(FetchError::CredentialUnusable(
+        403 => Err(FetchError::known(
             "OpenDesign login lacks billing access; ask the workspace owner for it".into(),
+            crate::causes::KnownCause::NeedsOwner,
         )),
         _ => Err(FetchError::Upstream(format!(
             "OpenDesign request failed (HTTP {status}); try again later"

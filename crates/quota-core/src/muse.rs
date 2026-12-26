@@ -164,8 +164,9 @@ fn parse(body: &[u8]) -> Result<Reading, FetchError> {
     if response.require_payment == Some(true) {
         // Somebody has to act, so this isn't an account without a quota: readers
         // hide those.
-        return Err(FetchError::CredentialUnusable(
+        return Err(FetchError::known(
             "Add a payment method at https://dev.meta.ai for Muse Code.".to_string(),
+            crate::causes::KnownCause::PaymentMethodMissing,
         ));
     }
     if response.is_subs_active != Some(true) {
@@ -418,17 +419,18 @@ impl MuseProvider {
         }
         let env = Arc::clone(&self.env);
         let home = crate::env::home_dir_from(move |key| env(key)).ok_or_else(|| {
-            FetchError::LocalSourceUnavailable(
+            FetchError::known(
                 "home directory unresolved, so the Muse CLI login can't be located".to_string(),
+                crate::causes::KnownCause::unreadable_file(crate::causes::Program::Muse),
             )
         })?;
         Ok(home.join(".config/muse/auth.json"))
     }
 
     /// The device token from the environment or the Muse CLI's metadata file.
-    fn local_token(&self) -> Result<String, FetchError> {
+    fn local_token(&self) -> Result<(String, bool), FetchError> {
         if let Some(token) = crate::env::first_env_from(&[TOKEN_ENV], |key| (self.env)(key)) {
-            return Ok(token);
+            return Ok((token, false));
         }
         let path = self.auth_path()?;
         let text = match std::fs::read_to_string(&path) {
@@ -441,9 +443,10 @@ impl MuseProvider {
             // Couldn't look is not "nobody signed in": an absent class would let a
             // consumer drop the account.
             Err(error) => {
-                return Err(FetchError::LocalSourceUnavailable(format!(
-                    "Muse CLI login file unreadable: {error}"
-                )));
+                return Err(FetchError::known(
+                    format!("Muse CLI login file unreadable: {error}"),
+                    crate::causes::KnownCause::unreadable_file(crate::causes::Program::Muse),
+                ));
             }
         };
         let file: AuthFile = serde_json::from_str(&text).map_err(|error| {
@@ -455,7 +458,7 @@ impl MuseProvider {
             ));
         };
         if let Some(token) = trimmed(login.access_token) {
-            return Ok(token);
+            return Ok((token, true));
         }
         // insula reads no OS credential store by design, so a CLI login kept
         // there gives it nothing to use: the same as no login. Reporting it as
@@ -495,9 +498,10 @@ impl MuseProvider {
         if !token.starts_with(DEVICE_TOKEN_PREFIX) {
             // A dashboard `LLM_` key or a minted `LLM|` inference key: Meta refuses
             // both on this endpoint, so asking would only record a rejection.
-            let error = FetchError::CredentialUnusable(
+            let error = FetchError::known(
                 "Use the token of `muse login` (it begins with dca:). This one is another kind."
                     .to_string(),
+                crate::causes::KnownCause::KeyUnreadable,
             );
             return (
                 FetchAttempt::failure(None, Some(source.to_string()), error),
@@ -657,11 +661,17 @@ impl UsageProvider for MuseProvider {
         if handle.is_vault() {
             return self.fetch_vault(handle).await;
         }
-        let token = match self.local_token() {
+        let (token, from_cli) = match self.local_token() {
             Ok(token) => token,
             Err(error) => return FetchAttempt::failure(None, None, error),
         };
-        self.fetch_with_token(&token, "api", None, false).await.0
+        let mut attempt = self.fetch_with_token(&token, "api", None, false).await.0;
+        if from_cli {
+            attempt.credential_kind = Some(crate::causes::CredentialKind::Local(
+                crate::causes::Program::Muse,
+            ));
+        }
+        attempt
     }
 }
 
@@ -923,7 +933,10 @@ pub(crate) mod tests {
     #[test]
     fn the_environment_token_wins_over_the_cli_file() {
         let provider = provider(env_with(&[(TOKEN_ENV, "dca:from-env")]));
-        assert_eq!(provider.local_token().unwrap(), "dca:from-env");
+        assert_eq!(
+            provider.local_token().unwrap(),
+            ("dca:from-env".into(), false)
+        );
     }
 
     #[test]
@@ -936,7 +949,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let provider = provider(env_with(&[(AUTH_PATH_ENV, path.to_str().unwrap())]));
-        assert_eq!(provider.local_token().unwrap(), "dca:inline");
+        assert_eq!(provider.local_token().unwrap(), ("dca:inline".into(), true));
     }
 
     /// The CLI default on macOS: the file names the login, the token lives in

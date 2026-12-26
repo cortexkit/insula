@@ -218,6 +218,7 @@ impl UsageProvider for WithReset {
         crate::codex_resets::SavedResetResult {
             result: Ok((ConsumeOutcome::Reset, Utc::now())),
             consume_attempted: true,
+            no_reset_left: false,
         }
     }
 }
@@ -538,6 +539,81 @@ async fn an_account_stays_as_stale_while_the_vault_withholds_its_sign_in() {
         assert_eq!(row.usage.is_some(), stays, "{case}");
         assert_eq!(row.stale.is_some(), stays, "{case}");
         assert_eq!(row.account.as_deref(), stays.then_some("acct-1"), "{case}");
+        let expected = match error {
+            Locked => "vault_locked",
+            Transient | Unreachable | Unavailable => "vault_silent",
+            Corrupt | AuthRequired => "sign_in_ended",
+            _ => unreachable!("unlisted fixture"),
+        };
+        assert_eq!(row.causes.as_ref().unwrap()[0].code, expected, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn causes_of_a_locked_vault_are_the_same_on_three_stale_rows() {
+    struct ThreeSignIns(ReadsVault);
+    #[async_trait]
+    impl UsageProvider for ThreeSignIns {
+        fn name(&self) -> &str {
+            "claude"
+        }
+
+        fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+            self.0.handles()
+        }
+
+        async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+            let mut attempt = self.0.fetch_handle(handle).await;
+            if attempt.usage.is_ok() {
+                attempt.observed = Some(AccountObservation::new(
+                    Some(handle.stable_id().rsplit(':').next().unwrap().into()),
+                    Some(1),
+                ));
+            }
+            attempt
+        }
+    }
+
+    let rows = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| scoped_row_for_account(&format!("oauth:anthropic:{name}"), "oauth", name))
+        .collect();
+    let vault = Arc::new(OneSignIn::default());
+    *vault.listing.lock().unwrap() = Some(Ok(scoped_snapshot(1, rows)));
+    let source: Arc<dyn CredentialSource> = vault.clone();
+    let loader = Arc::new(VaultHandleLoader::default());
+    let registry = scoped_registry(
+        vec![Box::new(ThreeSignIns(ReadsVault {
+            source: source.clone(),
+            loader: loader.clone(),
+        }))],
+        loader,
+        source,
+    );
+    tick(&registry).await;
+    let before = registry.get_usage(None).await;
+    assert_eq!(before.len(), 3);
+    assert!(before
+        .iter()
+        .all(|row| row.causes.is_none() && row.usage.is_some()));
+
+    *vault.fails_with.lock().unwrap() = Some(VaultGetError::Locked);
+    *vault.listing.lock().unwrap() = Some(Err(VaultGetError::Locked));
+    tokio::time::advance(Duration::from_secs(180)).await;
+    tick(&registry).await;
+    let after = registry.get_usage(None).await;
+    assert_eq!(after.len(), 3);
+    for row in after {
+        let old = before
+            .iter()
+            .find(|old| old.account == row.account)
+            .unwrap();
+        assert_eq!(row.usage, old.usage);
+        assert!(row.stale.is_some());
+        let causes = row.causes.unwrap();
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].code, "vault_locked");
+        assert!(causes[0].values.is_empty());
     }
 }
 

@@ -1106,6 +1106,10 @@ impl RateLimitEvidence {
                 FetchError::ProviderStatus(status, join(body))
             }
             FetchError::Upstream(detail) => FetchError::Upstream(join(detail)),
+            FetchError::Unreachable(detail) => FetchError::Unreachable(join(detail)),
+            FetchError::Known(known) if known.cause.legacy() == crate::causes::Legacy::Upstream => {
+                FetchError::known(join(known.detail), known.cause)
+            }
             other => other,
         }
     }
@@ -1533,17 +1537,27 @@ impl AnthropicProvider {
 
     /// Choose a grant for a new spend. The journal instead supplies the grant
     /// for a retry, even if it no longer appears in this inventory.
-    fn grant_to_spend(&self, handle_id: &str, account_id: &str, kind: &str) -> Option<String> {
+    fn grant_to_spend(
+        &self,
+        handle_id: &str,
+        account_id: &str,
+        kind: &str,
+    ) -> (Option<String>, bool) {
         let table = self
             .held_grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (held_for, held) = table.get(handle_id)?;
+        let Some((held_for, held)) = table.get(handle_id) else {
+            return (None, false);
+        };
         if held_for != account_id {
-            return None;
+            return (None, false);
         }
-        crate::claude_resets::choose_grant(held, kind, chrono::Utc::now())
-            .map(|grant| grant.id.clone())
+        let now = chrono::Utc::now();
+        (
+            crate::claude_resets::choose_grant(held, kind, now).map(|grant| grant.id.clone()),
+            held.proves_no_reset_left(now),
+        )
     }
 
     /// The organization `account_id` belongs to, read once per handle and
@@ -1746,7 +1760,7 @@ impl AnthropicProvider {
             Err(_) => return withhold_and_wait("journal_unusable", spend_bound),
         };
         let prepared = self
-            .prepare_spend(handle, account_id, &request_id, grant.is_some())
+            .prepare_spend(handle, account_id, &request_id, grant.is_some(), false)
             .await;
         let spent = match prepared {
             Ok(prepared) => {
@@ -1781,7 +1795,10 @@ impl AnthropicProvider {
                 if !spent.consume_attempted {
                     return match spent.result {
                         // A request on another path got in first.
-                        Ok(_) | Err(SavedResetError::RecentlyReset(_)) => withhold("spend_bound"),
+                        Ok(_)
+                        | Err(
+                            SavedResetError::RecentlyReset(_) | SavedResetError::RecentlySpent(_),
+                        ) => withhold("spend_bound"),
                         Err(_) => withhold_and_wait("journal_unusable", spend_bound),
                     };
                 }
@@ -1871,9 +1888,15 @@ impl AnthropicProvider {
                     .to_string(),
             ));
         }
-        let grant = self.grant_to_spend(handle.stable_id(), account_id, kind);
+        let (grant, no_reset_left) = self.grant_to_spend(handle.stable_id(), account_id, kind);
         let prepared = match self
-            .prepare_spend(handle, account_id, request_id, grant.is_some())
+            .prepare_spend(
+                handle,
+                account_id,
+                request_id,
+                grant.is_some(),
+                no_reset_left,
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -1904,6 +1927,7 @@ impl AnthropicProvider {
         account_id: &str,
         request_id: &str,
         has_grant: bool,
+        no_reset_left: bool,
     ) -> Result<PreparedSpend, crate::codex_resets::SavedResetResult> {
         use crate::codex_resets::{ConsumeOutcome, SavedResetError, SavedResetResult};
         let coordinator = self
@@ -1916,6 +1940,7 @@ impl AnthropicProvider {
                 return Err(SavedResetResult {
                     result: Ok(outcome),
                     consume_attempted: false,
+                    no_reset_left: false,
                 })
             }
             Ok(None) => {}
@@ -1932,6 +1957,7 @@ impl AnthropicProvider {
                     return Err(SavedResetResult {
                         result: Ok((ConsumeOutcome::NothingToReset, chrono::Utc::now())),
                         consume_attempted: false,
+                        no_reset_left,
                     })
                 }
                 Err(error) => {
@@ -2018,9 +2044,12 @@ impl AnthropicProvider {
             .await
         {
             Ok(body) => match crate::claude_resets::map_reply(&body) {
-                Err(SavedResetError::ProviderRefused(_)) => Err(SavedResetError::ProviderRefused(
-                    crate::http::scrubbed_refusal_excerpt(&body, [bearer.as_str(), grant.as_str()]),
-                )),
+                Err(SavedResetError::UndecidedRefusal(_)) => Err(
+                    SavedResetError::UndecidedRefusal(crate::http::scrubbed_refusal_excerpt(
+                        &body,
+                        [bearer.as_str(), grant.as_str()],
+                    )),
+                ),
                 Err(SavedResetError::ProviderDeclined { result, reason }) => {
                     let reason = reason.map(|reason| {
                         if reason.contains(grant.as_str()) || reason.contains(bearer.as_str()) {
@@ -2201,9 +2230,12 @@ impl UsageProvider for AnthropicProvider {
             return self.fetch_vault(handle).await;
         }
 
-        let access = match opencode_auth::read_provider(OPENCODE_PROVIDER) {
-            Ok(Some(OpencodeAuth::Oauth { access, .. })) => access,
-            Ok(Some(OpencodeAuth::Api { key })) => key,
+        use crate::causes::{CredentialKind, Program};
+        let (access, kind) = match opencode_auth::read_provider(OPENCODE_PROVIDER) {
+            Ok(Some(OpencodeAuth::Oauth { access, .. })) => {
+                (access, CredentialKind::Local(Program::OpenCode))
+            }
+            Ok(Some(OpencodeAuth::Api { key })) => (key, CredentialKind::Key),
             Ok(None) => {
                 return FetchAttempt::failure(
                     None,
@@ -2213,7 +2245,9 @@ impl UsageProvider for AnthropicProvider {
             }
             Err(error) => return FetchAttempt::failure(None, None, error),
         };
-        self.fetch_local_bearer(handle.stable_id(), &access).await
+        let mut attempt = self.fetch_local_bearer(handle.stable_id(), &access).await;
+        attempt.credential_kind = Some(kind);
+        attempt
     }
 
     async fn use_saved_reset(
@@ -2675,7 +2709,10 @@ mod tests {
             })
         );
         let error = attempt.usage.expect_err("a 429 is a failed attempt");
-        assert!(matches!(error, FetchError::Upstream(_)), "{error:?}");
+        assert!(
+            error.is_legacy(crate::causes::Legacy::Upstream),
+            "{error:?}"
+        );
         assert!(
             error
                 .to_string()

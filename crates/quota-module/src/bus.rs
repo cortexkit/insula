@@ -811,6 +811,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cause_changes_the_bus_body_not_its_released_identity() {
+        use quota_core::causes::UsageCause;
+        let legacy = QuotaSamples::new(VECTOR_EPOCH.into());
+        let with_cause = QuotaSamples::new(VECTOR_EPOCH.into());
+        let mut row = ProviderUsage::degraded_with_class("deepseek", "401", "credential_rejected");
+        row.credential_ref = Some(SERVER.into());
+        legacy.observe(taken(vec![row.clone()])).await;
+        row.causes = Some(
+            UsageCause::KeyRefused {
+                provider: "deepseek".into(),
+            }
+            .to_wire(None),
+        );
+        with_cause.observe(taken(vec![row])).await;
+        let old = legacy.pop().unwrap();
+        let new = with_cause.pop().unwrap();
+        assert_stored_key_identity(&new, SERVER, 1);
+        assert_eq!(old.id, new.id);
+        assert_eq!(old.headers, new.headers);
+        assert_ne!(old.digest, new.digest);
+        assert_eq!(new.body["causes"][0]["code"], "key_refused");
+        let mut projected = new.body;
+        projected.as_object_mut().unwrap().remove("causes");
+        assert_eq!(old.body, projected);
+    }
+
+    #[tokio::test]
     async fn committed_stored_key_bus_vector_matches() {
         let samples = QuotaSamples::new(VECTOR_EPOCH.into());
         let bare = stored_key(BARE, 10.0);

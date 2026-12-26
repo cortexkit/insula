@@ -100,9 +100,10 @@ fn checked_team(team: &str) -> Result<String, FetchError> {
 /// the token.
 fn credential_from_payload(payload: &str) -> Result<BudgetCredential, FetchError> {
     let unusable = |what: &str| {
-        FetchError::CredentialUnusable(format!(
-            "Store apikey:vercel-budget as JSON with token and team_id: {what}"
-        ))
+        FetchError::known(
+            format!("Store apikey:vercel-budget as JSON with token and team_id: {what}"),
+            crate::causes::KnownCause::KeyUnreadable,
+        )
     };
     let value: Value =
         serde_json::from_str(payload.trim()).map_err(|_| unusable("it is not JSON"))?;
@@ -510,9 +511,10 @@ impl VercelBudgetProvider {
             }),
             // A token was configured, so this is not an absent credential: it
             // cannot be used without the team whose budgets it reads.
-            (Some(_), None) => Err(FetchError::CredentialUnusable(format!(
-                "{TOKEN_ENV} is set without {TEAM_ENV}"
-            ))),
+            (Some(_), None) => Err(FetchError::known(
+                format!("{TOKEN_ENV} is set without {TEAM_ENV}"),
+                crate::causes::KnownCause::SettingsIncomplete(Some(TEAM_ENV)),
+            )),
             (None, _) => Err(FetchError::NoSession(format!(
                 "no {TOKEN_ENV} and no apikey:vercel-budget vault deposit"
             ))),

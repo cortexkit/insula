@@ -39,8 +39,9 @@ fn private_ip(ip: IpAddr) -> bool {
 
 fn base_url(raw: Option<&str>) -> Result<Url, FetchError> {
     let invalid = || {
-        FetchError::CredentialUnusable(
+        FetchError::known(
             "Set litellm.base_url to a plain https:// address, or http:// on your network.".into(),
+            crate::causes::KnownCause::AddressNotAllowed,
         )
     };
     let mut url = Url::parse(raw.unwrap_or_default().trim()).map_err(|_| invalid())?;

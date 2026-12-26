@@ -32,6 +32,7 @@ use crate::refresh::{
 };
 use crate::vault_handles::VaultHandleLoader;
 
+mod causes;
 mod codex_seats;
 mod ended_sign_ins;
 mod no_vault;
@@ -579,10 +580,9 @@ fn the_production_boundary_removes_test_modules() {
     }
 }
 
-/// The published form of every provider message in `production` that is written
-/// out where its error is built.
-fn provider_messages(production: &str) -> Vec<String> {
-    let mut messages = Vec::new();
+/// Errors with a literal message or format string at the construction site.
+fn provider_errors(production: &str) -> Vec<FetchError> {
+    let mut errors = Vec::new();
     for site in production.split("FetchError::").skip(1) {
         let Some((variant, rest)) = site.split_once('(') else {
             continue;
@@ -613,11 +613,82 @@ fn provider_messages(production: &str) -> Vec<String> {
             "LocalSourceUnavailable" => FetchError::LocalSourceUnavailable(text),
             "Unauthorized" => FetchError::Unauthorized(text),
             "Upstream" => FetchError::Upstream(text),
+            "Decode" => FetchError::Decode(text),
+            "known" => {
+                use crate::causes::{FileLegacy, KnownCause, LoginLegacy, Program};
+                let Some((_, cause)) = rest.split_once("KnownCause::") else {
+                    continue;
+                };
+                let legacy = if cause
+                    .split(')')
+                    .next()
+                    .unwrap_or_default()
+                    .contains("LoginLegacy::Unusable")
+                {
+                    LoginLegacy::Unusable
+                } else {
+                    LoginLegacy::Unauthorized
+                };
+                let kind = cause
+                    .split(|c: char| !c.is_ascii_alphabetic() && c != '_')
+                    .next()
+                    .unwrap();
+                let cause = match kind {
+                    "AddressNotAllowed" => KnownCause::AddressNotAllowed,
+                    "KeyLacksRight" => KnownCause::KeyLacksRight,
+                    "KeyRefused" => KnownCause::KeyRefused,
+                    "KeyUnreadable" => KnownCause::KeyUnreadable,
+                    "LocalFileUnreadable" => {
+                        KnownCause::LocalFileUnreadable(Program::Codex, FileLegacy::Unusable)
+                    }
+                    "LocalLoginEnded" => KnownCause::LocalLoginEnded(Program::Codex, legacy),
+                    "NeedsOwner" => KnownCause::NeedsOwner,
+                    "NoRecentReading" => KnownCause::NoRecentReading(Program::Codex),
+                    "PaymentMethodMissing" => KnownCause::PaymentMethodMissing,
+                    "ProgramNotRunning" => KnownCause::ProgramNotRunning(Program::Codex),
+                    "Refused" => KnownCause::Refused,
+                    "SettingsIncomplete" => KnownCause::SettingsIncomplete(None),
+                    "SignInEnded" => KnownCause::SignInEnded,
+                    "unreadable_file" => KnownCause::unreadable_file(Program::Codex),
+                    "WebLoginEnded" => KnownCause::WebLoginEnded(legacy),
+                    "WorkspaceClosed" => KnownCause::WorkspaceClosed,
+                    _ => continue,
+                };
+                FetchError::known(text, cause)
+            }
             _ => continue,
         };
-        messages.push(error.to_string());
+        errors.push(error);
     }
-    messages
+    errors
+}
+
+fn provider_messages(production: &str) -> Vec<String> {
+    provider_errors(production)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn known_failure_sites_keep_their_technical_text_and_class() {
+    let pinned: Vec<(&str, &str, &str)> =
+        serde_json::from_str(include_str!("../fixtures/failure-messages.json")).unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut actual = std::collections::BTreeMap::new();
+    for (file, class, text) in pinned {
+        let expected = actual.entry(file).or_insert_with(|| {
+            provider_errors(&production_body(
+                &std::fs::read_to_string(src.join(file)).unwrap(),
+            ))
+            .iter()
+            .map(|error| (error.error_class(), error.to_string()))
+            .collect::<Vec<_>>()
+        });
+        let index = expected.iter().position(|(c, t)| *c == class && t == text);
+        assert!(index.is_some(), "{file}: missing ({class}, {text:?})");
+        expected.swap_remove(index.unwrap());
+    }
 }
 
 /// Whether a published message asks a person to do something.
@@ -2975,6 +3046,8 @@ fn every_wire_error_class_has_a_documented_row() {
         FetchError::ProviderStatus(401, String::new()),
         FetchError::ProviderStatus(500, String::new()),
         FetchError::Upstream(String::new()),
+        FetchError::Unreachable(String::new()),
+        FetchError::known(String::new(), crate::causes::KnownCause::NeedsOwner),
         FetchError::Decode(String::new()),
         FetchError::Internal(String::new()),
     ];
@@ -2988,6 +3061,8 @@ fn every_wire_error_class_has_a_documented_row() {
             | FetchError::Unauthorized(_)
             | FetchError::ProviderStatus(..)
             | FetchError::Upstream(_)
+            | FetchError::Unreachable(_)
+            | FetchError::Known(_)
             | FetchError::Decode(_)
             | FetchError::UpstreamAction(_)
             | FetchError::Internal(_) => error.error_class(),

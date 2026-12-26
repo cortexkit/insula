@@ -6,3 +6,6 @@ test-vectors/** -text
 # The doctor manifest is embedded with include_str! and must equal its
 # canonical bytes exactly; a CRLF checkout makes `doctor` exit 1 with no output.
 crates/quota-module/doctor-manifest.json -text
+
+# The packaged catalog must match the bytes printed by ck-insula --causes.
+crates/quota-module/causes-insula.json -text
