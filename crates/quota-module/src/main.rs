@@ -445,20 +445,24 @@ async fn run(
         }
     }
     let channel_registration = registration.is_some();
-    let mut stream = connect_to_subc(&config.connection_file_path, registration).await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut stream = connect_to_subc(&config.connection_file_path, registration, deadline).await?;
     let nonce = config
         .launch_nonce
         .as_ref()
         .map(|nonce| (nonce.value(), nonce.source()));
     let hello = hello_frame(&config.module_id, nonce, channel_registration)?;
-    write_frame(&mut stream, &hello)
-        .await
-        .map_err(|error| ModuleError::Message(error.to_string()))?;
-    stream
-        .flush()
-        .await
-        .map_err(|error| ModuleError::Message(error.to_string()))?;
-    let ack = expect_hello_ack(&mut stream).await?;
+    startup_step(deadline, "sending HELLO", async {
+        write_frame(&mut stream, &hello)
+            .await
+            .map_err(|error| ModuleError::Message(error.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| ModuleError::Message(error.to_string()))
+    })
+    .await?;
+    let ack = expect_hello_ack(&mut stream, deadline).await?;
 
     let (mut read_half, write_half) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
@@ -579,9 +583,25 @@ fn registration_stream(channel: RegistrationChannel) -> std::io::Result<Box<dyn 
     }
 }
 
+async fn startup_step<T>(
+    deadline: tokio::time::Instant,
+    stage: &str,
+    action: impl std::future::Future<Output = Result<T, ModuleError>>,
+) -> Result<T, ModuleError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ModuleError::Message(format!(
+            "startup timed out while {stage}"
+        )));
+    }
+    tokio::time::timeout_at(deadline, action)
+        .await
+        .map_err(|_| ModuleError::Message(format!("startup timed out while {stage}")))?
+}
+
 async fn connect_to_subc(
     connection_file_path: &PathBuf,
     registration: Option<RegistrationChannel>,
+    deadline: tokio::time::Instant,
 ) -> Result<Box<dyn ModuleStream>, ModuleError> {
     let conn = connection_file::read(connection_file_path)
         .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
@@ -595,14 +615,20 @@ async fn connect_to_subc(
             .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
         let addr = format!("{}:{}", endpoint.host, endpoint.port);
         Box::new(
-            TcpStream::connect(&addr)
-                .await
-                .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?,
+            startup_step(deadline, "connecting to subc", async {
+                TcpStream::connect(&addr)
+                    .await
+                    .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))
+            })
+            .await?,
         )
     };
-    authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
-        .await
-        .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+    startup_step(deadline, "authenticating with subc", async {
+        authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
+            .await
+            .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))
+    })
+    .await?;
     Ok(stream)
 }
 
@@ -743,14 +769,20 @@ fn hello_frame(
         .map_err(|e| ModuleError::Message(e.to_string()))
 }
 
-async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
+async fn expect_hello_ack<R>(
+    reader: &mut R,
+    deadline: tokio::time::Instant,
+) -> Result<ModuleHelloAckBody, ModuleError>
 where
     R: AsyncRead + Unpin,
 {
-    let frame = read_frame(reader)
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()))?
-        .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))?;
+    let frame = startup_step(deadline, "waiting for HELLO_ACK", async {
+        read_frame(reader)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?
+            .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))
+    })
+    .await?;
     match frame.header.ty {
         FrameType::HelloAck => serde_json::from_slice(&frame.body).map_err(ModuleError::Json),
         FrameType::Error => {
@@ -2655,6 +2687,37 @@ mod tests {
             LOG_TAG, expected,
             "the stderr tag must name this module, or a hand grep of the shared log \
              finds output under a name nobody would think to search for"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_greeting_uses_only_the_time_left_after_connecting() {
+        use std::time::Duration;
+        use tokio::time::{sleep, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        startup_step(deadline, "connecting to subc", async {
+            sleep(Duration::from_secs(7)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut client, _silent_peer) = tokio::io::duplex(64);
+        let answer = tokio::time::timeout_at(
+            deadline + Duration::from_secs(2),
+            expect_hello_ack(&mut client, deadline),
+        )
+        .await
+        .expect("the module must time out its greeting");
+        let Err(error) = answer else {
+            panic!("a silent peer acknowledged HELLO");
+        };
+        assert!(
+            Instant::now() >= deadline && Instant::now() <= deadline + Duration::from_millis(1)
+        );
+        assert_eq!(
+            error.to_string(),
+            "startup timed out while waiting for HELLO_ACK"
         );
     }
 
