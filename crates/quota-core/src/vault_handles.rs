@@ -91,6 +91,9 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     // A Soniox organization API key. Project keys cannot read organization
     // billing, so a project key deposited here reads as credential_rejected.
     ("apikey:soniox", "soniox"),
+    // An ElevenLabs API key. Reading the subscription needs the `user_read`
+    // permission on the key.
+    ("apikey:elevenlabs", "elevenlabs"),
     // An abliteration.ai API key, which reads the account's USD credits.
     ("apikey:abliteration", "abliteration"),
     ("apikey:tripo", "tripo"),
@@ -330,6 +333,7 @@ enum ProviderKind {
     ClinePass,
     Chatbox,
     Sakana,
+    ElevenLabs,
 }
 
 #[derive(Clone, Default)]
@@ -980,6 +984,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::Soniox)
     }
 
+    pub fn elevenlabs_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::ElevenLabs)
+    }
+
     pub fn abliteration_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::Abliteration)
     }
@@ -1140,6 +1148,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "vercel" => Some(ProviderKind::Vercel),
         "vercel-budget" => Some(ProviderKind::VercelBudget),
         "soniox" => Some(ProviderKind::Soniox),
+        "elevenlabs" => Some(ProviderKind::ElevenLabs),
         "abliteration" => Some(ProviderKind::Abliteration),
         "tripo" => Some(ProviderKind::Tripo),
         "meshy" => Some(ProviderKind::Meshy),
@@ -1651,6 +1660,47 @@ mod tests {
                 crate::opencodego::API_KEY_FAMILY
             ));
         }
+    }
+
+    #[test]
+    fn elevenlabs_keys_route_only_to_elevenlabs_and_a_second_is_refused() {
+        let families: Vec<_> = CREDENTIAL_FAMILIES
+            .iter()
+            .filter(|(_, provider)| *provider == "elevenlabs")
+            .copied()
+            .collect();
+        assert_eq!(families, vec![("apikey:elevenlabs", "elevenlabs")]);
+        for id in ["apikey:elevenlabs", "apikey:elevenlabs:main"] {
+            assert_eq!(providers_for_id(id), vec![ProviderKind::ElevenLabs], "{id}");
+            let loader = VaultHandleLoader::default();
+            install(&loader, vec![row(id, "apikey")]);
+            assert_eq!(
+                loader.elevenlabs_handles().unwrap(),
+                vec![CredentialHandle::scoped(id, "apikey")]
+            );
+            assert!(loader.warning().is_none());
+        }
+        for id in [
+            "apikey:elevenlabsx",
+            "apikey:elevenlabs-other",
+            "apikey:xi",
+            "cookie:elevenlabs.io",
+        ] {
+            assert!(providers_for_id(id).is_empty(), "{id} must stay unclaimed");
+        }
+
+        let loader = VaultHandleLoader::default();
+        install(
+            &loader,
+            vec![
+                row("apikey:elevenlabs", "apikey"),
+                row("apikey:elevenlabs:second", "apikey"),
+            ],
+        );
+        assert!(loader.elevenlabs_handles().unwrap().is_empty());
+        assert!(loader.warning().is_some_and(|warning| {
+            warning.contains("multiple identity-less credentials name `apikey:elevenlabs`")
+        }));
     }
 
     /// `apikey:opencode-go` routes to opencodego alone. A second deposit disables

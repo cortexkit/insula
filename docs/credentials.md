@@ -21,12 +21,14 @@ The vault is the preferred lane: it refreshes OAuth tokens itself, holds one
 record per account, and is the only lane that can serve several accounts of
 one provider with their identities.
 
-insula reads the vault records granted to it in two categories:
+insula reads the vault records granted to it in three categories:
 
 - `llm-provider`: OAuth logins and API keys;
-- `browser-session`: web session cookies.
+- `browser-session`: web session cookies;
+- `media-provider`: voice and media keys, which is where the vault files Soniox
+  and ElevenLabs keys.
 
-insula asks for both in its manifest, so an installation by `ck setup` has them
+insula asks for all three in its manifest, so an installation by `ck setup` has them
 without a command. `ck auth grants --declared` lists them.
 
 ### Log in with `ck auth`
@@ -81,6 +83,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |
 | `apikey:vercel-budget` | `vercel-budget` (an access token and team id) |
 | `apikey:soniox` | `soniox` (an organization API key) |
+| `apikey:elevenlabs` | `elevenlabs` (an API key with the `user_read` permission) |
 | `apikey:abliteration` | `abliteration` (an abliteration.ai API key) |
 | `apikey:tripo` | `tripo` (a Tripo API key; vault-only) |
 | `apikey:meshy` | `meshy` (a Meshy API key) |
@@ -169,6 +172,25 @@ refused. To go back to the cookie, remove the key. insula does not read
 `SAKANA_API_KEY`: Sakana Code also uses that name for the keys of other
 vendors' endpoints. See the
 [consumer contract](consumer-contract.md#725-sakana-api-key-quota-and-pay-as-you-go-balance).
+
+### ElevenLabs API keys
+
+Deposit the plain API key as `apikey:elevenlabs` or `apikey:elevenlabs:<label>`,
+or sign in with `ck auth login`. The vault stores it in `media-provider`, which
+insula reads without an extra grant.
+
+A deposit replaces `ELEVENLABS_API_KEY` and `XI_API_KEY`, and is sent as
+`xi-api-key` only to `https://api.elevenlabs.io`. `ELEVENLABS_API_URL` never takes
+a vault key anywhere. If `ELEVENLABS_API_URL` and an environment key are both set,
+that environment pair is read instead: the address belongs to the environment key.
+
+The key needs ElevenLabs' `user_read` permission to read the subscription. A key
+restricted to other endpoints is still a live key: a refusal naming
+`missing_permissions` or `insufficient_permissions` is `credential_rejected`, and
+insula does not tell the vault the key died. Only other 401s on a vault key are
+reported to the vault. Like other API-key families, several deposits of
+`apikey:elevenlabs` are refused until one is left. See the
+[consumer contract](consumer-contract.md#provider-specific-window-shapes).
 
 ### Xiaomi MiMo Token Plan keys
 
@@ -265,27 +287,20 @@ health metric. Capture the login again.
 A credential with no `ck auth login` flow can be stored with `ck auth put`
 under the family the provider reads.
 
-insula may read a key only if it's in the group `llm-provider`. Most keys get it by
-themselves. For a service that the vault doesn't know, `ck auth put` asks for the
-groups: choose `llm-provider`. That's so for `chatbox`, `litellm`, `meshy`,
-`minimax-coding-plan`, `morse`, `muse`, `tripo`, `vercel` and `vercel-budget`.
-Without a terminal, for example in a script, it doesn't ask and stores the key in no
-group, so name the group:
+Most API keys need the group `llm-provider`, which most keys get by themselves.
+ElevenLabs and Soniox keys belong in `media-provider`, which insula also reads;
+leave them there rather than adding `llm-provider`, so programs that run models
+don't take them for model keys. For a service that the vault doesn't know,
+`ck auth put` asks for the groups: choose `llm-provider`. That's so for `chatbox`,
+`litellm`, `meshy`, `minimax-coding-plan`, `morse`, `muse`, `tripo`, `vercel` and
+`vercel-budget`. Without a terminal, for example in a script, it doesn't ask and
+stores the key in no group, so name the group:
 
 ```sh
 ck auth put --id apikey:meshy --payload-file <file> --category llm-provider
 ```
 
-The vault puts a Soniox key into the group for voice and media, which insula may not
-read. Don't add `llm-provider`: programs that run models would take the key for one of
-theirs. Allow this one key for insula instead:
-
-```sh
-ck auth grant --principal reserved:insula --selector-kind exact --selector apikey:soniox --operation read
-ck auth grant --principal reserved:insula --selector-kind exact --selector apikey:soniox --operation list
-```
-
-For a key that is already stored, run `ck auth set-category <id> --add llm-provider`.
+For a key that is already stored in no group, run `ck auth set-category <id> --add llm-provider`.
 Don't do any of this for `apikey:openai-session`, which needs
 [grants of its own](#openai-platform-browser-session-keys). A web session needs no
 group: a `cookie:` id is always in `browser-session`.
@@ -336,7 +351,7 @@ around it, are not part of it. A variable with nothing else in it counts as not 
 | `cursor` | Cursor's `state.vscdb` | |
 | `deepseek` | OpenCode's `deepseek` entry | `DEEPSEEK_API_KEY`, `DEEPSEEK_TOKEN` |
 | `doubao` | | Volcengine access key id and secret, both needed (half a pair without an Ark key is `credential_unusable`); `ARK_API_KEY`, `VOLCENGINE_API_KEY`, `DOUBAO_API_KEY` |
-| `elevenlabs` | | `ELEVENLABS_API_KEY`, `XI_API_KEY` |
+| `elevenlabs` | | `ELEVENLABS_API_KEY`, `XI_API_KEY` (when no vault key is listed, or with `ELEVENLABS_API_URL`); `ELEVENLABS_API_URL` never applies to a vault key |
 | `grok` | OpenCode's `xai` OAuth entry | |
 | `jetbrains` | the IDE's `AIAssistantQuotaManager2.xml` and `idea.log` | |
 | `kilo` | `~/.local/share/kilo/auth.json` | `KILO_API_KEY` |

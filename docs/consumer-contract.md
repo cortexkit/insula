@@ -1365,6 +1365,32 @@ percentage is lower. This lane does not publish a non-text window or wallet pool
 - **`vercel-budget`** publishes one `primary` window for the user's personal AI
   Gateway budget, including a cumulative budget with no reset, length or kind;
   see [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
+- **`elevenlabs`** publishes one `primary` window for the subscription's
+  character allowance (`modelScope: "all"`), resetting at the reported
+  `next_character_count_reset_unix` when one is given. It reads `apikey:elevenlabs`
+  or `apikey:elevenlabs:<label>` from the vault (`source: "vault"`), sent as
+  `xi-api-key` only to `https://api.elevenlabs.io/v1/user/subscription`. Without a
+  listed vault key it reads `ELEVENLABS_API_KEY`, then `XI_API_KEY`
+  (`source: "api"`), at `ELEVENLABS_API_URL` when that variable is set. When both
+  an environment key and `ELEVENLABS_API_URL` are set, that environment pair
+  goes first: `ELEVENLABS_API_URL` belongs to the environment key and never
+  receives a vault key. A vault deposit with no key is `credential_unusable` and
+  sends nothing; no key anywhere is `credential_absent`. Two listed deposits of
+  the family are refused like other identity-less API keys. Reading the
+  subscription needs ElevenLabs' `user_read` permission: a 401 or 403 whose
+  `detail.code` or `detail.status` names `missing_permissions` or
+  `insufficient_permissions` (`code` before `status`, string or null only) is
+  `credential_rejected` and is never reported to the vault, because the key is
+  still live. Other 401s on a vault key are `credential_rejected` and reported
+  once; 403s are `credential_rejected` and not reported. 429 and 5xx are
+  `upstream_failed` and keep the last reading served. Verified with
+  [CodexBar v0.88.3](https://github.com/steipete/CodexBar/blob/v0.88.3/TestsPlugin/ElevenLabsPluginTests.swift)
+  subscription and refusal fixtures and loopback stubs, not a live account. Tests:
+  `a_vault_key_wins_over_the_environment_key`,
+  `the_environment_key_works_when_the_vault_has_none`,
+  `an_own_environment_address_and_key_belong_together_and_never_touch_vault_keys`,
+  `only_a_rejected_vault_key_401_is_reported_and_missing_rights_never_are`,
+  `two_elevenlabs_keys_refuse_the_real_provider_without_sending_any_key`.
 - **`soniox`** publishes one `primary` window for an organization's monthly
   budget, only when the budget is positive; see
   [7.14](#soniox-an-organizations-prepaid-balance-and-monthly-budget).
@@ -3843,7 +3869,9 @@ providers.
   needing re-authentication, which only a human login clears. Only an upstream
   `401` on a bearer this module got from the vault is reported; a `403` is not,
   because suspensions, entitlement changes and network challenges all arrive as
-  `403`. A zero rules this module out when an account is found latched.
+  `403`. An ElevenLabs `401` naming `missing_permissions` or
+  `insufficient_permissions` is also not reported: the key is live and only
+  lacks `user_read`. A zero rules this module out when an account is found latched.
 - `vaultRouteWarmingRetries` rising during a daemon restart is expected; rising
   while nothing restarts is worth asking about.
 - `vaultUnmatchedDrops` and `vaultStaleGenerationDrops` in small numbers around

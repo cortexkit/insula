@@ -142,7 +142,7 @@ To look at the module itself, use `ck health insula` and `ck module logs insula`
 
 Common problems:
 
-- **An account is missing.** Run `ck quota --verbose`. If it isn't there either, check with `ck auth list` that the vault has the sign-in. If it has, is its id in the [list of ids that are read](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#log-in-with-ck-auth)? If it's an API key, may `llm-provider` modules read it? The guide says [which group to choose](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#depositing-a-key-by-hand).
+- **An account is missing.** Run `ck quota --verbose`. If it isn't there either, check with `ck auth list` that the vault has the sign-in. If it has, is its id in the [list of ids that are read](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#log-in-with-ck-auth)? If it's an API key, may `llm-provider` or `media-provider` modules read it? (ElevenLabs and Soniox keys are in `media-provider`.) The guide says [which group to choose](https://github.com/cortexkit/insula/blob/master/docs/credentials.md#depositing-a-key-by-hand).
 - **All accounts are missing after a restart.** Run `ck health insula`. If it says that the Credential Vault is locked, run `ck auth unlock`.
 - **An account shows "Sign in again" or a rejected sign-in.** The provider no longer accepts it. Run `ck auth login`, pick the provider, and use the same id with `--replace`. For a browser session, sign in to the website again and store the new session.
 - **A ChatGPT account that you removed is still there.** It can come from the Codex CLI, which has its own sign-in on this computer. Run `codex logout` if you no longer use it.

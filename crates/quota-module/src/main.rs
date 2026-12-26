@@ -2563,9 +2563,10 @@ fn manifest(
 /// first-party module, so a new installation works without a permission or a
 /// settings line that somebody has to add by hand.
 ///
-/// - The vault: `read` on model logins and keys and on browser sign-ins. `read`
+/// - The vault: `read` on model logins and keys, on browser sign-ins, and on
+///   voice and media keys (`media-provider`). `read`
 ///   also covers listing, watching and reporting a dead one. An
-///   `apikey:openai-session` key is in neither category and keeps its own grant
+///   `apikey:openai-session` key is in none of those categories and keeps its own grant
 ///   (see docs/credentials.md).
 /// - Connected Devices: paired phones and apps may read the usage, and phones
 ///   may use a saved reset. `usage.use_saved_reset` checks its caller again and
@@ -2737,6 +2738,7 @@ mod tests {
             serde_json::json!({"v": 1, "grants": [
                 {"category": "llm-provider", "operation": "read"},
                 {"category": "browser-session", "operation": "read"},
+                {"category": "media-provider", "operation": "read"},
             ]})
         );
         assert_eq!(asked["callosum"]["version"], 1);
