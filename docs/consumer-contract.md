@@ -2092,9 +2092,10 @@ and beside any `credits` pool:
     remembered budget on a missing pool alone.
 - **Use without a limit isn't published.** It is spend, not capacity.
 - **A limit that is stated but can't be read** (a field missing or not a plain
-  decimal) never drops the pool. It republishes the account's last readable
-  pool, or, with nothing remembered (a first reading, or after a restart), a
-  pool with `basis: unstated` and no amounts: a budget exists, amount unknown.
+  decimal) never drops the pool. It republishes the last readable pool of the
+  same person in the workspace, or, with nothing remembered (a first reading, or
+  after a restart), a pool with `basis: unstated` and no amounts: a budget
+  exists, amount unknown.
 
 **Proven by:** `a_populated_individual_limit_publishes_a_pool_with_its_reset`,
 `a_null_individual_limit_publishes_no_pool_and_keeps_the_windows`,

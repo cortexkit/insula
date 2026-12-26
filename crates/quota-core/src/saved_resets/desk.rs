@@ -854,7 +854,7 @@ impl Registry {
         journal: &ResetCoordinator,
     ) -> Option<(Reread, OrderResult)> {
         let bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
-        for request in journal.unfinished(provider).ok()? {
+        for request in journal.unfinished(provider, Utc::now()).ok()? {
             let wait = if request.by_hand {
                 // The person may be trying again right now.
                 bound
@@ -868,7 +868,7 @@ impl Registry {
             }
             let mut seats = self.seats(provider, None);
             let held = self.may_send_again(provider, &seats, &request, FRESH_FOR, HELD_FOR);
-            let Some((mut index, mut needs)) = held else {
+            let Some((mut index, mut needs, mut may_use_reset)) = held else {
                 continue;
             };
             if needs == SavedResetUse::WhenWorkStops {
@@ -880,7 +880,7 @@ impl Registry {
                 seats = self.seats(provider, None);
                 let fresh = self.may_send_again(provider, &seats, &request, max_age, max_age);
                 let Some(fresh) = fresh else { continue };
-                (index, needs) = fresh;
+                (index, needs, may_use_reset) = fresh;
             }
             let seat = &seats[index];
             let reading = seat.reading()?;
@@ -892,6 +892,7 @@ impl Registry {
             };
             let what = OrderedUse::Repeat {
                 request_id: request.request_id.clone(),
+                may_use_reset,
             };
             let result = self.send(provider, seat, what, needs, false, started).await;
             self.log_use(
@@ -918,7 +919,8 @@ impl Registry {
     }
 
     /// Whether `request` may go out again by what `seats` say: which of them
-    /// sends it, and the least the setting must still allow at the last moment.
+    /// sends it, the least the setting must still allow at the last moment, and
+    /// whether it could use the reset.
     /// The account's own reading may be `own_age` old, the others' `max_age`.
     fn may_send_again(
         &self,
@@ -927,7 +929,7 @@ impl Registry {
         request: &Unfinished,
         own_age: Duration,
         max_age: Duration,
-    ) -> Option<(usize, SavedResetUse)> {
+    ) -> Option<(usize, SavedResetUse, bool)> {
         let now = Moment::now();
         // The reading must be newer than the request, or it can't show what
         // the request did.
@@ -937,18 +939,19 @@ impl Registry {
                 && seat.age(now).is_some_and(|age| age < newest)
                 && seat.reading().is_some()
         })?;
-        let bounds = Bounds::default();
         let terms = Terms {
             provider: Provider::named(provider)?,
             rule: self.saved_reset_rule(provider),
-            bounds: &bounds,
+            bounds: &request.bounds,
             max_age,
             now: now.wall,
         };
         let only = Some(request.selector.as_str());
         // Enough for a repeat that's harmless, too.
         let mut needs = SavedResetUse::BeforeExpiry;
+        let mut may_use_reset = false;
         let decided_again = || {
+            may_use_reset = true;
             let mut lanes: Vec<_> = seats.iter().map(|s| s.lane(max_age, now)).collect();
             for (other, lane) in lanes.iter_mut().enumerate() {
                 lane.listed = other == index;
@@ -963,7 +966,7 @@ impl Registry {
             decide::decide_for_work(&terms, &lanes, &BTreeSet::new(), only).is_ok()
         };
         let again = decide::may_repeat(seat.reading()?, &request.selector, decided_again, now.wall);
-        again.then_some((index, needs))
+        again.then_some((index, needs, may_use_reset))
     }
 
     /// Use the reset that ends first of those that would end unused.

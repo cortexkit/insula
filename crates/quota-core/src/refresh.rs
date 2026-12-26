@@ -295,6 +295,10 @@ pub struct ProviderSlot {
     /// A reply that establishes a different period clears the old baseline.
     pub(crate) poll_window_used_percent: [Option<f64>; 2],
     pub last_call_observation_at: Option<Instant>,
+    /// When the last accepted reply that named the primary and the secondary
+    /// window was observed, since the poll that they come from. A reply can name
+    /// one of them only, so `last_success_wall` doesn't say it.
+    pub(crate) window_replied_at: [Option<DateTime<Utc>>; 2],
     pub status: SlotStatus,
     /// Why the most recent attempt failed, as a stable class name.
     ///
@@ -372,6 +376,7 @@ impl ProviderSlot {
             last_poll_completed_at: None,
             poll_window_used_percent: [None; 2],
             last_call_observation_at: None,
+            window_replied_at: [None; 2],
             status: SlotStatus::Pending,
             next_due_at: now,
             rate_limited_until: None,
@@ -793,6 +798,7 @@ fn next_slot_after_attempt_inner(
             last_poll_completed_at: Some(completed),
             poll_window_used_percent: [None; 2],
             last_call_observation_at: prev.last_call_observation_at,
+            window_replied_at: [None; 2],
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -850,22 +856,29 @@ fn next_slot_after_attempt_inner(
         // timestamp with nothing saying why.
         //
         // Not disclosed when a model reply reported newer usage while this poll
-        // ran: then the reading served is the newest there is. A reply states only
-        // the two usage windows, so everything else comes from the poll. The next
-        // one can be 15 minutes away while replies arrive.
+        // ran: then the windows that it named are the newest there are. It can
+        // state no more than the two usage windows and may name only one, so
+        // everything else comes from the poll. The next one can be 15 minutes
+        // away while replies arrive.
         let overtaken = prev.status == SlotStatus::Fresh
             && prev
                 .last_call_observation_at
                 .is_some_and(|at| at >= attempt_start);
         if overtaken {
             let mut entry = prev.entry.clone();
+            let mut poll_window_used_percent = prev.poll_window_used_percent;
+            let mut window_replied_at = prev.window_replied_at;
             if let (Some(entry), Ok(polled)) = (entry.as_mut(), attempt.usage) {
                 if let Some(usage) = entry.usage.as_mut() {
-                    *usage = crate::model::Usage {
-                        primary: usage.primary.take(),
-                        secondary: usage.secondary.take(),
-                        ..polled
-                    };
+                    let held = std::mem::replace(usage, polled);
+                    (poll_window_used_percent, window_replied_at) =
+                        crate::call_observations::lay_newer_replies_over(
+                            usage,
+                            value_observed_at,
+                            &held,
+                            prev.window_replied_at,
+                            provider_name,
+                        );
                 }
                 entry.account_info = attempt.account_info;
                 entry.saved_resets = attempt.saved_resets;
@@ -880,6 +893,8 @@ fn next_slot_after_attempt_inner(
                 last_success_at: Some(completed),
                 last_attempt_at: Some(attempt_start),
                 last_poll_completed_at: Some(completed),
+                poll_window_used_percent,
+                window_replied_at,
                 next_due_at: completed + poll_interval(provider_name),
                 ..prev.clone()
             };
@@ -975,6 +990,7 @@ fn next_slot_after_attempt_inner(
             } else {
                 prev.last_call_observation_at
             },
+            window_replied_at: [None; 2],
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -1104,6 +1120,11 @@ fn next_slot_after_attempt_inner(
                 last_poll_completed_at: Some(completed),
                 poll_window_used_percent: if status == SlotStatus::StaleTransient {
                     retry_base.poll_window_used_percent
+                } else {
+                    [None; 2]
+                },
+                window_replied_at: if status == SlotStatus::StaleTransient {
+                    retry_base.window_replied_at
                 } else {
                     [None; 2]
                 },
@@ -1519,15 +1540,16 @@ mod tests {
         assert!(value_time_supersedes(Some(Utc::now()), Some(ahead), true));
     }
 
-    /// A reply overtook the poll. Its windows and its time stay, and everything
-    /// that a reply can't state is the poll's.
+    /// A reply that named one window overtook the poll. That window and the
+    /// reply's time stay, and everything else is the poll's.
     #[test]
     fn a_poll_overtaken_by_a_reply_still_brings_what_the_reply_lacks() {
         let start = Instant::now();
         let end = start + Duration::from_secs(1);
         let read = |percent: f64, count: u32, at| {
             let usage = serde_json::json!({
-                "primary": {"usedPercent": percent}, "secondary": {"usedPercent": percent},
+                "primary": {"usedPercent": percent, "windowMinutes": 300},
+                "secondary": {"usedPercent": percent, "windowMinutes": 10080},
                 "tertiary": {"usedPercent": percent},
                 "extraRateWindows": [{"id": "model", "title": "Model",
                     "window": {"usedPercent": percent}}]});
@@ -1561,6 +1583,7 @@ mod tests {
         usage.primary.as_mut().unwrap().used_percent = 60.0;
         held.last_success_wall = Some(replied_at);
         held.last_call_observation_at = Some(end);
+        held.window_replied_at = [Some(replied_at), None];
 
         let usage_read_at = replied_at - chrono::Duration::seconds(1);
         let poll = read(45.0, 1, usage_read_at);
@@ -1569,6 +1592,8 @@ mod tests {
         assert_eq!(next.last_success_wall, Some(replied_at));
         assert!(held.relax_eligible);
         assert!(!next.relax_eligible, "the poll found no reset to count on");
+        assert_eq!(next.poll_window_used_percent, [Some(45.0); 2]);
+        assert_eq!(next.window_replied_at, [Some(replied_at), None]);
         let entry = next.entry.unwrap();
         assert_eq!(entry.saved_resets.unwrap().available_count, 1);
         assert_eq!(entry.spend.unwrap()[0].id, "1");
@@ -1578,7 +1603,7 @@ mod tests {
         );
         let usage = entry.usage.unwrap();
         assert_eq!(usage.primary.unwrap().used_percent, 60.0);
-        assert_eq!(usage.secondary.unwrap().used_percent, 40.0);
+        assert_eq!(usage.secondary.unwrap().used_percent, 45.0);
         assert_eq!(usage.tertiary.unwrap().used_percent, 45.0);
         let extra = usage.extra_rate_windows.unwrap().remove(0);
         assert_eq!(extra.window.unwrap().used_percent, 45.0);

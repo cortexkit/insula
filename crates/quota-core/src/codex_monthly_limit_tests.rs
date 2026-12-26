@@ -9,6 +9,7 @@ use crate::codex_resets::{
 };
 use crate::config::CodexConfig;
 use crate::credential_source::{CredentialSource, VaultCredential, VaultGetError};
+use crate::moment::Moment;
 use crate::provider::{CredentialHandle, FetchAttempt, FetchError};
 use crate::vault_handles::VaultHandleLoader;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,9 +67,12 @@ fn figures(body: &str) -> (i64, i64, u8) {
     }
 }
 
+fn wanted(body: &str) -> bool {
+    lookup_wanted(&serde_json::from_str(body).unwrap())
+}
+
 #[test]
 fn only_a_workspace_reply_without_a_usable_limit_asks_for_the_monthly_one() {
-    let wanted = |body: &str| lookup_wanted(body.as_bytes()).is_some();
     let plan = |name: &str| format!(r#""plan_type":"{name}","#);
 
     for name in [
@@ -101,21 +105,51 @@ fn only_a_workspace_reply_without_a_usable_limit_asks_for_the_monthly_one() {
     ] {
         assert!(wanted(&usage_body(EDUCATION, present)), "{present}");
     }
+}
 
-    // A usable limit is taken from each place upstream reads one.
-    for limit in [
-        r#""spend_control":{"individual_limit":{"limit":7000}},"#,
-        r#""spend_control":{"individualLimit":{"limit":" 7000 "}},"#,
-        r#""spendControl":{"individual_limit":{"limit":7000}},"#,
-        r#""spend_control":null,"individual_limit":{"limit":7000},"#,
-        r#""spend_control":null,"individualLimit":{"limit":7000},"#,
-    ] {
-        assert!(!wanted(&usage_body(EDUCATION, limit)), "{limit}");
+/// Upstream reads the limit from each of these places. No second request is made
+/// for one, so the pool has to come from the usage reply itself: with its
+/// amounts, or without them when they can't be read.
+#[tokio::test]
+async fn a_limit_is_published_from_every_place_that_can_state_it() {
+    let with_amounts = r#"{"unit":"credit","limit":" 7000 ","remaining":12.5}"#;
+    for (limit, left) in [(with_amounts, Some(125)), (r#"{"limit":7000}"#, None)] {
+        for body in [
+            usage_body(
+                EDUCATION,
+                &format!(r#""spend_control":{{"individual_limit":{limit}}},"#),
+            ),
+            usage_body(
+                EDUCATION,
+                &format!(r#""spend_control":{{"individualLimit":{limit}}},"#),
+            ),
+            usage_body(
+                EDUCATION,
+                &format!(r#""spendControl":{{"individual_limit":{limit}}},"#),
+            ),
+            usage_body(
+                EDUCATION,
+                &format!(r#""spend_control":null,"individual_limit":{limit},"#),
+            ),
+            usage_body(
+                EDUCATION,
+                &format!(r#""spend_control":null,"individualLimit":{limit},"#),
+            ),
+            usage_body(EDUCATION, r#""spend_control":null,"#).replace(
+                r#""rate_limit":{"#,
+                &format!(r#""rate_limit":{{"individual_limit":{limit},"#),
+            ),
+        ] {
+            assert!(!wanted(&body), "{body}");
+            let rig = Rig::new(body.clone(), Some((200, CAPPED))).await;
+            let attempt = rig.fetch_as("person-a").await;
+            let pool = limit_of(&attempt).unwrap_or_else(|| panic!("no pool: {body}"));
+            let remaining = pool.remaining.as_ref().map(|amount| amount.minor);
+            let total = pool.total.as_ref().map(|amount| amount.minor);
+            assert_eq!((remaining, total), (left, left.map(|_| 70_000)), "{body}");
+            assert_eq!(rig.backend.monthly_requests(), Vec::<String>::new());
+        }
     }
-    assert!(!wanted(
-        r#"{"spend_control":null,"rate_limit":{"individual_limit":{"limit":7000}}}"#
-    ));
-    assert!(!wanted("not json"));
 }
 
 #[test]
@@ -126,13 +160,13 @@ fn a_limit_pool_read_from_the_usage_reply_is_never_asked_for_again() {
         EDUCATION,
         r#""spend_control":{"individual_limit":{"unit":"credit","limit":"0","remaining":"0"}},"#,
     );
-    assert!(lookup_wanted(body.as_bytes()).is_some());
+    assert!(wanted(&body));
     let snapshot = crate::codex::normalize_usage_snapshot(body.as_bytes()).unwrap();
     assert!(snapshot
         .pools
         .iter()
         .any(|pool| pool.id == "individual_limit"));
-    assert_eq!(snapshot.monthly_limit_lookup, None);
+    assert!(!snapshot.monthly_limit_wanted);
 }
 
 #[test]
@@ -299,10 +333,11 @@ fn an_answer_belongs_to_one_account_and_one_person() {
     assert!(!format!("{opaque:?}").contains("opaque-secret"));
 }
 
-/// A stand-in for the ChatGPT backend: one usage reply, and a monthly-usage
-/// reply that can be changed, or withheld with `None`.
+/// A stand-in for the ChatGPT backend: a usage reply and a monthly-usage reply
+/// that can be changed. The second one is withheld with `None`.
 struct Backend {
     base: String,
+    usage: Arc<Mutex<String>>,
     monthly: Arc<Mutex<Option<(u16, String)>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
@@ -318,6 +353,8 @@ impl Backend {
         ));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (replies, log) = (Arc::clone(&monthly), Arc::clone(&requests));
+        let usage = Arc::new(Mutex::new(usage));
+        let usage_reply = Arc::clone(&usage);
         tokio::spawn(async move {
             let mut withheld = Vec::new();
             loop {
@@ -328,7 +365,7 @@ impl Backend {
                 let answer = if asks_monthly {
                     replies.lock().unwrap().clone()
                 } else {
-                    Some((200, usage.clone()))
+                    Some((200, usage_reply.lock().unwrap().clone()))
                 };
                 let Some((status, body)) = answer else {
                     // Kept open and unanswered.
@@ -344,6 +381,7 @@ impl Backend {
         });
         Self {
             base,
+            usage,
             monthly,
             requests,
         }
@@ -465,7 +503,7 @@ impl Rig {
         tokio::time::timeout(
             Duration::from_secs(10),
             self.provider
-                .fetch_context(context, self.backend.base.clone(), Instant::now()),
+                .fetch_context(context, self.backend.base.clone(), Moment::now()),
         )
         .await
         .expect("the usage reading must not wait for the monthly limit")
@@ -608,6 +646,44 @@ async fn another_person_in_the_workspace_never_sees_the_first_ones_limit() {
     assert_eq!(rig.backend.monthly_requests().len(), 2);
 }
 
+/// Two people's sign-ins in one workspace that is published as one row. The
+/// second person's limit is reached, and what is left of it can't be read.
+#[tokio::test]
+async fn a_remembered_limit_is_never_another_persons_and_never_hides_a_stop() {
+    let stated = |reached: bool, left: &str| {
+        let control = format!(
+            r#""spend_control":{{"reached":{reached},"individual_limit":{{"unit":"credit",
+                "limit":"1000"{left}}}}},"#
+        );
+        usage_body(EDUCATION, &control)
+    };
+    let rig = Rig::new(stated(false, r#","remaining":"749.5""#), None).await;
+    let first = rig.fetch_as("person-a").await;
+    let readable = limit_of(&first).unwrap().clone();
+    assert_eq!(readable.remaining.as_ref().unwrap().minor, 7_495);
+    assert_eq!(readable.spendable, None);
+
+    *rig.backend.usage.lock().unwrap() = stated(true, "");
+    let stopped = |pool: Pool| Pool {
+        spendable: Some(false),
+        ..pool
+    };
+    assert_eq!(
+        limit_of(&rig.fetch_as("person-b").await),
+        Some(&stopped(unstated_individual_limit_pool())),
+        "nothing is known about this person's amounts"
+    );
+    assert_eq!(
+        limit_of(&rig.fetch_as("person-a").await),
+        Some(&stopped(readable.clone())),
+        "the first person's own amounts, and the stop that holds now"
+    );
+
+    // The stop is the latest reply's word. It isn't remembered with the amounts.
+    *rig.backend.usage.lock().unwrap() = stated(false, "");
+    assert_eq!(limit_of(&rig.fetch_as("person-a").await), Some(&readable));
+}
+
 #[tokio::test]
 async fn an_exhausted_monthly_limit_never_uses_a_saved_reset() {
     let usage = workspace().replace(r#""reached":false"#, r#""reached":true"#);
@@ -733,17 +809,14 @@ async fn a_seat_not_read_for_a_day_starts_afresh() {
 
 #[test]
 fn a_readable_monthly_limit_replaces_an_unreadable_one_from_the_usage_reply() {
-    let lookup = MonthlyLimitLookup {
-        limit_reached: false,
-    };
     let Some(Reply::Limit(limit)) = reply(CAPPED) else {
         panic!("a capped seat has a limit");
     };
     let mut pools = vec![unstated_individual_limit_pool()];
-    publish(&mut pools, lookup, Some(limit.clone()));
+    publish(&mut pools, Some(limit.clone()));
     assert_eq!(pools.as_slice(), std::slice::from_ref(&limit));
     // An unreadable monthly limit is no better than what is already there.
-    publish(&mut pools, lookup, Some(unstated_individual_limit_pool()));
-    publish(&mut pools, lookup, None);
+    publish(&mut pools, Some(unstated_individual_limit_pool()));
+    publish(&mut pools, None);
     assert_eq!(pools, [limit]);
 }

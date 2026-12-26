@@ -109,6 +109,9 @@ pub(crate) enum OrderedUse {
     /// goes out again, with the reset that it named.
     Repeat {
         request_id: String,
+        /// The reset is still there to be used. If the first request never
+        /// arrived, this one uses it.
+        may_use_reset: bool,
     },
 }
 

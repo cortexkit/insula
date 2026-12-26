@@ -48,6 +48,8 @@ pub(crate) struct Unfinished {
     pub(crate) by_hand: bool,
     pub(crate) attempts: u32,
     pub(crate) last: DateTime<Utc>,
+    /// What every other record holds back for this account.
+    pub(crate) bounds: Bounds,
 }
 
 enum Reserved {
@@ -87,16 +89,16 @@ impl RedemptionRecord {
 /// What `records` hold back for `provider`'s accounts `keys`. Every record
 /// counts, whoever asked for it and whatever became of it: the bounds limit
 /// how often insula may act at all, so that a mistake elsewhere can't use two.
-fn bounds_of<'a>(
-    records: &[RedemptionRecord],
+fn bounds_of<'r, 'k>(
+    records: impl Iterator<Item = &'r RedemptionRecord>,
     provider: &str,
-    keys: impl Iterator<Item = &'a str> + Clone,
+    keys: impl Iterator<Item = &'k str> + Clone,
     now: DateTime<Utc>,
 ) -> Result<Bounds, JournalError> {
     let account_bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
     let provider_bound = chrono::Duration::seconds(PROVIDER_REDEMPTION_FLOOR_SECS);
     let mut bounds = Bounds::default();
-    for record in records.iter().filter(|record| record.provider == provider) {
+    for record in records.filter(|record| record.provider == provider) {
         let latest = parse_record_latest_time(record)?;
         bounds.provider_until = bounds.provider_until.max(Some(latest + provider_bound));
         bounds.in_doubt |=
@@ -116,6 +118,24 @@ fn bounds_of<'a>(
     Ok(bounds)
 }
 
+/// What the other records hold back for a repeat of `records[repeated]`. The
+/// first request may never have arrived, and then the repeat is what uses the
+/// reset. So it keeps its distance from every use but itself.
+fn bounds_of_repeat(
+    records: &[RedemptionRecord],
+    repeated: usize,
+    now: DateTime<Utc>,
+) -> Result<Bounds, JournalError> {
+    let others = records
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != repeated)
+        .map(|(_, record)| record);
+    let record = &records[repeated];
+    let key = record.seat_key();
+    bounds_of(others, &record.provider, std::iter::once(key.as_str()), now)
+}
+
 impl RedemptionJournal {
     /// Write the record of a new use before anything is sent. The caller holds
     /// the journal lock.
@@ -128,7 +148,7 @@ impl RedemptionJournal {
         now: DateTime<Utc>,
     ) -> Result<Reserved, JournalError> {
         let mut records = self.load()?;
-        let bounds = bounds_of(&records, provider, std::iter::once(key), now)?;
+        let bounds = bounds_of(records.iter(), provider, std::iter::once(key), now)?;
         if let Some(refusal) = bounds.refusal(key, now) {
             return Ok(Reserved::HeldBack(refusal));
         }
@@ -213,24 +233,33 @@ impl RedemptionJournal {
         })
     }
 
-    /// Note one more attempt of a request that never got its answer.
+    /// Note one more attempt of a request that never got its answer. With
+    /// `may_use_reset` the bounds hold it back like a new use, and then its
+    /// record stays as it is. The caller holds the journal lock.
     fn reserve_repeat(
         &self,
         provider: &str,
         key: &str,
         request_id: &str,
+        may_use_reset: bool,
         now: DateTime<Utc>,
     ) -> Result<Reserved, JournalError> {
-        let selector = self.load()?.iter().find_map(|record| {
+        let records = self.load()?;
+        let repeated = records.iter().enumerate().find_map(|(index, record)| {
             (record.is_for(provider, key)
                 && record.redeem_request_id == request_id
                 && record.undecided())
-            .then(|| record.selector().map(str::to_owned))
+            .then(|| Some((index, record.selector()?.to_owned())))
             .flatten()
         });
-        let Some(selector) = selector else {
+        let Some((index, selector)) = repeated else {
             return Ok(Reserved::Answered);
         };
+        if may_use_reset {
+            if let Some(refusal) = bounds_of_repeat(&records, index, now)?.refusal(key, now) {
+                return Ok(Reserved::HeldBack(refusal));
+            }
+        }
         self.record_attempt_for(provider, key, request_id, now)?;
         Ok(Reserved::Send {
             request_id: request_id.to_owned(),
@@ -268,15 +297,20 @@ impl ResetCoordinator {
         now: DateTime<Utc>,
     ) -> Result<Bounds, JournalError> {
         let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
-        bounds_of(&self.journal.records()?, provider, keys, now)
+        bounds_of(self.journal.records()?.iter(), provider, keys, now)
     }
 
     /// `provider`'s requests that may have been carried out and named their
     /// reset.
-    pub(crate) fn unfinished(&self, provider: &str) -> Result<Vec<Unfinished>, JournalError> {
+    pub(crate) fn unfinished(
+        &self,
+        provider: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Unfinished>, JournalError> {
         let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
         let mut unfinished = Vec::new();
-        for record in self.journal.records()? {
+        let records = self.journal.records()?;
+        for (index, record) in records.iter().enumerate() {
             if record.provider != provider
                 || !record.undecided()
                 || record.has_ambiguous_codex_account()
@@ -293,7 +327,8 @@ impl ResetCoordinator {
                 why: record.automatic.as_deref().and_then(Why::parse),
                 by_hand: !record.by_insula(),
                 attempts: record.attempt_count,
-                last: parse_record_latest_time(&record)?,
+                last: parse_record_latest_time(record)?,
+                bounds: bounds_of_repeat(&records, index, now)?,
             });
         }
         Ok(unfinished)
@@ -327,9 +362,12 @@ impl ResetCoordinator {
                 OrderedUse::New { reset, why } => {
                     self.journal.reserve_use(provider, key, reset, *why, now)
                 }
-                OrderedUse::Repeat { request_id } => {
-                    self.journal.reserve_repeat(provider, key, request_id, now)
-                }
+                OrderedUse::Repeat {
+                    request_id,
+                    may_use_reset,
+                } => self
+                    .journal
+                    .reserve_repeat(provider, key, request_id, *may_use_reset, now),
             }
         };
         let (request_id, selector) = match reserved {

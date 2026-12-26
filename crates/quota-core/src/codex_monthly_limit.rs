@@ -61,56 +61,58 @@ const PERSONAL_PLANS: [&str; 9] = [
 /// Enforcement modes under which a stated limit isn't applied.
 const INACTIVE_MODES: [&str; 4] = ["none", "off", "disabled", "no_limit"];
 
-/// A usage reply that leaves the monthly limit to be asked for separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MonthlyLimitLookup {
-    /// The usage reply's own `spend_control.reached`.
-    pub limit_reached: bool,
+const CONTROL_KEYS: [&str; 2] = ["spend_control", "spendControl"];
+
+/// The spend controls that a `/wham/usage` reply states, in any shape.
+pub(super) fn spend_controls(root: &Map<String, Value>) -> Vec<&Value> {
+    CONTROL_KEYS
+        .into_iter()
+        .filter_map(|key| root.get(key))
+        .filter(|control| !control.is_null())
+        .collect()
 }
 
-/// Whether the monthly endpoint should be asked, from the raw `/wham/usage`
-/// body: the reply has a `spend_control` field (even null), names no positive
-/// limit in any place upstream looks, and the plan isn't a personal one.
+/// The person's limit from every place where a `/wham/usage` reply can state
+/// it, in any shape. The place seen on live accounts comes first, then the
+/// others that upstream reads.
 ///
-/// Read apart from the typed response so that an unexpected shape here can
-/// never fail the decode the rate windows depend on.
-pub(super) fn lookup_wanted(body: &[u8]) -> Option<MonthlyLimitLookup> {
-    let root: Value = serde_json::from_slice(body).ok()?;
-    let root = root.as_object()?;
-    let controls = [root.get("spend_control"), root.get("spendControl")];
-    if controls.iter().all(Option::is_none) {
-        return None;
+/// The pool from this reply and the decision to ask the monthly endpoint both
+/// use it. If one of them knew a place that the other doesn't, a limit there
+/// would be neither published nor asked for.
+pub(super) fn stated_limits(root: &Map<String, Value>) -> Vec<&Value> {
+    spend_controls(root)
+        .into_iter()
+        .filter_map(Value::as_object)
+        .chain([root])
+        .chain(root.get("rate_limit").and_then(Value::as_object))
+        .flat_map(|holder| {
+            ["individual_limit", "individualLimit"]
+                .into_iter()
+                .filter_map(move |key| holder.get(key))
+        })
+        .filter(|limit| !limit.is_null())
+        .collect()
+}
+
+/// Whether the monthly endpoint should be asked, from the `/wham/usage` reply:
+/// it has a `spend_control` field (even null), names no positive limit in any
+/// place, and the plan isn't a personal one.
+pub(super) fn lookup_wanted(root: &Map<String, Value>) -> bool {
+    if !CONTROL_KEYS.into_iter().any(|key| root.contains_key(key)) {
+        return false;
     }
     if root
         .get("plan_type")
         .and_then(Value::as_str)
         .is_some_and(|plan| PERSONAL_PLANS.contains(&plan))
     {
-        return None;
+        return false;
     }
-    let control = controls.into_iter().flatten().find_map(Value::as_object);
-    let limit = individual_limit(root)
-        .or_else(|| individual_limit(root.get("rate_limit")?.as_object()?))
-        .or_else(|| individual_limit(control?));
-    if limit
-        .and_then(|limit| limit.get("limit"))
-        .and_then(number)
-        .is_some_and(|limit| limit > 0.0)
-    {
-        return None;
-    }
-    Some(MonthlyLimitLookup {
-        limit_reached: control
-            .and_then(|control| control.get("reached"))
-            .and_then(Value::as_bool)
-            == Some(true),
-    })
-}
-
-fn individual_limit(holder: &Map<String, Value>) -> Option<&Map<String, Value>> {
-    ["individual_limit", "individualLimit"]
-        .iter()
-        .find_map(|key| holder.get(*key)?.as_object())
+    !stated_limits(root)
+        .into_iter()
+        .filter_map(|limit| limit.get("limit"))
+        .filter_map(number)
+        .any(|limit| limit > 0.0)
 }
 
 /// A JSON number or numeric string, for comparing only. Published amounts are
@@ -418,13 +420,10 @@ impl MonthlyLimits {
 /// The usage reply may have stated a limit that can't be read, in which case
 /// its remembered or unstated pool is already there. Only a limit with amounts
 /// is better than that one.
-pub(super) fn publish(pools: &mut Vec<Pool>, lookup: MonthlyLimitLookup, limit: Option<Pool>) {
-    let Some(mut limit) = limit else {
+pub(super) fn publish(pools: &mut Vec<Pool>, limit: Option<Pool>) {
+    let Some(limit) = limit else {
         return;
     };
-    if lookup.limit_reached {
-        limit.spendable = Some(false);
-    }
     match pools.iter_mut().find(|pool| pool.id == limit.id) {
         Some(stated) if limit.total.is_some() => *stated = limit,
         Some(_) => {}
