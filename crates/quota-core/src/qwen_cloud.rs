@@ -328,7 +328,7 @@ fn enrich_with_counts(usage: &mut Usage, quota_config_body: &[u8], subscription_
             Some(MONTHLY_WINDOW_MINUTES) => tier.monthly,
             _ => None,
         };
-        if let Some(cap) = cap {
+        if let Some(cap) = cap.and_then(crate::model::whole_count) {
             window.total_count = Some(cap);
         }
     }
@@ -2599,7 +2599,12 @@ mod tests {
     /// and every one must leave the window as the usage response described it.
     #[test]
     fn a_cap_that_cannot_be_resolved_leaves_the_window_untouched() {
-        let cases: [(&str, Vec<u8>, Vec<u8>); 6] = [
+        let cases: [(&str, Vec<u8>, Vec<u8>); 7] = [
+            (
+                "a cap that is not a whole number",
+                caps_body("pro", "2.5", "40000"),
+                subscription_body("pro"),
+            ),
             (
                 "unparseable caps",
                 b"not json".to_vec(),

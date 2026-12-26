@@ -74,16 +74,16 @@ pub fn windows(usage: &Usage) -> impl Iterator<Item = &RateWindow> {
 /// denominator the consumer has to guess, which is the shape this module refuses
 /// everywhere else.
 pub fn window_counts(used: f64, total: f64) -> (Option<f64>, Option<f64>) {
-    let integral = |value: f64| -> Option<f64> {
-        if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
-            return None;
-        }
-        Some(value)
-    };
-    match (integral(used), integral(total)) {
+    match (whole_count(used), whole_count(total)) {
         (Some(used), Some(total)) => (Some(used), Some(total)),
         _ => (None, None),
     }
+}
+
+/// One count, where the provider states it on its own: whole and not negative,
+/// or no count at all.
+pub fn whole_count(value: f64) -> Option<f64> {
+    (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value)
 }
 
 /// Drop any window whose percent is not a number, from every entry about to be
