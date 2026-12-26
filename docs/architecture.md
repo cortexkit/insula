@@ -165,11 +165,13 @@ minute, even with an open watch and a reported 401. The vault may refresh a
 reported credential instead of latching `needs_reauth`; refreshing or replacing
 a still-active record need not change the inventory view watched by enumeration.
 
-`select_due_round_robin` picks due slots starting after the provider admitted
-last, so no provider starves, and at most `CONCURRENCY_CAP` (8) fetches run at
-once. Between turns the loop sleeps until the next slot is due, at most
-`MAX_TICK_SLEEP` (5 s), which also bounds how long a new credential waits to be
-seen.
+The normal round fills up to `CONCURRENCY_CAP` (8) places, selecting due slots
+starting after the last provider admitted. A request keeps its place until its
+result is processed, even if its handle is removed and added back in the
+meantime. Each completion frees a place for the next due slot without waiting
+for the other requests or listing the vault again. The loop still runs discovery
+turns while requests are in flight, sleeping until the next admissible slot is
+due or for at most `MAX_TICK_SLEEP` (5 s).
 
 ### 4. Fetch
 
@@ -179,6 +181,11 @@ becomes `internal_error`; neither affects any other slot. The adapter resolves
 its credential (reading a vault credential through `CredentialSource`, which
 returns it already refreshed), calls the provider, and normalizes the answer
 into rate windows and `spend` pools, or returns a `FetchError`.
+
+Tasks queue their results without touching the store. The refresher publishes
+those results in completion order, fenced by the slot incarnation and attempt
+sequence. If a slot was made due again during a request, that wish survives the
+result, but it does not shorten a wait set by a 429.
 
 Broca and Claustrum forward credential-keyed model-response headers through
 `usage.observe`.

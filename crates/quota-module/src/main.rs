@@ -499,7 +499,7 @@ async fn run(
     // The background refresher owns all provider fetching: the serving path
     // (usage.get) only ever reads the slot store, so route reads never block on
     // the network. Cancelled when the frame loop ends so the task never leaks.
-    let refresher_cancel = CancellationToken::new();
+    let refresher_cancel = registry.request_shutdown_token();
     let reload = spawn_config_reloader(config_reloader, refresher_cancel.clone()).or_else(|| {
         Some(spawn_user_file_check(
             managed_config?,

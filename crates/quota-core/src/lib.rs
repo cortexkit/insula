@@ -73,6 +73,7 @@ pub mod qoder;
 pub mod quota_drop;
 pub mod qwen_cloud;
 pub mod refresh;
+mod requests;
 pub mod sakana;
 pub mod saved_resets;
 pub mod siliconflow;
@@ -123,12 +124,11 @@ pub mod zenmux;
 /// outlives its reason.
 pub const LOG_TAG: &str = "[insula]";
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::{stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use credential_source::{CredentialSource, VaultGetError};
@@ -136,9 +136,9 @@ use health::HealthSnapshot;
 use model::ProviderUsage;
 use provider::{CredentialHandle, FetchAttempt, UsageProvider};
 use refresh::{
-    next_slot_after_attempt, next_slot_after_unverified_failure, AttemptSequence, Incarnation,
-    ProviderSlot, SlotStatus, FETCH_BLACKOUT_HORIZON, STALL_HORIZON,
+    next_slot_after_attempt, ProviderSlot, SlotStatus, FETCH_BLACKOUT_HORIZON, STALL_HORIZON,
 };
+use requests::Requests;
 use store::{AuthoritativeHandles, SlotKey, SlotStore};
 use vault_handles::VaultHandleLoader;
 
@@ -163,105 +163,10 @@ fn before_fetched_at_format() {
     });
 }
 
-enum FetchOutcome {
-    Attempt(Box<FetchAttempt>),
-    TimedOut,
-    Panicked,
-    Cancelled,
-}
-
 struct RegisteredProvider {
     name: String,
     cookie_based: bool,
     fetcher: Arc<dyn UsageProvider>,
-}
-
-struct DueCandidate {
-    provider_index: usize,
-    key: SlotKey,
-    incarnation: Incarnation,
-}
-
-struct DueUnit {
-    provider_index: usize,
-    key: SlotKey,
-    prev: ProviderSlot,
-    attempt_sequence: AttemptSequence,
-}
-
-fn select_due_round_robin(
-    providers: &[RegisteredProvider],
-    snapshot: Vec<(SlotKey, ProviderSlot)>,
-    now: Instant,
-    last_admitted_provider: Option<usize>,
-    codex_resets_armed: bool,
-) -> (Vec<DueCandidate>, Option<usize>) {
-    let provider_index: HashMap<&str, usize> = providers
-        .iter()
-        .enumerate()
-        .map(|(index, provider)| (provider.name.as_str(), index))
-        .collect();
-    let mut queues: Vec<VecDeque<(SlotKey, ProviderSlot)>> =
-        (0..providers.len()).map(|_| VecDeque::new()).collect();
-
-    for (key, slot) in snapshot {
-        if slot.poll_due_at(&key.provider, now, codex_resets_armed) > now {
-            continue;
-        }
-        if let Some(&index) = provider_index.get(key.provider.as_str()) {
-            queues[index].push_back((key, slot));
-        }
-    }
-    // Most-overdue first, then stable handle order as a deterministic tie-break.
-    //
-    // Sorting by handle alone makes admission order identical every turn, so the
-    // same handle is taken each time its provider is visited. While a provider has
-    // more due handles than it gets admissions per turn, a later handle can then be
-    // passed over indefinitely: it never becomes "next", because the earlier handle
-    // keeps returning to the front as it falls due again. Ordering by due time
-    // instead makes waiting itself advance a handle's position, so a passed-over
-    // handle overtakes one that was just refreshed. A never-attempted handle carries
-    // the oldest due time of all, so it is admitted first rather than last.
-    for queue in &mut queues {
-        queue
-            .make_contiguous()
-            .sort_by(|(left, left_slot), (right, right_slot)| {
-                left_slot
-                    .next_due_at
-                    .cmp(&right_slot.next_due_at)
-                    .then_with(|| left.handle.sort_cmp(&right.handle))
-            });
-    }
-
-    let provider_count = providers.len();
-    let first_provider = last_admitted_provider
-        .map(|index| (index + 1) % provider_count.max(1))
-        .unwrap_or(0);
-    let mut admitted = Vec::with_capacity(refresh::CONCURRENCY_CAP);
-    let mut last_admitted = last_admitted_provider;
-    while admitted.len() < refresh::CONCURRENCY_CAP && provider_count > 0 {
-        let mut progressed = false;
-        for offset in 0..provider_count {
-            let provider_index = (first_provider + offset) % provider_count;
-            let Some((key, slot)) = queues[provider_index].pop_front() else {
-                continue;
-            };
-            admitted.push(DueCandidate {
-                provider_index,
-                key,
-                incarnation: slot.incarnation,
-            });
-            last_admitted = Some(provider_index);
-            progressed = true;
-            if admitted.len() == refresh::CONCURRENCY_CAP {
-                break;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    (admitted, last_admitted)
 }
 
 /// How much a slot has to say, for choosing between two that name one account.
@@ -670,7 +575,7 @@ pub struct Registry {
     providers: Vec<RegisteredProvider>,
     store: Mutex<SlotStore>,
     call_metrics: Mutex<call_observations::CallObservationMetrics>,
-    last_admitted_provider: Mutex<Option<usize>>,
+    requests: Requests,
     /// When the last turn started, on both clocks: they disagree after a sleep.
     last_turn: Mutex<Option<moment::Moment>>,
     /// Credential ids suppressed by the last turn's vault snapshot. Their due
@@ -763,7 +668,7 @@ impl Registry {
             providers,
             store: Mutex::new(SlotStore::new(scheduler_now())),
             call_metrics: Mutex::new(Default::default()),
-            last_admitted_provider: Mutex::new(None),
+            requests: Requests::default(),
             last_turn: Mutex::new(None),
             latched_vault_ids: Mutex::new(HashSet::new()),
             dedup_winner: Mutex::new(std::collections::HashMap::new()),
@@ -2076,6 +1981,13 @@ impl Registry {
         cancel: &CancellationToken,
         fetch_deadline: Duration,
     ) {
+        self.publish_request_batch();
+        self.refresh_turn().await;
+        let flights = self.admit_due(cancel, fetch_deadline);
+        self.wait_for_flights(&flights).await;
+    }
+
+    async fn refresh_turn(&self) {
         let turn = moment::Moment::now();
         let turn_start = turn.steady;
         let slept = self
@@ -2203,6 +2115,7 @@ impl Registry {
             .flat_map(|listing| &listing.rows)
             .map(|row| (row.credential_id.as_str(), row))
             .collect();
+        let running = slept.then(|| self.running_keys());
         {
             let mut store = self
                 .store
@@ -2244,9 +2157,11 @@ impl Registry {
                 store.insert_known(provider, handles, turn_start);
             }
             store.note_refused_deposits(refused_deposits);
-            if slept {
+            if let Some(running) = running {
                 let due = turn_start + refresh::AFTER_SLEEP;
-                store.mark_healthy_due(turn_start, due, self.codex_resets_armed());
+                store.mark_healthy_due(turn_start, due, self.codex_resets_armed(), |key| {
+                    running.contains(key)
+                });
             }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {
@@ -2309,14 +2224,14 @@ impl Registry {
                     slot.last_accelerated_listed_version = acceleration
                         .replacement_version
                         .or(slot.last_accelerated_listed_version);
-                    slot.next_due_at = turn_start;
+                    slot.wish_for_poll_at(turn_start);
                     store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot);
                 }
             }
             store.mark_tick(turn_start);
         }
         self.poll_replaced_credentials(turn_start).await;
-        let mut snapshot = {
+        let snapshot = {
             let store = self
                 .store
                 .lock()
@@ -2330,57 +2245,10 @@ impl Registry {
             .map(|row| row.credential_id.clone())
             .collect();
         self.show_ended_sign_ins(&snapshot, &listed_rows, turn_start);
-        // A credential that cannot be fetched must not take a slot from the batch.
-        snapshot.retain(|(key, _)| {
-            !key.handle
-                .vault_credential_id()
-                .is_some_and(|id| latched_ids.contains(id))
-        });
-        let candidates = {
-            let mut cursor = self
-                .last_admitted_provider
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (candidates, last_admitted) = select_due_round_robin(
-                &self.providers,
-                snapshot,
-                turn_start,
-                *cursor,
-                self.codex_resets_armed(),
-            );
-            *cursor = last_admitted;
-            candidates
-        };
         *self
             .latched_vault_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = latched_ids;
-        let due: Vec<_> = {
-            let mut store = self
-                .store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            candidates
-                .into_iter()
-                .filter_map(|candidate| {
-                    let (prev, attempt_sequence) =
-                        store.admit(&candidate.key, candidate.incarnation)?;
-                    // Count the admitted fetch before its outcome is known.
-                    store.record_fetch_attempt(&candidate.key.provider);
-                    Some(DueUnit {
-                        provider_index: candidate.provider_index,
-                        key: candidate.key,
-                        prev,
-                        attempt_sequence,
-                    })
-                })
-                .collect()
-        };
-        if due.is_empty() {
-            return;
-        }
-        self.run_fetches(due, refresh::CONCURRENCY_CAP, cancel, fetch_deadline)
-            .await;
     }
 
     /// The vault record behind `key` as the last good listing has it.
@@ -2515,360 +2383,13 @@ impl Registry {
         }
     }
 
-    /// Fetch the admitted units, at most `at_once` together, and publish each
-    /// reading as it arrives.
-    async fn run_fetches(
-        &self,
-        due: Vec<DueUnit>,
-        at_once: usize,
-        cancel: &CancellationToken,
-        fetch_deadline: Duration,
-    ) {
-        let mut fetches = stream::iter(due.into_iter().map(|unit| {
-            let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
-            let listed_version = self.listed_row(&unit.key).map(|row| row.record_version);
-            async move {
-                let started = moment::Moment::now();
-                let handle = unit.key.handle.clone();
-                // Broader blocking-I/O isolation is deferred until providers use the future credential store.
-                let mut task = tokio::spawn(credential_source::noting_vault_read(
-                    unit.key.handle.clone(),
-                    async move { provider.fetch_handle(&handle).await },
-                ));
-                let mut vault = credential_source::VaultRead::default();
-                let outcome = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        task.abort();
-                        let _ = task.await;
-                        FetchOutcome::Cancelled
-                    },
-                    result = tokio::time::timeout(fetch_deadline, &mut task) => match result {
-                        Ok(Ok((attempt, read))) => {
-                            vault = read;
-                            FetchOutcome::Attempt(Box::new(attempt))
-                        }
-                        Ok(Err(_join_error)) => FetchOutcome::Panicked,
-                        Err(_elapsed) => {
-                            task.abort();
-                            let _ = task.await;
-                            FetchOutcome::TimedOut
-                        }
-                    },
-                };
-                let vault = (vault, listed_version);
-                (unit, started, scheduler_now(), outcome, vault)
-            }
-        }))
-        .buffer_unordered(at_once);
-
-        while let Some((unit, started, completed_at, mut outcome, (vault, listed_version))) =
-            fetches.next().await
-        {
-            let attempt_start = started.steady;
-            // A call reading can arrive while the poll is in flight. Compare the
-            // completion with the currently held value, not its admission snapshot.
-            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(prev) = store
-                .get(&unit.key)
-                .filter(|slot| {
-                    slot.incarnation == unit.prev.incarnation
-                        && slot.attempt_sequence == unit.attempt_sequence
-                })
-                .cloned()
-            else {
-                continue;
-            };
-            if let (FetchOutcome::Attempt(attempt), Some(version)) =
-                (&mut outcome, vault.served_version)
-            {
-                refresh::note_record_version(attempt, &prev, version);
-            }
-            let mut kept_without_vault = false;
-            if let FetchOutcome::Attempt(attempt) = &mut outcome {
-                attempt.name_ended_web_sign_in(&unit.key.handle);
-                kept_without_vault = vault.withheld
-                    && attempt.usage.is_err()
-                    && prev.account_id().is_some()
-                    && self.listing_shows_the_same_sign_in(&unit.key, &prev);
-                if kept_without_vault {
-                    attempt.credential_resolution = provider::CredentialResolution::Verified;
-                }
-            }
-            let unnamed = saved_resets::desk::Unnamed {
-                version: vault.served_version.or(listed_version),
-                same_sign_in: self.same_sign_in_as_read(&unit.key, &prev, vault.served_version),
-            };
-            self.saved_resets
-                .note_poll(&unit.key, &prev, &outcome, started, unnamed);
-            let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
-            // For Copilot: the vault answered, so it may have asked GitHub.
-            let vault_answered = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.source.as_deref() == Some("vault"));
-            let mut next = match outcome {
-                FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
-                    &prev,
-                    &unit.key.provider,
-                    *attempt,
-                    attempt_start,
-                    completed_at,
-                ),
-                FetchOutcome::TimedOut => {
-                    let error = provider::FetchError::Upstream(format!(
-                        "fetch exceeded {}ms deadline",
-                        fetch_deadline.as_millis()
-                    ));
-                    if self.listing_shows_the_same_sign_in(&unit.key, &prev) {
-                        next_slot_after_attempt(
-                            &prev,
-                            &unit.key.provider,
-                            FetchAttempt::failure(None, None, error),
-                            attempt_start,
-                            completed_at,
-                        )
-                    } else {
-                        next_slot_after_unverified_failure(
-                            &prev,
-                            &unit.key.provider,
-                            error,
-                            attempt_start,
-                            completed_at,
-                        )
-                    }
-                }
-                // A panic in our own fetch code, reported as ours: calling it a
-                // decode failure would tell consumers the upstream sent a
-                // malformed payload and send anyone investigating to the
-                // provider's API rather than to this module.
-                FetchOutcome::Panicked => next_slot_after_unverified_failure(
-                    &prev,
-                    &unit.key.provider,
-                    provider::FetchError::Internal("provider fetch panicked".to_string()),
-                    attempt_start,
-                    completed_at,
-                ),
-                FetchOutcome::Cancelled => continue,
-            };
-            if kept_without_vault {
-                // The provider wasn't asked, so its pace after repeated failures
-                // doesn't apply: a vault that is back is noticed within a minute.
-                next.next_due_at = completed_at + refresh::BASE_INTERVAL;
-            }
-            if vault.unread && !read {
-                refresh::retry_unread_vault(&prev, &mut next, completed_at);
-            }
-            if !read {
-                refresh::look_again_for_local_sign_in(
-                    &unit.key.provider,
-                    &unit.key.handle,
-                    &mut next,
-                    completed_at,
-                );
-            }
-            refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
-            if unit.key.provider == copilot::PROVIDER_NAME
-                && unit.key.handle.is_vault()
-                && vault_answered
-            {
-                // A refusal by GitHub counts against the vault's fifteen minutes,
-                // too. A vault throttle instead tells us exactly when they run out,
-                // so after no answer at all it can be asked again soon.
-                let due = next
-                    .rate_limited_until
-                    .unwrap_or(completed_at + refresh::COPILOT_VAULT_INTERVAL);
-                next.next_due_at = due;
-                next.rate_limited_until = Some(due);
-            }
-            self.note_cookie_lifetime(&unit.key.handle, &next);
-            self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);
-        }
-    }
-
-    /// Polled and forwarded values share comparison, drop accounting and publication.
-    fn publish_reading(
-        &self,
-        store: &mut SlotStore,
-        key: &SlotKey,
-        prev: &ProviderSlot,
-        mut next: ProviderSlot,
-        completed_at: Instant,
-    ) {
-        next.reported_failure = self.report_slot_failure(key, prev, &next, completed_at);
-        // Whether this reading made the slot ENTER stale-serving; a slot already
-        // stale is a continuation, not a new episode. The class and identity come
-        // from the attempt that caused the transition, not from what the slot
-        // keeps serving: that would name the success still on the wire rather
-        // than the failure that stalled it.
-        if refresh::enters_stale_transient(prev, &next) {
-            let account = next
-                .account_id()
-                .map(|account| self.published_account(&key.provider, account));
-            store.record_stale_episode(
-                &key.provider,
-                next.error_class,
-                next.last_failure_message.as_deref(),
-                account.as_deref(),
-            );
-        }
-        // Whether this reading saw the account's used percent go DOWN. The
-        // identity check inside `detect` is the load-bearing argument, not the
-        // percentages: comparing one account's reading with another's fabricates
-        // a transition nobody made. A failed attempt produces no new reading and
-        // is counted as not comparable, which an operator needs told apart from
-        // a quiet host.
-        let observation = match next
-            .entry
-            .as_ref()
-            .filter(|e| e.error.is_none())
-            .and_then(|e| e.usage.as_ref())
-        {
-            Some(usage) => quota_drop::detect(
-                prev,
-                usage,
-                // The time the new reading describes. For a cache-backed lane or
-                // a forwarded call reading, that isn't when it reached insula.
-                next.last_success_wall,
-                refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
-                    || refresh::allowances_differ(
-                        prev.allowance.as_deref(),
-                        next.allowance.as_deref(),
-                    ),
-                completed_at,
-                if key.provider == copilot::PROVIDER_NAME && key.handle.is_vault() {
-                    refresh::COPILOT_VAULT_INTERVAL
-                } else {
-                    refresh::poll_interval(&key.provider)
-                },
-            ),
-            None => quota_drop::DropObservation::NotComparable(
-                quota_drop::NotComparable::PriorReadingWasAnError,
-            ),
-        };
-        match observation {
-            quota_drop::DropObservation::Drop(drop) => {
-                let person = next
-                    .account_id()
-                    .and_then(|account| self.codex_seat_person(key, account));
-                let account = next
-                    .account_id()
-                    .map(|account| self.published_account(&key.provider, account));
-                store.record_seat_quota_drop(
-                    &key.provider,
-                    account.as_deref(),
-                    person.as_deref(),
-                    drop.observed_continuously,
-                )
-            }
-            quota_drop::DropObservation::NoDrop => store.record_comparable_no_drop(),
-            quota_drop::DropObservation::NotComparable(reason) => {
-                store.record_not_comparable(reason)
-            }
-        }
-        let reply_identity = if matches!(key.provider.as_str(), "claude" | "codex") {
-            key.handle
-                .vault_credential_id()
-                .zip(next.observation.clone())
-        } else {
-            None
-        };
-        if store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next) {
-            if let Some((id, observed)) = reply_identity {
-                if let Some(account) = observed.account_id {
-                    store
-                        .reply_identities
-                        .entry(id.to_owned())
-                        .or_default()
-                        .note(
-                            account,
-                            observed.person_id,
-                            observed.record_version,
-                            moment::Moment::now(),
-                        );
-                }
-            }
-        }
-    }
-
-    fn report_slot_failure(
-        &self,
-        key: &SlotKey,
-        prev: &ProviderSlot,
-        next: &ProviderSlot,
-        now: Instant,
-    ) -> Option<refresh::ReportedFailure> {
-        let provider = &key.provider;
-        let next_attempt = || {
-            next.poll_due_at(provider, now, self.codex_resets_armed())
-                .saturating_duration_since(now)
-                .as_secs()
-        };
-        // A failure run belongs to the credential that failed. When the slot now
-        // observes a different account, the earlier run is not continued by a
-        // new failure and not ended by a success: that success says nothing
-        // about the replaced credential.
-        let prior = prev.reported_failure.as_ref().filter(|_| {
-            !refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
-        });
-        if let (Some(since), Some(kind), Some(class), Some(message)) = (
-            next.failing_since,
-            next.last_failure_class,
-            next.error_class,
-            next.last_failure_message.as_deref(),
-        ) {
-            // Missing configuration is normal on a cold lane, but a cold
-            // transient failure can be the first sign of an outage.
-            if prior.is_none()
-                && prev.last_success_at.is_none()
-                && kind != refresh::FetchClass::Transient
-            {
-                return None;
-            }
-            if prior.is_some_and(|prior| prior.class == class && prior.message == message) {
-                return prior.cloned();
-            }
-            let account = key.diagnostic_account(next).unwrap_or("<unattributed>");
-            let event = if prior.is_some() {
-                "changed"
-            } else {
-                "started"
-            };
-            eprintln!(
-                "{LOG_TAG} {provider} account={account:?} slot failure {event}: class={class} \
-                 retry_count={} next_attempt_in_secs={} message={message}",
-                next.retry_count,
-                next_attempt(),
-            );
-            Some(refresh::ReportedFailure {
-                since: prior.map_or(since, |prior| prior.since),
-                class,
-                message: message.to_owned(),
-            })
-        } else if next.status == SlotStatus::Fresh && next.failing_since.is_none() {
-            if let Some(prior) = prior {
-                let account = key.diagnostic_account(prev).unwrap_or("<unattributed>");
-                eprintln!(
-                    "{LOG_TAG} {provider} account={account:?} slot recovered: class={} retry_count={} \
-                     next_attempt_in_secs={} failing_for_secs={} message={}",
-                    prior.class,
-                    prev.retry_count,
-                    next_attempt(),
-                    now.saturating_duration_since(prior.since).as_secs(),
-                    prior.message,
-                );
-            }
-            None
-        } else {
-            // A discarded reading doesn't mean the slot recovered.
-            prev.reported_failure.clone()
-        }
-    }
-
     /// Drive bounded scheduler turns until cancellation.
     pub async fn refresh_loop(&self, cancel: CancellationToken) {
         self.refresh_loop_observed(cancel, |_| std::future::ready(()))
             .await;
     }
 
-    /// Observe the serving snapshot after a complete scheduler turn. Observers
+    /// Observe the serving snapshot after a turn or a batch of published polls. Observers
     /// must only enqueue local work: provider progress must not depend on a bus.
     pub async fn refresh_loop_observed<F, Fut>(&self, cancel: CancellationToken, observe: F)
     where
@@ -2876,64 +2397,52 @@ impl Registry {
         Fut: std::future::Future<Output = ()>,
     {
         let turns = async {
+            let mut whole_turn = true;
+            let mut observed = 0;
+            let mut discover_at = scheduler_now();
             loop {
-                self.refresh_tick(&cancel).await;
-                observe(self.usage_snapshot(None).await).await;
-                if cancel.is_cancelled() {
-                    return;
+                if whole_turn {
+                    self.refresh_turn().await;
+                    self.saved_resets.turn_ended();
+                    discover_at = scheduler_now() + refresh::MAX_TICK_SLEEP;
                 }
-                self.saved_resets.turn_ended();
-                let sleep_for = self.sleep_until_next_due(scheduler_now());
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
+                let published = self.publish_request_batch();
+                let new_readings = published != observed;
+                if new_readings {
+                    observe(self.usage_snapshot(None).await).await;
+                    observed = published;
+                }
+                let admitted = self.admit_due(&cancel, refresh::FETCH_DEADLINE);
+                if whole_turn && admitted.is_empty() && !new_readings {
+                    // Reconciliation can change inventory without a provider poll.
+                    observe(self.usage_snapshot(None).await).await;
+                }
+                let now = scheduler_now();
+                let sleep_for = self
+                    .sleep_until_next_due(now)
+                    .min(discover_at.saturating_duration_since(now));
+                whole_turn = tokio::select! {
+                    _ = self.request_finished() => false,
                     _ = async {
                         match &self.credential_source {
                             Some(source) => source.scoped_changed().await,
                             None => std::future::pending::<()>().await,
                         }
-                    } => {}
-                    _ = self.saved_resets.turn_wanted() => {}
-                    _ = tokio::time::sleep(sleep_for) => {}
-                }
+                    } => true,
+                    _ = self.saved_resets.turn_wanted() => true,
+                    _ = tokio::time::sleep(sleep_for) => true,
+                };
             }
         };
         // Beside the turns, not in them: a use waits for its provider, and the
         // other providers' polls must go on meanwhile.
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
             _ = turns => {}
             _ = self.use_saved_resets_by_rule() => {}
         }
-    }
-
-    /// Sleep until the earliest admissible handle is due, bounded so discovery
-    /// keeps running even when every known handle is backed off or needs login.
-    fn sleep_until_next_due(&self, now: Instant) -> Duration {
-        let snapshot = {
-            let store = self
-                .store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            store.snapshot()
-        };
-        let latched_ids = self
-            .latched_vault_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        snapshot
-            .iter()
-            .filter(|(key, _)| {
-                !key.handle
-                    .vault_credential_id()
-                    .is_some_and(|id| latched_ids.contains(id))
-            })
-            .map(|(key, slot)| slot.poll_due_at(&key.provider, now, self.codex_resets_armed()))
-            .min()
-            .map(|due| {
-                due.saturating_duration_since(now)
-                    .min(refresh::MAX_TICK_SLEEP)
-            })
-            .unwrap_or(refresh::MAX_TICK_SLEEP)
+        self.finish_shutdown().await;
     }
 
     /// Aggregate handle state at provider level.

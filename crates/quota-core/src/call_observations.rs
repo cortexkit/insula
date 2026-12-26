@@ -1042,12 +1042,13 @@ mod tests {
             1
         );
         slot = registry.store.lock().unwrap().get(&key).unwrap().clone();
-        let (due, _) = crate::select_due_round_robin(
+        let (due, _) = crate::requests::select_due_round_robin(
             &registry.providers,
             vec![(key.clone(), slot.clone())],
             last + Duration::from_secs(180),
             None,
             false,
+            crate::refresh::CONCURRENCY_CAP,
         );
         assert!(
             due.is_empty(),
@@ -1074,12 +1075,13 @@ mod tests {
             slot.poll_due_at("claude", last + Duration::from_secs(1079), false),
             last + Duration::from_secs(180)
         );
-        let (due, _) = crate::select_due_round_robin(
+        let (due, _) = crate::requests::select_due_round_robin(
             &registry.providers,
             vec![(key.clone(), slot.clone())],
             last + Duration::from_secs(1079),
             None,
             false,
+            crate::refresh::CONCURRENCY_CAP,
         );
         assert_eq!(
             due.len(),

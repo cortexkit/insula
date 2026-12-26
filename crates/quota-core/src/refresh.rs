@@ -88,43 +88,15 @@ pub(crate) const SLEPT: Duration = Duration::from_secs(60);
 /// extra round, and a computer that just woke often has no network yet.
 pub(crate) const AFTER_SLEEP: Duration = Duration::from_secs(10);
 
-/// A served window is `fresh` while its last success is within this horizon.
-///
-/// **Must exceed [`BASE_INTERVAL`] + [`FETCH_DEADLINE`].** A healthy unit falls
-/// due one base interval after its last success, and the fetch then admitted may
-/// run until the deadline -- and freshness is measured from the last *success*,
-/// so the served window keeps ageing throughout. A horizon below that sum lets
-/// every provider age out of `fresh` between its own successful fetches, while
-/// serving current data with nothing failing.
-///
-/// Two consequences follow, in opposite directions: the health metrics would
-/// report the whole registry as `stale`, and the banked-reset relaxation, which
-/// is gated on freshness, would stop applying for most of each cycle and publish
-/// the raw percent instead.
-///
-/// Today that is 120 against 60 + 35, leaving 25 seconds. Changing any of the
-/// three means checking the relationship, not just the constant being changed;
-/// `a_healthy_slot_stays_fresh_across_its_whole_refresh_cycle` asserts it.
+/// Minimum freshness horizon for a success, measured from its completion.
+/// Keep enough time for a base interval and a fetch that runs up to its
+/// deadline. Waiting for a free place or failing to refresh can still age a
+/// reading out; longer-paced providers get their own interval in `is_fresh`.
 pub const FRESH_HORIZON: Duration = Duration::from_secs(120);
 /// The refresher is considered stalled if its heartbeat is older than this.
-///
-/// **Must exceed [`FETCH_DEADLINE`] + [`MAX_TICK_SLEEP`].** The heartbeat is
-/// stamped at the *start* of a turn, so a turn's own duration counts against
-/// this horizon: the loop stamps, runs its fetches (each bounded by the
-/// deadline), then sleeps at most the idle bound before stamping again. The
-/// widest gap a healthy loop can produce is therefore that sum.
-///
-/// A horizon below it reports a refresher that is working normally as stalled,
-/// and this is not a cosmetic metric: it drives the module's health status to
-/// `degraded`, which the supervising daemon acts on. The failure also runs the
-/// wrong way -- the slower the fetches, the more certainly a working module is
-/// declared unhealthy.
-///
-/// Today that is 300 against 35 + 5. The margin is deliberately wide because
-/// this is a liveness signal rather than a freshness one: it should fire when
-/// the loop has genuinely stopped, not when a turn ran slowly.
-/// `a_healthy_refresher_is_not_reported_stalled_between_its_own_turns` asserts
-/// the relationship.
+/// The heartbeat belongs to discovery turns, which run while requests are in
+/// flight. This horizon leaves room for a slow vault listing; it is not a
+/// prediction of how long a provider request or an entire sweep can take.
 pub const STALL_HORIZON: Duration = Duration::from_secs(300);
 /// Fixed re-probe delay for a non-transient failure.
 pub const NON_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
@@ -168,35 +140,11 @@ pub const CLAUDE_RETRY_AFTER_CAP: Duration = Duration::from_secs(3600);
 /// account, and honouring even its capped form would park the lane for an hour
 /// on a number nobody meant. The default 429 ladder applies instead.
 pub const RETRY_AFTER_SANITY_LIMIT: Duration = Duration::from_secs(86_400);
-/// Maximum fetch units admitted in one bounded scheduler turn.
-///
-/// A turn drains every unit it admitted before the next one starts, so a turn
-/// costs its *slowest* unit and a full sweep of `n` units takes `ceil(n / cap)`
-/// turns. That makes this constant the one that decides how long a whole fleet
-/// takes to refresh, and the interval on [`BASE_INTERVAL`] is a floor: if a
-/// sweep takes longer than the interval, the achieved period is the sweep time.
-///
-/// Measured on a 35-provider registry from a cold start, where every unit is due
-/// at once: a full sweep completes in 9.5-10.6s, about 2s per turn. Successful
-/// fetches would have to average roughly 24s per turn before a sweep exceeded
-/// [`FRESH_HORIZON`], or the fleet would have to reach several hundred units at
-/// today's latency. Both are far away, so raising this is not currently
-/// warranted -- but the fleet has grown from 19 providers to 35, and this is the
-/// constant to revisit when it grows again.
-///
-/// **Deliberately not asserted as an invariant.** The only constant bound on a
-/// turn is [`FETCH_DEADLINE`], and `ceil(35 / 8) * 35s` already exceeds the
-/// freshness horizon -- yet that costs nothing, because a unit that runs to its
-/// deadline has failed, and a failing slot is *legitimately* stale rather than
-/// wrongly reported so. An assertion over the constants would therefore fire on
-/// a condition that is not a defect, which is worse than no assertion: it would
-/// be tuned into silence and take the real check with it. Re-measure instead.
+/// Number of places available for normal polls. Each completion frees a
+/// place for the next due account without waiting for the others to finish.
+/// Saved-reset polls can go past this cap, but count against normal admissions.
 pub const CONCURRENCY_CAP: usize = 8;
-/// Hard deadline around a whole handle fetch.
-///
-/// Also the ceiling on how long a served window keeps ageing after it was due
-/// to be replaced, so it is one of the three constants in the freshness
-/// relationship described on [`FRESH_HORIZON`].
+/// Hard deadline around one handle fetch, independent of other requests.
 pub const FETCH_DEADLINE: Duration = Duration::from_secs(35);
 
 /// How long every previously-working lane may go without a success before this
@@ -217,11 +165,7 @@ pub const FETCH_DEADLINE: Duration = Duration::from_secs(35);
 /// This horizon is comfortably above that ordinary retry gap, and it is fenced
 /// against those two constants by test rather than by comment.
 pub const FETCH_BLACKOUT_HORIZON: Duration = Duration::from_secs(1800);
-/// Maximum idle sleep, which also bounds discovery of newly added handles.
-///
-/// With [`FETCH_DEADLINE`] it bounds the gap between heartbeats, so it is one of
-/// the three constants in the liveness relationship described on
-/// [`STALL_HORIZON`].
+/// Maximum idle sleep before a discovery turn, even with no free places.
 pub const MAX_TICK_SLEEP: Duration = Duration::from_secs(5);
 
 /// A monotonically assigned lifetime for an active `(provider, handle)` key.
@@ -390,6 +334,9 @@ pub struct ProviderSlot {
     /// intervening reading without resolving the failure or ending the run.
     pub(crate) reported_failure: Option<ReportedFailure>,
     pub next_due_at: Instant,
+    /// An expedited poll that has not been admitted yet. Unlike the ordinary
+    /// deadline, it can be set while a poll is running, even to the same time.
+    pub(crate) poll_wish_at: Option<Instant>,
     /// Until when a rate-limited login must wait. Claude's 429 sets this until
     /// its retry; Copilot vault reads reserve time even when they succeed.
     /// A saved reset does not move a login's poll ahead of this deadline.
@@ -450,6 +397,7 @@ impl ProviderSlot {
             full_reply: FullReply::Unseen,
             status: SlotStatus::Pending,
             next_due_at: now,
+            poll_wish_at: None,
             rate_limited_until: None,
             retry_count: 0,
             unread_vault_count: 0,
@@ -529,6 +477,7 @@ impl ProviderSlot {
         }
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
+            && self.poll_wish_at.is_none()
             && !self.awaits_replaced_record()
             && self.reset_used_at.is_none()
             && self.full_reply != FullReply::WaitsForPoll
@@ -545,6 +494,12 @@ impl ProviderSlot {
             }
         }
         self.next_due_at
+    }
+
+    pub(crate) fn wish_for_poll_at(&mut self, at: Instant) {
+        let at = self.poll_wish_at.map_or(at, |earlier| earlier.min(at));
+        self.poll_wish_at = Some(at);
+        self.next_due_at = self.rate_limited_until.map_or(at, |until| at.max(until));
     }
 
     /// Whether the vault listed a newer record than the last one read. True until
@@ -778,29 +733,6 @@ pub(crate) fn note_record_version(attempt: &mut FetchAttempt, prev: &ProviderSlo
     }
 }
 
-/// Whether the account still waits for the reading after a used saved reset,
-/// now that a fetch is done. `read` says whether that fetch brought a reading.
-///
-/// A poll that was on its way during the use may show what was before it, so
-/// another one follows at once. That one starts later, so there is only one. A
-/// failed fetch keeps its backoff.
-pub(crate) fn await_reading_after_reset(
-    prev: &ProviderSlot,
-    next: &mut ProviderSlot,
-    read: bool,
-    attempt_start: Instant,
-    completed: Instant,
-) {
-    let Some(used) = prev.reset_used_at.filter(|_| read) else {
-        return;
-    };
-    if attempt_start < used {
-        next.next_due_at = completed;
-    } else if next.status == SlotStatus::Fresh && !next.label_in_flux {
-        next.reset_used_at = None;
-    }
-}
-
 /// The fetch failed because the vault itself couldn't be read, so the slot is
 /// tried again soon. What the slot shows meanwhile stays as decided.
 pub(crate) fn retry_unread_vault(prev: &ProviderSlot, next: &mut ProviderSlot, completed: Instant) {
@@ -956,6 +888,7 @@ fn next_slot_after_attempt_inner(
             full_reply: FullReply::Unseen,
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
+            poll_wish_at: prev.poll_wish_at,
             rate_limited_until: None,
             retry_count: prev.retry_count,
             unread_vault_count: 0,
@@ -1178,6 +1111,7 @@ fn next_slot_after_attempt_inner(
             },
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
+            poll_wish_at: prev.poll_wish_at,
             rate_limited_until: None,
             retry_count: 0,
             unread_vault_count: 0,
@@ -1341,6 +1275,7 @@ fn next_slot_after_attempt_inner(
                 },
                 status,
                 next_due_at,
+                poll_wish_at: prev.poll_wish_at,
                 rate_limited_until: source_deadline
                     .or_else(|| attempt.rate_limited.map(|_| next_due_at)),
                 retry_count,
@@ -1474,7 +1409,7 @@ pub fn apply_credential_status(
     let mut next = slot.clone();
     next.last_status_poll_at = Some(now);
     if credential_was_replaced(slot, status) {
-        next.next_due_at = now;
+        next.wish_for_poll_at(now);
     }
     next
 }

@@ -347,12 +347,13 @@ async fn codex_cadence_exception_tracks_live_config() {
     let last = slot.last_poll_completed_at.unwrap();
     let now = last + std::time::Duration::from_secs(60);
     let due = || {
-        crate::select_due_round_robin(
+        crate::requests::select_due_round_robin(
             &registry.providers,
             vec![(key.clone(), slot.clone())],
             now,
             None,
             registry.codex_resets_armed(),
+            crate::refresh::CONCURRENCY_CAP,
         )
         .0
         .len()

@@ -23,8 +23,9 @@ use crate::codex_resets::{ResetCoordinator, Unfinished, SPEND_BOUND_SECS};
 use crate::moment::Moment;
 use crate::provider::CredentialHandle;
 use crate::refresh::{self, Incarnation, ProviderSlot};
+use crate::requests::{DueUnit, FetchOutcome};
 use crate::store::SlotKey;
-use crate::{scheduler_now, DueUnit, FetchOutcome, Registry, LOG_TAG};
+use crate::{scheduler_now, Registry, LOG_TAG};
 
 /// An account's own poll may be this old for a decision.
 const FRESH_FOR: Duration = Duration::from_secs(60);

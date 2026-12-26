@@ -27,7 +27,8 @@ use crate::credential_source::{
 use crate::model::{AccountInfo, ExtraWindow, RateWindow, Usage};
 use crate::provider::{AccountObservation, CredentialHandle, FetchError, HandlesError};
 use crate::refresh::{
-    BASE_INTERVAL, FETCH_BLACKOUT_HORIZON, FETCH_DEADLINE, FRESH_HORIZON, MAX_TRANSIENT_BACKOFF,
+    Incarnation, BASE_INTERVAL, FETCH_BLACKOUT_HORIZON, FETCH_DEADLINE, FRESH_HORIZON,
+    MAX_TRANSIENT_BACKOFF,
 };
 use crate::vault_handles::VaultHandleLoader;
 
@@ -37,6 +38,7 @@ mod no_vault;
 mod percent_range;
 mod refused_deposits;
 mod replaced_records;
+mod request_scheduling;
 mod two_sign_ins;
 mod waits;
 
@@ -4086,18 +4088,20 @@ async fn late_fetch_cannot_resurrect_a_reaped_or_readded_handle() {
     assert!(registry.store.lock().unwrap().snapshot().is_empty());
 
     handles.lock().unwrap().push(handle("H"));
-    let new_tick = {
-        let registry = Arc::clone(&registry);
-        tokio::spawn(async move { registry.refresh_tick(&CancellationToken::new()).await })
-    };
-    new_started.notified().await;
+    tick(&registry).await;
     let new_incarnation = slot(&registry, "fenced", "H").incarnation;
     assert_ne!(old_incarnation, new_incarnation);
+    assert!(registry.get_usage(None).await.is_empty());
 
     old_gate.notify_one();
     old_tick.await.unwrap();
     assert!(registry.get_usage(None).await.is_empty());
 
+    let new_tick = {
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move { registry.refresh_tick(&CancellationToken::new()).await })
+    };
+    new_started.notified().await;
     new_gate.notify_one();
     new_tick.await.unwrap();
     let usage = registry.get_usage(None).await;
@@ -5531,7 +5535,7 @@ async fn persisted_round_robin_cursor_admits_provider_after_the_first_cap() {
 }
 
 struct OverlappingAttemptProvider {
-    calls: AtomicUsize,
+    calls: Arc<AtomicUsize>,
     old_started: Arc<Notify>,
     old_gate: Arc<Notify>,
 }
@@ -5554,12 +5558,13 @@ impl UsageProvider for OverlappingAttemptProvider {
     }
 }
 
-#[tokio::test]
-async fn older_overlapping_attempt_cannot_overwrite_newer_result() {
+#[tokio::test(start_paused = true)]
+async fn overlapping_tick_does_not_start_or_wait_for_an_already_running_key() {
     let old_started = Arc::new(Notify::new());
     let old_gate = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(Registry::new(vec![Box::new(OverlappingAttemptProvider {
-        calls: AtomicUsize::new(0),
+        calls: Arc::clone(&calls),
         old_started: Arc::clone(&old_started),
         old_gate: Arc::clone(&old_gate),
     })]));
@@ -5571,11 +5576,11 @@ async fn older_overlapping_attempt_cannot_overwrite_newer_result() {
     old_started.notified().await;
     let incarnation = slot(&registry, "overlap", "implicit-local").incarnation;
 
-    tick(&registry).await;
-    assert_eq!(
-        registry.get_usage(None).await[0].account.as_deref(),
-        Some("B")
-    );
+    tokio::time::timeout(Duration::from_secs(1), tick(&registry))
+        .await
+        .expect("a tick only waits for requests that it started");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(registry.get_usage(None).await.is_empty());
     assert_eq!(
         slot(&registry, "overlap", "implicit-local").incarnation,
         incarnation
@@ -5585,7 +5590,7 @@ async fn older_overlapping_attempt_cannot_overwrite_newer_result() {
     old_tick.await.unwrap();
     assert_eq!(
         registry.get_usage(None).await[0].account.as_deref(),
-        Some("B")
+        Some("A")
     );
 }
 
