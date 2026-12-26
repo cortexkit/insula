@@ -186,31 +186,45 @@ fn discover_usage_from(
 ) -> Result<TimedUsage, FetchError> {
     let mut installations = Vec::new();
     let mut best: Option<(SystemTime, PathBuf)> = None;
-    let inspect_failed = |error| {
+    // The first folder that couldn't be looked into. Another one may still have a
+    // reading, so this counts only when there is none.
+    let mut unread: Option<FetchError> = None;
+    let inspect_failed = |error: io::Error| {
         FetchError::LocalSourceUnavailable(format!(
             "cannot inspect JetBrains installation: {error}"
         ))
     };
+    let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     for base in bases {
         let entries = match std::fs::read_dir(base) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) => {
                 // A failed directory listing does not prove the path is missing.
-                match std::fs::metadata(base) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(inspect_failed(error)),
-                    Ok(_) => return Err(inspect_failed(error)),
+                let missing = is_missing(&error)
+                    && std::fs::metadata(base).is_err_and(|error| is_missing(&error));
+                if !missing {
+                    unread.get_or_insert(inspect_failed(error));
                 }
+                continue;
             }
-            Err(error) => return Err(inspect_failed(error)),
         };
         for entry in entries {
-            let ide = entry.map_err(inspect_failed)?.path();
+            let ide = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    unread.get_or_insert(inspect_failed(error));
+                    break;
+                }
+            };
             match std::fs::metadata(&ide) {
                 Ok(meta) if meta.is_dir() => (),
                 Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(inspect_failed(error)),
+                Err(error) => {
+                    if !is_missing(&error) {
+                        unread.get_or_insert(inspect_failed(error));
+                    }
+                    continue;
+                }
             }
             let candidate = ide.join(QUOTA_FILE_REL);
             installations.push(ide);
@@ -237,8 +251,9 @@ fn discover_usage_from(
         Some(path) => latest_log_entry(&path),
         None => Ok(None),
     };
-    let log_unavailable =
-        |error| FetchError::LocalSourceUnavailable(format!("cannot read JetBrains log: {error}"));
+    let log_unavailable = |error: io::Error| {
+        FetchError::LocalSourceUnavailable(format!("cannot read JetBrains log: {error}"))
+    };
     if let Some((mtime, path)) = best {
         let ide = path
             .parent()
@@ -246,16 +261,16 @@ fn discover_usage_from(
             .expect("quota path has options parent");
         // An older log may belong to the previous login. An XML read fault
         // does not make that log current or prove the account is unchanged.
-        let log_error = match read_log(ide) {
+        let unread = match read_log(ide) {
             Ok(Some(log)) if log.timestamp > mtime => return Ok(log),
-            Ok(_) => None,
-            Err(error) => Some(error),
+            Ok(_) => unread,
+            Err(error) => Some(log_unavailable(error)),
         };
         let xml = crate::env::read_credential_file(&path, "JetBrains quota XML")
             .and_then(|bytes| normalize(&bytes));
-        let normalized = match (xml, log_error) {
+        let normalized = match (xml, unread) {
             (Err(FetchError::NoSession(_) | FetchError::Decode(_)), Some(error)) => {
-                return Err(log_unavailable(error));
+                return Err(error);
             }
             (result, _) => result?,
         };
@@ -264,20 +279,20 @@ fn discover_usage_from(
             normalized,
         });
     }
-    let mut log_error = None;
     let latest = installations
         .iter()
         .filter_map(|ide| match read_log(ide) {
             Ok(log) => log,
             Err(error) => {
-                log_error.get_or_insert(error);
+                unread.get_or_insert(log_unavailable(error));
                 None
             }
         })
         .max_by_key(|entry| entry.timestamp);
-    latest.ok_or_else(|| match log_error {
-        Some(error) => log_unavailable(error),
-        None => FetchError::NoSession("no JetBrains quota XML or valid log found".to_string()),
+    latest.ok_or_else(|| {
+        unread.unwrap_or_else(|| {
+            FetchError::NoSession("no JetBrains quota XML or valid log found".to_string())
+        })
     })
 }
 
@@ -1701,6 +1716,30 @@ mod tests {
             probe().usage.unwrap_err().error_class(),
             "local_source_unavailable"
         );
+    }
+
+    /// One of two places can't be looked into. The other one's reading is shown,
+    /// whichever comes first. Without a reading there, nothing is known.
+    #[test]
+    fn an_unreadable_installation_root_does_not_hide_the_readable_one() {
+        let files = IdeFiles::new();
+        files.log("DataGrip2026.2", log_fixture());
+        let unreadable = files.home.join("not-a-directory");
+        std::fs::write(&unreadable, b"not a directory").unwrap();
+        let mut bases = [unreadable, files.base()];
+        let read = |bases: &[PathBuf]| fetch_usage_from(bases, |ide| files.log_path(ide)).usage;
+        let expected = read(&[files.base()]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(read(&bases).unwrap(), expected, "{bases:?}");
+            bases.reverse();
+        }
+
+        files.log("DataGrip2026.2", "");
+        files.xml("DataGrip2026.2", "<application/>", SystemTime::UNIX_EPOCH);
+        let error = read(&bases).unwrap_err();
+        assert_eq!(error.error_class(), "local_source_unavailable");
+        let error = read(&[files.base()]).unwrap_err();
+        assert_eq!(error.error_class(), "credential_absent");
     }
 
     #[test]

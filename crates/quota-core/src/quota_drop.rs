@@ -298,8 +298,11 @@ pub fn detect(
 ///
 /// A slot can also change which allowance it holds: when a Doubao account gets a
 /// Coding Plan, that plan takes the slots and the Agent Plan moves to the extras.
-/// The stated model scope tells the two apart, so slots pair only while it stays
-/// the same.
+/// The stated model scope tells the two apart. In Cursor's slot a week can take
+/// turns with a month, and there the window's length does. So slots pair only
+/// while neither says that it's another allowance. Factory's Core and Standard
+/// pools state the same scope and lengths, so there a pool that starts or ends can
+/// still look like a drop.
 fn largest_decrease(prev: &Usage, next: &Usage) -> Option<f64> {
     let mut largest: Option<f64> = None;
 
@@ -309,8 +312,10 @@ fn largest_decrease(prev: &Usage, next: &Usage) -> Option<f64> {
         (prev.tertiary.as_ref(), next.tertiary.as_ref()),
     ];
     for (before, after) in slots {
-        if before.map(|window| &window.model_scope) == after.map(|window| &window.model_scope) {
-            consider(before, after, &mut largest);
+        if let (Some(before), Some(after)) = (before, after) {
+            if before.model_scope == after.model_scope && !other_length(before, after) {
+                consider(Some(before), Some(after), &mut largest);
+            }
         }
     }
 
@@ -330,6 +335,16 @@ fn largest_decrease(prev: &Usage, next: &Usage) -> Option<f64> {
     }
 
     largest
+}
+
+/// Whether the two windows state lengths of different kinds, such as a week and a
+/// month. Months of 28 to 31 days are one kind: several providers state the length
+/// of the current month, and the change of month is when quota really comes back.
+fn other_length(before: &RateWindow, after: &RateWindow) -> bool {
+    let (Some(before), Some(after)) = (before.window_minutes, after.window_minutes) else {
+        return false;
+    };
+    before.abs_diff(after) > before.max(after).unsigned_abs() / 4
 }
 
 /// Fold one paired window into the running maximum decrease.
@@ -422,6 +437,35 @@ mod tests {
         slot.last_success_wall =
             Some(chrono::Utc::now() - chrono::Duration::from_std(age).unwrap());
         slot
+    }
+
+    /// Cursor's slot shows the week, or the month when the week can't be read for
+    /// once. The next month of a provider is still the same allowance.
+    #[test]
+    fn a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop() {
+        const DAY: i64 = 24 * 60;
+        let now = Instant::now();
+        let lasting = |minutes, percent| {
+            let mut window = window(percent);
+            window.window_minutes = minutes;
+            usage(Some(window))
+        };
+        for (before, after, drops) in [
+            (Some(30 * DAY), Some(7 * DAY), false),
+            (Some(7 * DAY), Some(300), false),
+            (Some(7 * DAY), Some(7 * DAY), true),
+            (Some(31 * DAY), Some(28 * DAY), true),
+            (None, Some(7 * DAY), true),
+        ] {
+            let prev = slot_at(now, lasting(before, 100.0), BASE);
+            let next = lasting(after, 20.0);
+            let seen = detect(&prev, &next, Some(chrono::Utc::now()), false, now, BASE);
+            assert_eq!(
+                matches!(seen, DropObservation::Drop(_)),
+                drops,
+                "{before:?} then {after:?}: {seen:?}"
+            );
+        }
     }
 
     /// A lane that switches from a live source to a cached one is NOT continuous.

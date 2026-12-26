@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::credential_source::CredentialSource;
 use crate::http::{Header, JsonRequest};
 use crate::model::{CreditExpiry, SavedResets, Usage};
+use crate::moment::Moment;
 use crate::provider::{CredentialHandle, FetchError};
 use crate::LOG_TAG;
 
@@ -1922,9 +1923,21 @@ struct HeadroomReading {
     wall_lifts_at: Option<DateTime<Utc>>,
     account_wall_redemption_lift: Option<DateTime<Utc>>,
     redeemable_credit: bool,
-    observed: Instant,
-    /// The same moment on the wall clock, comparable with journal timestamps.
-    observed_utc: DateTime<Utc>,
+    observed: Moment,
+}
+
+impl HeadroomReading {
+    /// Whether it still counts as proof of anything about its account. It
+    /// doesn't when the computer slept since, or when the clocks can't tell.
+    fn is_recent(&self, now: Instant) -> bool {
+        let now = Moment {
+            steady: now,
+            wall: Utc::now(),
+        };
+        self.observed
+            .age(now)
+            .is_some_and(|age| age <= SIBLING_HEADROOM_HORIZON)
+    }
 }
 
 #[derive(Default)]
@@ -2091,10 +2104,8 @@ impl ResetCoordinator {
         facts: &UsageFacts,
         redeemable_credit: bool,
         account_wall_redemption_lift: Option<DateTime<Utc>>,
-        at: Instant,
+        at: impl Into<Moment>,
     ) {
-        let age = chrono::Duration::from_std(Instant::now().saturating_duration_since(at))
-            .unwrap_or_default();
         self.headroom
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2105,8 +2116,7 @@ impl ResetCoordinator {
                     wall_lifts_at: facts.wall_lifts_at,
                     account_wall_redemption_lift,
                     redeemable_credit,
-                    observed: at,
-                    observed_utc: Utc::now() - age,
+                    observed: at.into(),
                 },
             );
     }
@@ -2130,7 +2140,7 @@ impl ResetCoordinator {
         for state in handles.values() {
             if let (Some(id), Some(reading)) = (&state.account_id, &state.reading) {
                 let entry = table.entry(id.clone()).or_insert_with(|| reading.clone());
-                if reading.observed > entry.observed {
+                if reading.observed.steady > entry.observed.steady {
                     *entry = reading.clone();
                 }
             }
@@ -2162,7 +2172,7 @@ impl ResetCoordinator {
         facts: &UsageFacts,
         redeemable_credit: bool,
         account_wall_redemption_lift: Option<DateTime<Utc>>,
-        at: Instant,
+        at: impl Into<Moment>,
     ) {
         self.observe_handle_identity(handle, Some(account_id));
         let mut handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
@@ -2212,11 +2222,10 @@ impl ResetCoordinator {
             let known = state.account_id.as_ref().is_some_and(|id| {
                 handles.values().any(|other| {
                     other.account_id.as_ref() == Some(id)
-                        && other.reading.as_ref().is_some_and(|r| {
-                            r.at_wall
-                                && now.saturating_duration_since(r.observed)
-                                    <= SIBLING_HEADROOM_HORIZON
-                        })
+                        && other
+                            .reading
+                            .as_ref()
+                            .is_some_and(|r| r.at_wall && r.is_recent(now))
                 })
             });
             if known {
@@ -2225,10 +2234,10 @@ impl ResetCoordinator {
             let reason = if state.failed {
                 "last fetch failed".to_string()
             } else if let Some(reading) = &state.reading {
-                if now.saturating_duration_since(reading.observed) > SIBLING_HEADROOM_HORIZON {
+                if !reading.is_recent(now) {
                     format!(
                         "stale since {}",
-                        crate::rfc3339_canonical(reading.observed_utc)
+                        crate::rfc3339_canonical(reading.observed.wall)
                     )
                 } else {
                     "not proven at its wall".to_string()
@@ -2263,9 +2272,7 @@ impl ResetCoordinator {
         let mut roomy: Vec<&String> = table
             .iter()
             .filter(|(other, reading)| {
-                other.as_str() != account_id
-                    && !reading.at_wall
-                    && now.saturating_duration_since(reading.observed) <= SIBLING_HEADROOM_HORIZON
+                other.as_str() != account_id && !reading.at_wall && reading.is_recent(now)
             })
             .map(|(other, _)| other)
             .collect();
@@ -2310,7 +2317,7 @@ impl ResetCoordinator {
                 other.as_str() != account_id
                     && reading.at_wall
                     && reading.redeemable_credit
-                    && now.saturating_duration_since(reading.observed) <= SIBLING_HEADROOM_HORIZON
+                    && reading.is_recent(now)
             })
             .filter_map(|(other, reading)| Some((other.as_str(), eligible_lift(reading)?)))
             .chain(std::iter::once((account_id, own_lift)))
@@ -2344,9 +2351,7 @@ impl ResetCoordinator {
         recent.iter().find(|redemption| {
             let read_since = redemption.resolved
                 && table.get(&redemption.account_id).is_some_and(|reading| {
-                    reading.observed_utc > redemption.at
-                        && now.saturating_duration_since(reading.observed)
-                            <= SIBLING_HEADROOM_HORIZON
+                    reading.observed.wall > redemption.at && reading.is_recent(now)
                 });
             !read_since
         })
@@ -2758,7 +2763,14 @@ impl ResetCoordinator {
             return ResetTickResult::disarmed(&input);
         }
 
-        let coordinator_started = Instant::now();
+        let started = Moment::now();
+        // Time also passes while the computer sleeps, and an age that the clocks
+        // can't tell counts as too long: the reading may then be an old one.
+        let within_post_cutoff = || {
+            let here = started.age(Moment::now()).unwrap_or(Duration::MAX);
+            input.elapsed_since_attempt_start.saturating_add(here) < PRE_POST_CUTOFF
+        };
+        let coordinator_started = started.steady;
         let sibling = self.sibling_with_headroom(account_id, coordinator_started);
         let unknown_sibling = self.unknown_sibling(account_id, coordinator_started);
         let sibling_may_have_headroom = sibling.is_some() || unknown_sibling.is_some();
@@ -2893,10 +2905,7 @@ impl ResetCoordinator {
                 }
             };
 
-            let before_post_cutoff = input
-                .elapsed_since_attempt_start
-                .saturating_add(coordinator_started.elapsed())
-                < PRE_POST_CUTOFF;
+            let before_post_cutoff = within_post_cutoff();
             let redeemed_elsewhere =
                 self.unreleased_redemption(&journal_state.recent_elsewhere, coordinator_started);
             let trigger = evaluate_trigger(&TriggerInput {
@@ -2954,10 +2963,7 @@ impl ResetCoordinator {
                 &reservation,
                 Reservation::New(_) | Reservation::ExistingPending(_)
             );
-            let still_before_post_cutoff = input
-                .elapsed_since_attempt_start
-                .saturating_add(coordinator_started.elapsed())
-                < PRE_POST_CUTOFF;
+            let still_before_post_cutoff = within_post_cutoff();
             let (request_id, blocked) = match reservation {
                 Reservation::New(id) if should_reserve && still_before_post_cutoff => {
                     use crate::saved_resets::Why;

@@ -57,13 +57,14 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use crate::credential_source::{CredentialSource, ScopedSnapshot};
 use crate::env;
 use crate::provider::{AccountObservation, CredentialHandle, FetchAttempt};
 use crate::vault_handles::VaultHandleLoader;
 use crate::{
-    http::{Header, JsonRequest},
+    http::{optional_within_fetch, Header, JsonRequest},
     model::{RateWindow, Usage},
     provider::{FetchError, UsageProvider},
 };
@@ -876,23 +877,29 @@ impl KimiForCodingProvider {
     /// turn a good fetch into a degraded entry. The cost of skipping is two extra
     /// windows a consumer treats as optional; the cost of failing would be the
     /// provider's whole capacity signal.
-    async fn with_subscription_extras(&self, mut usage: Usage) -> Result<Usage, FetchError> {
-        let Some(web_token) = self.web_enrichment_token().await else {
-            return require_window(usage);
-        };
-        if let Ok(stats_body) = subscription_stats_request(&self.stats_url, &web_token)
-            .send(&self.http)
-            .await
-        {
-            merge_extras(
-                &mut usage,
-                parse_subscription_extras(&stats_body, Utc::now()),
-            );
+    async fn with_subscription_extras(
+        &self,
+        mut usage: Usage,
+        started: Instant,
+    ) -> Result<Usage, FetchError> {
+        let extras = optional_within_fetch(started, async {
+            let web_token = self.web_enrichment_token().await?;
+            let stats_body = subscription_stats_request(&self.stats_url, &web_token)
+                .send(&self.http)
+                .await
+                .ok()?;
+            Some(parse_subscription_extras(&stats_body, Utc::now()))
+        })
+        .await
+        .flatten();
+        if let Some(extras) = extras {
+            merge_extras(&mut usage, extras);
         }
         require_window(usage)
     }
 
     async fn fetch_local_bearer(&self, bearer: &str) -> FetchAttempt {
+        let started = Instant::now();
         let result = usage_request(&self.usage_url, bearer)
             .send(&self.http)
             .await
@@ -900,7 +907,7 @@ impl KimiForCodingProvider {
                 self.normalize_for_handle(CredentialHandle::implicit().stable_id(), &body)
             });
         let result = match result {
-            Ok(usage) => self.with_subscription_extras(usage).await,
+            Ok(usage) => self.with_subscription_extras(usage, started).await,
             Err(error) => Err(error),
         };
         match result {
@@ -912,6 +919,7 @@ impl KimiForCodingProvider {
     }
 
     async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let started = Instant::now();
         let Some(credential_source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(
                 crate::credential_source::VaultGetError::Permanent,
@@ -956,7 +964,7 @@ impl KimiForCodingProvider {
             );
         }
         let result = match result {
-            Ok(usage) => self.with_subscription_extras(usage).await,
+            Ok(usage) => self.with_subscription_extras(usage, started).await,
             Err(error) => Err(error),
         };
         match result {
@@ -2070,6 +2078,25 @@ mod tests {
         for now in ["2026-08-23T18:08:35Z", "2026-08-23T18:09:35Z"] {
             assert_eq!(ids(now), ["kimi-code-7d"], "{now}");
         }
+    }
+
+    /// The web console takes the connection and never answers. The usage that was
+    /// read before still gets out within the fetch's own limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_web_console_does_not_cost_the_usage() {
+        let (mut provider, _) = enrichment_provider(&[
+            ("apikey:kimi-for-coding", "apikey"),
+            ("cookie:kimi.com", "cookie"),
+        ]);
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        provider.stats_url = format!("http://{}/stats", silent.local_addr().unwrap());
+        let usage = serde_json::from_str(r#"{"primary":{"usedPercent":25}}"#).unwrap();
+        let started = Instant::now() - Duration::from_secs(32);
+        let usage = provider.with_subscription_extras(usage, started).await;
+        assert_eq!(usage.unwrap().primary.unwrap().used_percent, 25.0);
+        assert!(started.elapsed() < crate::refresh::FETCH_DEADLINE);
     }
 
     /// Whether anything is left to publish is decided after the web session was

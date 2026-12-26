@@ -10825,9 +10825,20 @@ fn assert_timeout_withholds_label(after: &crate::UsageSnapshot) {
 
 #[tokio::test(start_paused = true)]
 async fn vault_timeout_with_matching_listed_version_keeps_label_and_completeness() {
+    assert_timeout_keeps_label(1).await;
+}
+
+/// The vault refreshed the token, and the slot read the new version. The vault
+/// doesn't list again for that, so the listing still shows the version before.
+#[tokio::test(start_paused = true)]
+async fn vault_timeout_after_a_token_refresh_keeps_label_and_completeness() {
+    assert_timeout_keeps_label(2).await;
+}
+
+async fn assert_timeout_keeps_label(observed_version: u64) {
     let after = timeout_after_listing(
         CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
-        Some(1),
+        Some(observed_version),
         Ok(timeout_test_listing(1)),
     )
     .await;
@@ -12001,9 +12012,9 @@ async fn a_deposited_cookies_first_rejection_after_serving_is_recorded() {
 /// by the listing, so a failing one stays in its backoff.
 ///
 /// After the scoped cutover the listing compared `observed != Some(row)`, which
-/// is true on every turn when the observation holds no version -- cookie and
-/// api-key lanes record none -- so a rejected credential was fetched every
-/// minute instead of waiting out its five-minute backoff. Driven through real
+/// is true on every turn when the observation holds no version -- as when no
+/// record was ever read -- so a rejected credential was fetched every minute
+/// instead of waiting out its five-minute backoff. Driven through real
 /// turns: the listing reports the same row each turn, and the only thing that
 /// may fetch the slot is the backoff expiring.
 #[tokio::test]
@@ -12887,6 +12898,33 @@ async fn failing_sibling_without_fresh_reading_withholds_exhaustion() {
         let withheld = reset_test_tick(&coordinator, &transport, "a", false).await;
         assert!(withheld.withheld.unwrap().contains("last fetch failed"));
         assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The steady clock can stand still during a sleep, so an account that was at its
+/// limit before may have room again. Only a new reading says that it hasn't. The
+/// same goes for a clock that was set back.
+#[tokio::test]
+async fn a_siblings_reading_from_before_a_sleep_does_not_prove_its_wall() {
+    use crate::moment::Moment;
+
+    for (hours_ago, posts) in [(8, 0), (-1, 0), (0, 1)] {
+        let temp = ResetTempDir::new("sibling-before-sleep");
+        let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
+        let transport =
+            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
+        let handles = reset_test_handles(&coordinator, 2);
+        let walled = reset_facts(100.0, true);
+        coordinator.observe_handle(&handles[0], "a", &walled, true, None, Instant::now());
+        let mut read = Moment::now();
+        read.wall -= chrono::Duration::hours(hours_ago);
+        coordinator.observe_handle(&handles[1], "b", &walled, false, None, read);
+        reset_test_tick(&coordinator, &transport, "a", false).await;
+        assert_eq!(
+            transport.posts.load(Ordering::SeqCst),
+            posts,
+            "sibling read {hours_ago} h ago"
+        );
     }
 }
 

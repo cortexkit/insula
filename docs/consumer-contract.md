@@ -653,7 +653,9 @@ fetched again and gets a new `fetchedAt`: a genuine new observation, with
 `stale` unset. On a cache-backed lane a restart can also step `fetchedAt`
 **backwards**: within one process, a fetched reading older than the one already
 served is discarded and the entry is disclosed `stale`, but a new process has
-nothing to compare against. A consumer differencing a value series must treat a
+nothing to compare against. The same step back happens once after this computer's
+clock was set back: a served reading dated more than 60 seconds ahead of the clock
+is replaced by the next one. A consumer differencing a value series must treat a
 pair whose later `fetchedAt` is earlier than the former as not comparable,
 which is what this module's own drop detector does. The `usage.drops` `epoch`
 changing is the signal that a restart happened.
@@ -731,8 +733,11 @@ and publishes a sidebar snapshot. A quota group is served only while its
 observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`), also when
 no later poll succeeds: the entry then keeps its account and `fetchedAt`, without
 `usage`, as `local_source_unavailable`. An undated group means no reading yet.
-Groups age independently, and `fetchedAt` carries the oldest served group's `checkedAt`, never the file's publication
-time or the time this module read it. A sidebar read error is transient, not
+Groups age independently, and `fetchedAt` carries the oldest served group's
+`checkedAt`, never the file's publication time or the time this module read it. So
+when the oldest served group reaches the limit, the whole entry is without `usage`
+until the next successful poll, normally within a minute; that one serves the groups
+that are still recent enough. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
 Sidebar versions other than v2 (including v1) need a plugin update.
@@ -798,13 +803,14 @@ publishes a degraded entry carrying a timeout error.
 
 A fetch that exceeds the scheduler's deadline returns no credential
 observation. A vault slot keeps its prior window, and its account if it has one,
-if the current authoritative vault listing shows the same record version the slot
-last observed. It serves that window with `stale.class: "upstream_failed"` and
+if the current authoritative vault listing shows no newer record version than the
+one the slot last observed. (An older one is normal: the vault doesn't list again
+when it refreshes a token.) It serves that window with `stale.class: "upstream_failed"` and
 the timeout does not by itself remove the provider from `completeProviders`.
-Without a matching observed and listed version, or if the listing was only
-retained after an enumeration failure, a previously attributed slot withholds
+If the listing shows a newer version, if one of the two versions is unknown, or if
+the listing was only retained after an enumeration failure, a previously attributed slot withholds
 its old account and window and publishes an unlabelled error instead. A slot
-without an account keeps its window unless the listing shows another version.
+without an account keeps its window unless the listing shows a newer version.
 Local handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s
@@ -925,12 +931,15 @@ replaced, or one the vault has latched. One failure can pass through both
 degraded rows: a vault credential going bad is first refused by the provider
 (`credential_rejected` beside a frozen `fetchedAt`), and once the vault
 reaches its own verdict this module stops calling the provider
-(`credential_unusable`, no `fetchedAt`). So a class change on one account is not
-necessarily a state change, and a disappearing `fetchedAt` does not mean the
-account never worked; it means nothing here may be attributed to the current
-credential.
+(`credential_unusable`). `fetchedAt` stays there as long as the vault's listing
+names the same account, and disappears where it names none or another one. So a
+class change on one account is not necessarily a state change: recognise the
+vault's verdict by `errorClass`, not by `fetchedAt`. And a disappearing `fetchedAt`
+does not mean the account never worked; it means nothing here may be attributed to
+the current credential.
 
 **Proven by:** `a_vault_latch_on_an_identity_less_credential_publishes_a_verdict`,
+`seats_that_end_after_a_reading_keep_their_people`,
 `entries_for_a_never_successful_slot_have_no_fetched_at`,
 `transient_failure_after_degradation_stays_degraded`.
 
@@ -3370,7 +3379,10 @@ These do not count as drops:
 
 - a decrease across an account change (two accounts are not one series);
 - a lower figure in a slot that now holds another allowance, shown by another
-  `modelScope` (a `doubao` slot when a Coding Plan starts or ends);
+  `modelScope` (a `doubao` slot when a Coding Plan starts or ends) or by a
+  `windowMinutes` of another kind (a week in place of a month, for `cursor`; months
+  of different length are one kind). `factory` shows neither, so a Standard pool
+  that starts or ends beside a Core pool can still count as a drop;
 - a decrease on a window that states a continuous `drip` or a stepped `step`
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
@@ -3399,6 +3411,7 @@ because two identity-less credentials cannot be shown to be one account.
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
 `a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
 `a_plan_that_starts_or_ends_is_not_a_quota_drop`,
+`a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
 `the_fold_window_folds_siblings_and_spares_a_later_reset`,
 `the_refresher_attributes_a_drop_to_the_account_it_observed`.

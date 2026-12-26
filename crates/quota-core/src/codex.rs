@@ -60,6 +60,7 @@ use crate::codex_resets::{
 use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
 use crate::model::{Amount, Pool, PoolBasis, PoolFunding};
+use crate::moment::Moment;
 use crate::money::common_exponent;
 use crate::provider::AccountObservation;
 use crate::provider::{CredentialHandle, FetchAttempt};
@@ -1228,7 +1229,7 @@ impl CodexProvider {
         &self,
         context: ServedCodexContext,
         base_url: String,
-        attempt_started: Instant,
+        attempt_started: Moment,
     ) -> FetchAttempt {
         let source = context.source;
         let credentials = context.credentials();
@@ -1321,12 +1322,13 @@ impl CodexProvider {
                 preserve_provider_status,
             )
             .await;
-            (reply, Utc::now())
+            (reply, Moment::now())
         };
         // Metadata reads are always allowed for account-scoped OAuth contexts;
         // only the coordinator below can authorize a consume POST.
         let credits_future = self.reset_transport.fetch_credits(&reset_request);
-        let ((usage_http, read_at), credits_http) = tokio::join!(usage_future, credits_future);
+        let ((usage_http, read), credits_http) = tokio::join!(usage_future, credits_future);
+        let read_at = read.wall;
         if let Err(error) = &credits_http {
             reset_request.report_auth_failure(error);
         }
@@ -1400,7 +1402,7 @@ impl CodexProvider {
                 &facts,
                 redeemable_credit,
                 account_wall_redemption_lift,
-                std::time::Instant::now(),
+                read,
             );
         }
         let (credits, now) = match credits_snapshot {
@@ -1509,7 +1511,11 @@ impl CodexProvider {
                     account_wall_min_reset_secs: reset_config.account_wall_min_reset_secs(),
                     account_wall_redemption_lift,
                     facts: facts.clone(),
-                    elapsed_since_attempt_start: attempt_started.elapsed(),
+                    // An age that the clocks can't tell counts as too old to
+                    // send anything on.
+                    elapsed_since_attempt_start: attempt_started
+                        .age(Moment::now())
+                        .unwrap_or(Duration::MAX),
                 },
                 self.reset_transport.as_ref(),
                 &reset_request,
@@ -1603,7 +1609,7 @@ impl UsageProvider for CodexProvider {
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         let attempt = async {
-            let attempt_started = Instant::now();
+            let attempt_started = Moment::now();
             if handle.is_vault() {
                 let Some(credential_source) = self.credential_source.as_ref() else {
                     return FetchAttempt::unverified_vault_failure(

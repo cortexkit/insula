@@ -34,6 +34,7 @@ use serde::Deserialize;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 use crate::credential_source::CredentialSource;
 use crate::provider::{CredentialHandle, FetchAttempt, HandlesError};
@@ -41,7 +42,7 @@ use crate::vault_handles::VaultHandleLoader;
 use crate::LOG_TAG;
 use crate::{
     env,
-    http::{Header, JsonRequest},
+    http::{optional_within_fetch, Header, JsonRequest},
     model::{Pool, PoolBasis, PoolFunding, ProviderUsage, RateWindow, Usage},
     money::parse_amount,
     provider::{FetchError, UsageProvider},
@@ -730,6 +731,7 @@ impl MinimaxProvider {
     }
 
     async fn fetch_vault(&self, handle: &CredentialHandle, configured: String) -> FetchAttempt {
+        let started = Instant::now();
         let handle_id = handle.stable_id();
         let Some(credential_source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(
@@ -777,7 +779,9 @@ impl MinimaxProvider {
         // Same wallet rule as the environment lane below: fetched after the
         // windows, failure discarded, and never reported to the vault -- the
         // endpoint is undocumented, so its refusal is no verdict on the key.
-        let pools = fetch_wallet(&self.http, &api_key, &base).await;
+        let pools = optional_within_fetch(started, fetch_wallet(&self.http, &api_key, &base))
+            .await
+            .flatten();
         let mut attempt = FetchAttempt::from_provider_usage(Ok(entry));
         attempt.pools = pools;
         attempt
@@ -794,6 +798,7 @@ impl MinimaxProvider {
         if handle.is_vault() {
             return self.fetch_vault(handle, configured).await;
         }
+        let started = Instant::now();
 
         let result: Result<(ProviderUsage, String, String), FetchError> = async {
             let api_key = env::first_env_from(API_KEY_ENV, &lookup)
@@ -824,7 +829,9 @@ impl MinimaxProvider {
         //
         // A wallet that fails leaves `pools` as None -- nothing to report --
         // rather than an empty list, which would claim MiniMax holds no credit.
-        let pools = fetch_wallet(&self.http, &api_key, &base).await;
+        let pools = optional_within_fetch(started, fetch_wallet(&self.http, &api_key, &base))
+            .await
+            .flatten();
 
         let mut attempt = FetchAttempt::from_provider_usage(Ok(entry));
         attempt.pools = pools;
@@ -1754,6 +1761,57 @@ mod vault_lane_tests {
         );
         assert!(!request.contains("minimax-env-key"), "{request}");
         assert!(reports.lock().unwrap().is_empty());
+    }
+
+    /// The wallet takes the connection and never answers. Neither lane waits so
+    /// long for it that the fetch runs out and loses the usage read before.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_wallet_does_not_cost_the_usage() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+
+        for handle in [vault_handle(), CredentialHandle::implicit()] {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (asked, wallet_asked) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut usage, _) = listener.accept().await.unwrap();
+                crate::loopback::read_request(&mut usage).await;
+                let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length:";
+                let head = format!("{head} {}\r\n\r\n", REMAINS.len());
+                usage.write_all(head.as_bytes()).await.unwrap();
+                usage.write_all(REMAINS).await.unwrap();
+                drop(usage);
+                let wallet = listener.accept().await.unwrap();
+                asked.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(wallet);
+            });
+            // Real connections need the paused clock to stand still meanwhile.
+            let hold_clock = tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+            let (source, _) = source(Ok(credential(b"minimax-vault-key", 7)));
+            let provider = provider_at(Some(source), &base, UNREACHABLE);
+            let started = Instant::now();
+            let mut fetch = std::pin::pin!(provider
+                .fetch_handle_from(&handle, env_of(&[("MINIMAX_API_KEY", "minimax-env-key")])));
+            let asked = tokio::select! {
+                asked = wallet_asked => asked.is_ok(),
+                _ = &mut fetch => false,
+            };
+            hold_clock.abort();
+            assert!(asked, "the wallet must be asked for");
+            let attempt = fetch.await;
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(attempt.usage.is_ok(), "{:?}", attempt.usage);
+            assert!(attempt.pools.is_none());
+            server.abort();
+        }
     }
 
     /// `MINIMAX_API_REGION` picks the host for the vault lane too.

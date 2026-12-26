@@ -56,6 +56,7 @@ pub mod mimo;
 pub mod minimax;
 pub mod mistral;
 pub mod model;
+mod moment;
 pub mod money;
 pub mod morse;
 pub mod muse;
@@ -2022,8 +2023,8 @@ impl Registry {
         if due.is_empty() {
             return;
         }
-        // A matching record version in a successful listing is evidence that
-        // the vault handle still points at the same account.
+        // A listing that shows no newer record version than the one last read is
+        // evidence that the vault handle still points at the same account.
         let listed_versions = if authoritative_vault_install {
             listed_rows
                 .iter()
@@ -2126,7 +2127,7 @@ impl Registry {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
             async move {
-                let started = saved_resets::desk::Moment::now();
+                let started = moment::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
                 let mut task = tokio::spawn(credential_source::noting_served_version(
@@ -2202,10 +2203,12 @@ impl Registry {
                         .vault_credential_id()
                         .and_then(|id| listed_versions.get(id))
                         .copied();
-                    // Without both versions, only a reading that names no account
-                    // can stay: it claims nobody's identity.
+                    // A lower listed version only means that the vault refreshed the
+                    // token since: a refresh doesn't make it list again. Without
+                    // both versions, only a reading that names no account can stay:
+                    // it claims nobody's identity.
                     let unchanged = match (observed, listed) {
-                        (Some(observed), Some(listed)) => observed == listed,
+                        (Some(observed), Some(listed)) => observed >= listed,
                         _ => prev.account_id().is_none(),
                     };
                     if unchanged {

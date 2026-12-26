@@ -469,15 +469,26 @@ impl ProviderSlot {
     }
 }
 
+/// Whether a reading's time is so far ahead of this computer's clock that one of
+/// the two must be wrong.
+pub(crate) fn is_ahead_of_the_clock(value_time: DateTime<Utc>) -> bool {
+    value_time > Utc::now() + chrono::Duration::seconds(60)
+}
+
 /// Both polled and forwarded readings use this intra-slot value-time fence.
 /// Polls may repeat a source timestamp; forwarded calls must be strictly newer.
+///
+/// After the clock was set back, a held time lies in the future. It orders
+/// nothing, and heeding it would refuse every reading until the clock is there.
 pub(crate) fn value_time_supersedes(
     incoming: Option<DateTime<Utc>>,
     held: Option<DateTime<Utc>>,
     strict: bool,
 ) -> bool {
     match (incoming, held) {
-        (Some(incoming), Some(held)) => incoming > held || (!strict && incoming == held),
+        (Some(incoming), Some(held)) => {
+            incoming > held || (!strict && incoming == held) || is_ahead_of_the_clock(held)
+        }
         _ => true,
     }
 }
@@ -702,7 +713,7 @@ pub fn next_slot_after_attempt(
 /// Fail closed when a fetch ends without a credential observation and the
 /// scheduler cannot verify that the credential is unchanged. A timeout on a
 /// vault handle can use the ordinary transient path instead when the current
-/// authoritative listing confirms the previously observed record version.
+/// authoritative listing shows no newer version than the one observed.
 pub fn next_slot_after_unverified_failure(
     prev: &ProviderSlot,
     provider_name: &str,
@@ -746,26 +757,16 @@ fn next_slot_after_attempt_inner(
     completed: Instant,
     identity_unverified: bool,
 ) -> ProviderSlot {
-    // A successful usage response cannot validate a credential transition unless
-    // the provider explicitly reports the identity used for that response.
+    // A successful reading that doesn't say whose it is can't be published beside
+    // an identity seen before: the credential behind the handle may have been
+    // replaced, and then this is another account's usage under the old name.
+    // `completeProviders` lets consumers replace a provider's accounts by these
+    // names, so a wrong one is worse than a missing row.
     //
-    // THE SECOND CONDITION IS THE ONE THAT WAS MISSING, and it does not need a
-    // transition to already be suspected. `observations_differ(Some(A), None)` is
-    // false -- it reads as "no change" -- so a successful fetch carrying no
-    // observation used to inherit A's id and set `label_in_flux: false`, publishing
-    // the reading under A's label with full confidence. Where the credential behind
-    // the handle was replaced in place by one that resolves no identity, that is
-    // B's usage wearing A's name.
-    //
-    // Reachable exactly where today's antigravity defect lived: a vault record whose
-    // email is present on some fetches and absent on others, which is the live
-    // condition `handlesWithoutAccount` exists to surface. And the consequence is
-    // worse than a wrong figure, because `completeProviders` authorises a consumer
-    // to REPLACE a provider's account set from these labels.
-    //
-    // Providers that never resolve an identity are untouched: their previous
-    // observation is `None` too, so this cannot fire on them and cookie lanes keep
-    // serving unlabelled as before.
+    // A provider without account names isn't caught here: it never stated an
+    // observation, or it states one without a name, or the scheduler notes the
+    // version of the vault record that it read. One that reads its record past
+    // `get_vault_credential` gets no such note and can vanish here.
     let cannot_confirm_this_reading = prev.label_in_flux || prev.observation.is_some();
     if cannot_confirm_this_reading && attempt.observed.is_none() && attempt.usage.is_ok() {
         return ProviderSlot {
@@ -849,13 +850,32 @@ fn next_slot_after_attempt_inner(
         // timestamp with nothing saying why.
         //
         // Not disclosed when a model reply reported newer usage while this poll
-        // ran: then the reading served is the newest there is.
+        // ran: then the reading served is the newest there is. A reply states only
+        // the two usage windows, so everything else comes from the poll. The next
+        // one can be 15 minutes away while replies arrive.
         let overtaken = prev.status == SlotStatus::Fresh
             && prev
                 .last_call_observation_at
                 .is_some_and(|at| at >= attempt_start);
         if overtaken {
+            let mut entry = prev.entry.clone();
+            if let (Some(entry), Ok(polled)) = (entry.as_mut(), attempt.usage) {
+                if let Some(usage) = entry.usage.as_mut() {
+                    *usage = crate::model::Usage {
+                        primary: usage.primary.take(),
+                        secondary: usage.secondary.take(),
+                        ..polled
+                    };
+                }
+                entry.account_info = attempt.account_info;
+                entry.saved_resets = attempt.saved_resets;
+                entry.spend = attempt.pools;
+            }
             return ProviderSlot {
+                entry,
+                // Either one can take it back: the reply because the account is
+                // full, the poll because its saved reset is gone.
+                relax_eligible: prev.relax_eligible && attempt.relax_eligible,
                 observation,
                 last_success_at: Some(completed),
                 last_attempt_at: Some(attempt_start),
@@ -1469,6 +1489,99 @@ mod tests {
             SlotStatus::Fresh,
             "the control: a lane taking newer readings is not stale-serving"
         );
+    }
+
+    /// The clock was ahead when the held reading was dated, and was corrected. The
+    /// next reading replaces it. A held time just ahead of the clock still counts.
+    #[test]
+    fn a_reading_dated_before_the_clock_was_set_back_is_replaced() {
+        let now = Instant::now();
+        let read = |percent: f64, at| {
+            let usage = serde_json::json!({"primary": {"usedPercent": percent}});
+            let usage = serde_json::from_value(usage).unwrap();
+            let observed = Some(AccountObservation::new(Some("A".into()), Some(1)));
+            FetchAttempt::success(observed, "vault", usage).with_value_observed_at(at)
+        };
+        for (ahead_secs, shown, status) in [
+            (7_200, 60.0, SlotStatus::Fresh),
+            (30, 40.0, SlotStatus::StaleTransient),
+        ] {
+            let ahead = Utc::now() + chrono::Duration::seconds(ahead_secs);
+            let cold = ProviderSlot::due_now(now, Incarnation::from_counter(1));
+            let held = next_slot_after_attempt(&cold, "codex", read(40.0, ahead), now, now);
+            let next = next_slot_after_attempt(&held, "codex", read(60.0, Utc::now()), now, now);
+            let usage = next.entry.unwrap().usage.unwrap();
+            assert_eq!(usage.primary.unwrap().used_percent, shown, "{ahead_secs}");
+            assert_eq!(next.status, status, "{ahead_secs}");
+        }
+        // A model reply's reading is taken for the same reason.
+        let ahead = Utc::now() + chrono::Duration::hours(2);
+        assert!(value_time_supersedes(Some(Utc::now()), Some(ahead), true));
+    }
+
+    /// A reply overtook the poll. Its windows and its time stay, and everything
+    /// that a reply can't state is the poll's.
+    #[test]
+    fn a_poll_overtaken_by_a_reply_still_brings_what_the_reply_lacks() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let read = |percent: f64, count: u32, at| {
+            let usage = serde_json::json!({
+                "primary": {"usedPercent": percent}, "secondary": {"usedPercent": percent},
+                "tertiary": {"usedPercent": percent},
+                "extraRateWindows": [{"id": "model", "title": "Model",
+                    "window": {"usedPercent": percent}}]});
+            let usage = serde_json::from_value(usage).unwrap();
+            let observed = Some(AccountObservation::new(Some("A".into()), Some(1)));
+            let resets = SavedResets {
+                available_count: count,
+                ..SavedResets::default()
+            };
+            let info = AccountInfo {
+                email: Some(format!("{count}@example.com")),
+                ..AccountInfo::default()
+            };
+            let mut attempt = FetchAttempt::success(observed, "vault", usage)
+                .with_value_observed_at(at)
+                .with_saved_resets(Some(resets))
+                .with_account_info(Some(info))
+                .with_relax_eligible(count == 2);
+            let pool = serde_json::json!([{"id": count.to_string(), "label": "Credits",
+                "funding": "purchased", "basis": "reported"}]);
+            attempt.pools = serde_json::from_value(pool).unwrap();
+            attempt
+        };
+        let polled_at = Utc::now() - chrono::Duration::seconds(60);
+        let replied_at = polled_at + chrono::Duration::seconds(50);
+        let cold = ProviderSlot::due_now(start, incarnation());
+        let mut held =
+            next_slot_after_attempt(&cold, "codex", read(40.0, 2, polled_at), start, start);
+        // The reply came while the next poll ran.
+        let usage = held.entry.as_mut().unwrap().usage.as_mut().unwrap();
+        usage.primary.as_mut().unwrap().used_percent = 60.0;
+        held.last_success_wall = Some(replied_at);
+        held.last_call_observation_at = Some(end);
+
+        let usage_read_at = replied_at - chrono::Duration::seconds(1);
+        let poll = read(45.0, 1, usage_read_at);
+        let next = next_slot_after_attempt(&held, "codex", poll, start, end);
+        assert_eq!(next.status, SlotStatus::Fresh);
+        assert_eq!(next.last_success_wall, Some(replied_at));
+        assert!(held.relax_eligible);
+        assert!(!next.relax_eligible, "the poll found no reset to count on");
+        let entry = next.entry.unwrap();
+        assert_eq!(entry.saved_resets.unwrap().available_count, 1);
+        assert_eq!(entry.spend.unwrap()[0].id, "1");
+        assert_eq!(
+            entry.account_info.unwrap().email.as_deref(),
+            Some("1@example.com")
+        );
+        let usage = entry.usage.unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 60.0);
+        assert_eq!(usage.secondary.unwrap().used_percent, 40.0);
+        assert_eq!(usage.tertiary.unwrap().used_percent, 45.0);
+        let extra = usage.extra_rate_windows.unwrap().remove(0);
+        assert_eq!(extra.window.unwrap().used_percent, 45.0);
     }
 
     /// The discard path names its reason, because no error will.
