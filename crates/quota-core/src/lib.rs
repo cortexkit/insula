@@ -2567,11 +2567,14 @@ impl Registry {
         // keeps serving: that would name the success still on the wire rather
         // than the failure that stalled it.
         if refresh::enters_stale_transient(prev, &next) {
+            let account = next
+                .account_id()
+                .map(|account| self.published_account(&key.provider, account));
             store.record_stale_episode(
                 &key.provider,
                 next.error_class,
                 next.last_failure_message.as_deref(),
-                next.account_id(),
+                account.as_deref(),
             );
         }
         // Whether this reading saw the account's used percent go DOWN. The
