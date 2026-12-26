@@ -12,6 +12,11 @@ repository = "https://github.com/cortexkit/insula"
 # Never enabled by a release build.
 test-hooks = []
 
+# Cargo builds an example's tests but runs them only when asked to.
+[[example]]
+name = "ollama-labels"
+test = true
+
 [dependencies]
 cortexkit-paths = "=0.1.2"
 cortexkit-lease = "=0.1.3"

@@ -5535,14 +5535,14 @@ mod plugin_lane_tests {
     #[test]
     fn parse_user_status_extracts_email_and_handles_absent_or_malformed() {
         assert_eq!(
-            parse_user_status_email(r#"{"userStatus":{"email":"beatricelau0414@gmail.com"}}"#),
-            Some("beatricelau0414@gmail.com".to_string())
+            parse_user_status_email(r#"{"userStatus":{"email":"paid.person@example.com"}}"#),
+            Some("paid.person@example.com".to_string())
         );
         assert_eq!(
             parse_user_status_email(
-                r#"{"response":{"userStatus":{"email":"beatricelau0414@gmail.com"}}}"#
+                r#"{"response":{"userStatus":{"email":"paid.person@example.com"}}}"#
             ),
-            Some("beatricelau0414@gmail.com".to_string())
+            Some("paid.person@example.com".to_string())
         );
         assert_eq!(
             parse_user_status_email(r#"{"userStatus":{"email":"   "}}"#),
@@ -5582,7 +5582,7 @@ mod plugin_lane_tests {
             } else if path == USER_STATUS_PATH {
                 (
                     200,
-                    br#"{"userStatus":{"email":"beatricelau0414@gmail.com"}}"#.to_vec(),
+                    br#"{"userStatus":{"email":"paid.person@example.com"}}"#.to_vec(),
                 )
             } else if path == "/cloud-quota" {
                 (200, CLOUD_MOCK_QUOTA.as_bytes().to_vec())
@@ -5601,7 +5601,7 @@ mod plugin_lane_tests {
             port,
         )]);
         provider.set_override_accounts(vec![cached_paid_account(
-            "beatricelau0414@gmail.com",
+            "paid.person@example.com",
             Utc::now() - chrono::Duration::minutes(5),
         )]);
         provider.quota_summary_url = format!("http://127.0.0.1:{port}/cloud-quota");
@@ -5609,7 +5609,7 @@ mod plugin_lane_tests {
 
         let attempt = provider
             .fetch_handle(&CredentialHandle::Named(
-                "plugin:beatricelau0414@gmail.com".into(),
+                "plugin:paid.person@example.com".into(),
             ))
             .await;
         let usage = attempt.usage.expect("usage must be present");
@@ -5625,7 +5625,7 @@ mod plugin_lane_tests {
                 .observed
                 .as_ref()
                 .and_then(|o| o.account_id.as_deref()),
-            Some("beatricelau0414@gmail.com")
+            Some("paid.person@example.com")
         );
         assert_eq!(attempt.source.as_deref(), Some("oauth"));
         // The local-probe lane publishes the account's email as account info,
@@ -5636,7 +5636,7 @@ mod plugin_lane_tests {
                 .account_info
                 .as_ref()
                 .and_then(|info| info.email.as_deref()),
-            Some("beatricelau0414@gmail.com")
+            Some("paid.person@example.com")
         );
         assert_eq!(
             attempt.value_observed_at, None,
@@ -5677,7 +5677,7 @@ mod plugin_lane_tests {
                 port,
             )]);
             provider.set_override_accounts(vec![cached_paid_account(
-                "beatricelau0414@gmail.com",
+                "paid.person@example.com",
                 Utc::now() - chrono::Duration::minutes(5),
             )]);
             provider.quota_summary_url = format!("http://127.0.0.1:{port}/cloud-quota");
@@ -5685,7 +5685,7 @@ mod plugin_lane_tests {
 
             let attempt = provider
                 .fetch_handle(&CredentialHandle::Named(
-                    "plugin:beatricelau0414@gmail.com".into(),
+                    "plugin:paid.person@example.com".into(),
                 ))
                 .await;
             // The sidebar lane publishes the handle's email as account info,
@@ -5695,7 +5695,7 @@ mod plugin_lane_tests {
                     .account_info
                     .as_ref()
                     .and_then(|info| info.email.as_deref()),
-                Some("beatricelau0414@gmail.com")
+                Some("paid.person@example.com")
             );
             let usage = attempt.usage.expect("usage must be present");
             let primary = super::tests::pool_window(&usage, "gemini-weekly");
@@ -6070,13 +6070,13 @@ mod plugin_lane_tests {
         let mut provider = AntigravityProvider::new();
         provider.set_local_endpoints(Vec::new());
         provider.set_override_accounts(vec![cached_paid_account(
-            "beatricelau0414@gmail.com",
+            "paid.person@example.com",
             cache_time,
         )]);
 
         let attempt = provider
             .fetch_handle(&CredentialHandle::Named(
-                "plugin:beatricelau0414@gmail.com".into(),
+                "plugin:paid.person@example.com".into(),
             ))
             .await;
         let usage = attempt.usage.as_ref().expect("fresh cache must serve");
@@ -6108,7 +6108,7 @@ mod plugin_lane_tests {
         let mut provider = AntigravityProvider::new();
         provider.set_local_endpoints(Vec::new());
         provider.set_override_accounts(vec![cached_paid_account(
-            "beatricelau0414@gmail.com",
+            "paid.person@example.com",
             cache_time,
         )]);
         let registry = crate::Registry::new(vec![Box::new(provider)]);
@@ -6139,13 +6139,13 @@ mod plugin_lane_tests {
         let mut provider = AntigravityProvider::new();
         provider.set_local_endpoints(Vec::new());
         provider.set_override_accounts(vec![cached_paid_account(
-            "beatricelau0414@gmail.com",
+            "paid.person@example.com",
             stale_time,
         )]);
 
         let attempt = provider
             .fetch_handle(&CredentialHandle::Named(
-                "plugin:beatricelau0414@gmail.com".into(),
+                "plugin:paid.person@example.com".into(),
             ))
             .await;
         let error = attempt

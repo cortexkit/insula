@@ -194,9 +194,9 @@ impl QuotaSamples {
             ("epoch".into(), self.epoch.clone()),
             ("seq".into(), seq.to_string()),
         ]);
-        // The bus delivers headers to every subscriber, so an account id that is
-        // an email address stays in the body, which a reader has to fetch.
-        if let Some(account) = key.1.as_ref().filter(|account| !account.contains('@')) {
+        // Readers check the headers against the body, so an account id is here even
+        // when it is an email address, as for Antigravity.
+        if let Some(account) = &key.1 {
             headers.insert("account".into(), account.clone());
         }
         if let Some(person) = &key.2 {
@@ -712,9 +712,9 @@ mod tests {
         assert!(!s.headers.values().any(|v| v.contains("private")));
     }
 
-    /// The body is the row of `usage.get` without `accountInfo`. An account that
-    /// is an email address is named there and to local watches, never in the
-    /// headers.
+    /// The body is the row of `usage.get` without `accountInfo`. The headers name
+    /// the same account, also when it is an email address: a reader refuses a
+    /// sample whose header and body differ.
     #[tokio::test]
     async fn a_sample_has_exactly_the_agreed_body_and_headers() {
         let row = |account: &str| {
@@ -729,7 +729,7 @@ mod tests {
                 "errorClass":"upstream_failed", "error":"synthetic failure",
             })
         };
-        for (account, named_in_headers) in [("account-1", true), ("person@example.com", false)] {
+        for account in ["account-1", "person@example.com"] {
             let mut served = row(account);
             served["accountInfo"] = json!({"email":"private@example.com","orgName":"private org"});
             let samples = QuotaSamples::new("epoch".into());
@@ -753,16 +753,14 @@ mod tests {
             body["epoch"] = json!("epoch");
             body["seq"] = json!(1);
             assert_eq!(sample.body, body);
-            let mut headers = vec![
+            let headers = [
                 ("kind", "quota_sampled"),
                 ("provider", "antigravity"),
+                ("account", account),
                 ("person", "person-1"),
                 ("epoch", "epoch"),
                 ("seq", "1"),
             ];
-            if named_in_headers {
-                headers.push(("account", account));
-            }
             let headers: Headers = headers
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))

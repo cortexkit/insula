@@ -3935,17 +3935,15 @@ The broker carries **no JSON body**. Insula uses `Stream::publish` and waits for
 a JetStream `PublishReceipt` in its own drain task. A notice contains:
 
 - message id: lowercase-hex SHA-256 of the canonical identity object
-  `{provider, account, person, epoch, seq}`, omitting `account` and `person` when the row has
-  none. The object has the `account` even when the header is left out. Keys are
+  `{provider, account, person, epoch, seq}`, omitting `account` and `person` when absent. Keys are
   sorted, strings use JSON escaping, and the unsigned integer sequence is exact
   (including values above 2^53);
 - digest: SHA-256 of the exact compact JSON body bytes;
 - small headers: `kind=quota_sampled`, `provider`, optional `account`, optional
   `person` (the row's `personId`), `epoch`,
   and decimal `seq`. The SDK supplies `Nats-Msg-Id` and `Ck-Content-Digest`.
-  The `account` header is left out when the value is an email address, as for
-  Antigravity, so no address reaches the broker. A notice without it doesn't say
-  that the row has no account: read `account` from the body.
+  `account` is the same value as in the body. For Antigravity it is an email
+  address, so hide it wherever you hide identifying details.
 
 Fetch the body on insula's management route:
 
