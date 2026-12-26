@@ -116,7 +116,7 @@ impl InventoryWatch {
             && now.saturating_duration_since(since) < FIRST_LIST_PATIENCE
             && matches!(
                 result,
-                Err(VaultGetError::Transient | VaultGetError::Unavailable)
+                Err(VaultGetError::Transient | VaultGetError::Locked | VaultGetError::Unavailable)
             )
     }
 
@@ -386,7 +386,7 @@ impl InventoryWatch {
             self.confirming_refusal = false;
             let _ = if matches!(
                 &result,
-                Err(VaultGetError::Transient | VaultGetError::Unavailable)
+                Err(VaultGetError::Transient | VaultGetError::Locked | VaultGetError::Unavailable)
             ) {
                 self.tracker.route_lost()
             } else {

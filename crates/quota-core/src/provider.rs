@@ -325,15 +325,18 @@ impl FetchAttempt {
             VaultGetError::Unreachable => {
                 FetchError::Upstream("credential vault did not answer".to_string())
             }
+            VaultGetError::Locked => FetchError::Upstream(
+                "Run `ck auth unlock`. The Credential Vault is locked.".to_string(),
+            ),
             // A record exists for this handle in both cases -- it was minted
             // deliberately -- so neither is an absent credential. One needs a
             // login, the other cannot be served at all. The case where NO
             // record exists is `NotFound` below, and it was carved out of
             // `Permanent` for exactly that reason: this comment used to cover
             // it and was wrong about it.
-            VaultGetError::AuthRequired => {
-                FetchError::CredentialUnusable("credential requires authentication".to_string())
-            }
+            VaultGetError::AuthRequired => FetchError::CredentialUnusable(
+                "Sign in again with `ck auth login`. This sign-in has ended.".to_string(),
+            ),
             VaultGetError::Permanent => {
                 FetchError::CredentialUnusable("vault credential is unavailable".to_string())
             }
@@ -388,6 +391,21 @@ impl FetchAttempt {
             sign_in_rejected,
             allowance: None,
             withdraws_held: false,
+        }
+    }
+
+    /// A web sign-in that the vault lists as ended isn't renewed by `ck auth
+    /// login`, so name the step that does it. `handle` is what was fetched.
+    pub(crate) fn name_ended_web_sign_in(&mut self, handle: &CredentialHandle) {
+        let web = handle
+            .vault_credential_id()
+            .is_some_and(|id| id.starts_with("cookie:"));
+        let ended_in_vault =
+            self.sign_in_rejected && self.credential_resolution == CredentialResolution::Unverified;
+        if web && ended_in_vault {
+            self.usage = Err(FetchError::CredentialUnusable(
+                "Store a new web sign-in with `ck auth put`. This one has ended.".to_string(),
+            ));
         }
     }
 
@@ -1166,6 +1184,7 @@ mod tests {
         let all = [
             VaultGetError::Transient,
             VaultGetError::Unreachable,
+            VaultGetError::Locked,
             VaultGetError::AuthRequired,
             VaultGetError::Permanent,
             VaultGetError::NotFound,
@@ -1181,6 +1200,7 @@ mod tests {
             match case {
                 VaultGetError::Transient
                 | VaultGetError::Unreachable
+                | VaultGetError::Locked
                 | VaultGetError::AuthRequired
                 | VaultGetError::Permanent
                 | VaultGetError::NotFound

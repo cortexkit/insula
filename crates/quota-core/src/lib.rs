@@ -1253,6 +1253,10 @@ impl Registry {
     /// ([`codex_resets::SavedResetError::PersonRequired`]), and a person the
     /// account's rows don't carry is an unknown account: a named person is
     /// never widened to the whole workspace. Ignored for Claude.
+    ///
+    /// The apps drop a request whose account is unknown, so that is said only
+    /// once the owner of every sign-in of the provider is known. Before that the
+    /// answer is `ProviderUnavailable`, and they send the same request again.
     pub async fn use_saved_reset(
         &self,
         provider: &str,
@@ -1273,18 +1277,31 @@ impl Registry {
             .iter()
             .find(|p| p.name == provider)
             .ok_or(SavedResetError::UnknownAccount)?;
+        // The journal answers a repeat before anybody looks for a sign-in. Right
+        // after a start none has a reading yet, and a repeat that is told that the
+        // account is unknown would be given up.
+        let mut person = person_id
+            .filter(|_| provider == codex::PROVIDER_NAME)
+            .map(str::to_string);
+        if let Some(journal) = fetcher.fetcher.reset_journal() {
+            use codex_resets::KnownRequest;
+            match journal.known_request(provider, account, person.as_deref(), request_id) {
+                Ok(Some(KnownRequest::Answered(outcome, at))) => return Ok((outcome, at)),
+                Ok(Some(KnownRequest::Unfinished { person_id })) => person = person.or(person_id),
+                Ok(None) => {}
+                Err(error) => return Err(SavedResetError::ProviderUnavailable(error.to_string())),
+            }
+        }
         // Decided before any credential is read, so a refusal spends nothing.
         let seat_person = if provider == codex::PROVIDER_NAME {
             match self.codex_workspace_people(account) {
-                vault_handles::CodexWorkspacePeople::NotKnown => {
-                    if person_id.is_some() {
-                        return Err(SavedResetError::UnknownAccount);
-                    }
-                    None
+                vault_handles::CodexWorkspacePeople::NotKnown if person.is_some() => {
+                    return Err(self.missing_account(provider));
                 }
-                vault_handles::CodexWorkspacePeople::Known(people) => match person_id {
-                    Some(person) if people.contains(person) => Some(person.to_string()),
-                    Some(_) => return Err(SavedResetError::UnknownAccount),
+                vault_handles::CodexWorkspacePeople::NotKnown => None,
+                vault_handles::CodexWorkspacePeople::Known(people) => match person {
+                    Some(person) if people.contains(&person) => Some(person),
+                    Some(_) => return Err(self.missing_account(provider)),
                     None if people.len() > 1 => return Err(SavedResetError::PersonRequired),
                     // One known person: the account is one row, as before seats.
                     None => people.into_iter().next(),
@@ -1312,7 +1329,13 @@ impl Registry {
                 .min_by(|left, right| serving_order((left.0, left.1), (right.0, right.1)))
                 .map(|(key, _, id)| (key.clone(), id.clone()))
         };
-        let (key, id) = selected.ok_or(SavedResetError::UnknownAccount)?;
+        let Some((key, id)) = selected else {
+            return Err(if self.holds_account(provider, account) {
+                SavedResetError::ProviderUnavailable("the account can't be read now".into())
+            } else {
+                self.missing_account(provider)
+            });
+        };
         let result = fetcher
             .fetcher
             .use_saved_reset(&key.handle, &id, seat_person.as_deref(), request_id, kind)
@@ -1325,6 +1348,92 @@ impl Registry {
             self.saved_resets.want_turn();
         }
         result.result
+    }
+
+    /// Whether `provider` has more than one account, counted like its entries:
+    /// two sign-ins of one account are one, and one that couldn't say whose it is
+    /// may be another.
+    pub fn has_several_accounts(&self, provider: &str) -> bool {
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let accounts: HashSet<_> = store
+            .snapshot()
+            .into_iter()
+            .filter(|(key, slot)| {
+                key.provider == provider && slot.error_class != Some("credential_absent")
+            })
+            .map(|(key, slot)| match slot.account_id() {
+                Some(account) => (account.to_string(), self.codex_seat_person(&key, account)),
+                None => (key.handle.stable_id().to_string(), None),
+            })
+            .collect();
+        accounts.len() > 1
+    }
+
+    /// Whether the vault lists `account` for `provider`, or a sign-in was read
+    /// as its, whatever became of it since.
+    fn holds_account(&self, provider: &str, account: &str) -> bool {
+        let listed = self.vault_handle_loader.as_ref().is_some_and(|loader| {
+            loader
+                .account_ids_for_provider(provider)
+                .iter()
+                .any(|id| id.trim() == account)
+        });
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        listed
+            || store
+                .snapshot()
+                .iter()
+                .any(|(key, slot)| key.provider == provider && slot.account_id() == Some(account))
+    }
+
+    /// The refusal for an account that no sign-in was found for. While the owner
+    /// of one of the provider's sign-ins isn't known, it may be this account, and
+    /// the caller has to keep its request.
+    fn missing_account(&self, provider: &str) -> codex_resets::SavedResetError {
+        use vault_handles::VaultHandleState;
+        let loader = self.vault_handle_loader.as_deref();
+        // `NoVault` with a failure is a vault that has only refused so far, or that
+        // isn't running.
+        let vault_answered = loader.is_none_or(|loader| match loader.handle_state() {
+            VaultHandleState::Answered => true,
+            VaultHandleState::NoVault => loader.enumeration_failure().is_none(),
+            VaultHandleState::Awaiting => false,
+        });
+        let named_by_vault: HashSet<String> = loader
+            .and_then(vault_handles::VaultHandleLoader::snapshot)
+            .map(|snapshot| snapshot.rows)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                row.account_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+            })
+            .map(|row| row.credential_id)
+            .collect();
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let all_known = vault_answered
+            && store.enumeration_succeeded(provider)
+            && store
+                .snapshot()
+                .iter()
+                .filter(|(key, _)| key.provider == provider)
+                .all(|(key, slot)| {
+                    // Nobody is signed in there, so there is no account to know.
+                    slot.error_class == Some("credential_absent")
+                        || (slot.account_id().is_some() && !slot.label_in_flux)
+                        || key
+                            .handle
+                            .vault_credential_id()
+                            .is_some_and(|id| named_by_vault.contains(id))
+                });
+        if all_known {
+            codex_resets::SavedResetError::UnknownAccount
+        } else {
+            codex_resets::SavedResetError::ProviderUnavailable(
+                "not every sign-in has been read yet".into(),
+            )
+        }
     }
 
     /// Serve usage together with the providers whose account set is complete.
@@ -1935,6 +2044,9 @@ impl Registry {
                 // A vault that has granted this module nothing. Every start of a
                 // new installation begins so, until the daemon recognises it.
                 Some(Err(VaultGetError::NotFound)) => loader.note_refusal(turn_start),
+                Some(Err(VaultGetError::Locked)) => {
+                    loader.retain_after_failure(vault_handles::VAULT_LOCKED)
+                }
                 // Anything else, `module_warming` included, says nothing about
                 // what the vault holds. Keep what is installed, and keep waiting
                 // if nothing is.
@@ -2221,6 +2333,7 @@ impl Registry {
             let mut refused = FetchAttempt::unverified_vault_failure(
                 credential_source::VaultGetError::AuthRequired,
             );
+            refused.name_ended_web_sign_in(&key.handle);
             // Publishing the same verdict every turn would count as another
             // failure each time. Any other failure isn't this verdict.
             let verdict = refused
@@ -2316,6 +2429,9 @@ impl Registry {
                 (&mut outcome, vault.served_version)
             {
                 refresh::note_record_version(attempt, &prev, version);
+            }
+            if let FetchOutcome::Attempt(attempt) = &mut outcome {
+                attempt.name_ended_web_sign_in(&unit.key.handle);
             }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);
@@ -2852,6 +2968,10 @@ impl Registry {
                 .vault_handle_loader
                 .as_ref()
                 .map(|loader| loader.handle_state()),
+            vault_silent: self
+                .vault_handle_loader
+                .as_ref()
+                .is_some_and(|loader| loader.silent_since_start(now)),
             scoped_credential_ids: self
                 .vault_handle_loader
                 .as_ref()

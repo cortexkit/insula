@@ -722,6 +722,15 @@ pub enum ManualReservation {
     NothingToReset,
 }
 
+/// A request that the journal has; see [`ResetCoordinator::known_request`].
+pub(crate) enum KnownRequest {
+    Answered(ConsumeOutcome, DateTime<Utc>),
+    /// No final answer yet. The person that it was for, if it was for one seat.
+    Unfinished {
+        person_id: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedResetError {
     UnsupportedProvider,
@@ -2496,6 +2505,38 @@ impl ResetCoordinator {
                 "the original Claude grant is unavailable",
             )),
         }
+    }
+
+    /// What the journal knows about the request `request_id` for `provider`'s
+    /// `account_id`. `None` when it never had it. Without a person, a request for
+    /// any person of the account counts, unless two people used the same id.
+    pub(crate) fn known_request(
+        &self,
+        provider: &str,
+        account_id: &str,
+        person_id: Option<&str>,
+        request_id: &str,
+    ) -> Result<Option<KnownRequest>, JournalError> {
+        let (key, person_id) = {
+            let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
+            let records = self.journal.records()?;
+            let mut matching = records.iter().filter(|record| {
+                record.provider == provider
+                    && !record.has_ambiguous_codex_account()
+                    && record.account_id == account_id
+                    && person_id.is_none_or(|person| record.person_id.as_deref() == Some(person))
+                    && record.answers(request_id)
+            });
+            let (Some(record), None) = (matching.next(), matching.next()) else {
+                return Ok(None);
+            };
+            (record.seat_key(), record.person_id.clone())
+        };
+        let answer = self.saved_reset_outcome_for(provider, &key, request_id)?;
+        Ok(Some(match answer {
+            Some((outcome, at)) => KnownRequest::Answered(outcome, at),
+            None => KnownRequest::Unfinished { person_id },
+        }))
     }
 
     pub(crate) fn has_pending_saved_reset_for(

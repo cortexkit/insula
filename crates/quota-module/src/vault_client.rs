@@ -1670,6 +1670,11 @@ fn read_error_to_outcome(class: &str, code: Option<&str>) -> VaultGetError {
         return VaultGetError::NotFound;
     }
 
+    // Retried like every transient answer, but only a person can end it.
+    if class == "transient" && code == Some("vault_locked") {
+        return VaultGetError::Locked;
+    }
+
     match class {
         "transient" => VaultGetError::Transient,
         "auth_required" => VaultGetError::AuthRequired,
@@ -3427,6 +3432,27 @@ mod tests {
         );
     }
 
+    /// The whole refusal of a vault that waits for its password, as it answers a
+    /// listing. It is retried as before, and it says that it's locked.
+    #[test]
+    fn a_locked_vault_is_told_from_one_that_is_only_busy() {
+        let locked = br#"{"result":{"error":{"code":"vault_locked","class":"transient"}}}"#;
+        assert_eq!(
+            decode_list_scoped_inner(locked).unwrap_err(),
+            VaultGetError::Locked
+        );
+        assert_eq!(
+            quota_core::refresh::classify(
+                &quota_core::provider::FetchAttempt::unverified_vault_failure(
+                    VaultGetError::Locked
+                )
+                .usage
+                .unwrap_err()
+            ),
+            quota_core::refresh::FetchClass::Transient,
+        );
+    }
+
     #[test]
     fn a_quarantined_record_is_not_reported_as_an_absent_one() {
         assert_eq!(
@@ -3461,6 +3487,10 @@ mod tests {
         assert_eq!(
             read_error_to_outcome("transient", Some("corrupt")),
             VaultGetError::Transient
+        );
+        assert_eq!(
+            read_error_to_outcome("permanent", Some("vault_locked")),
+            VaultGetError::Permanent
         );
     }
 

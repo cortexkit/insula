@@ -296,6 +296,9 @@ pub struct HealthSnapshot {
     /// `Awaiting` is otherwise indistinguishable from one whose providers
     /// simply hold no credentials, so this is the field that names it.
     pub vault_handle_state: Option<crate::vault_handles::VaultHandleState>,
+    /// The vault has given no usable answer since the start, for longer than
+    /// starting takes. Maps to `degraded`.
+    pub vault_silent: bool,
     /// Age of the refresher's last heartbeat; `None` if it has never ticked.
     pub last_tick_age: Option<Duration>,
     /// The refresher loop is wedged/dead: its heartbeat is older than the stall
@@ -352,6 +355,7 @@ impl HealthSnapshot {
             vault_mapping_warning: None,
             scoped_credential_ids: Vec::new(),
             vault_handle_state: None,
+            vault_silent: false,
             last_tick_age: None,
             refresher_stalled: false,
             last_fetch_success_age: None,
@@ -372,11 +376,21 @@ impl HealthSnapshot {
     ///
     /// The first two are independent faults, because the loop being alive and the
     /// loop being useful are different claims and only the first was ever checked.
-    /// The third is a vault that refuses this module: it then shows no limits
-    /// for any sign-in kept there, and nothing else says why.
+    /// The others are a vault that refuses this module, is locked or doesn't
+    /// answer: it then shows no limits for any sign-in kept there, and nothing
+    /// else says why.
     pub fn is_degraded(&self) -> bool {
-        (self.refresher_stalled || self.fetch_blackout || self.vault_denies_access())
+        (self.refresher_stalled
+            || self.fetch_blackout
+            || self.vault_denies_access()
+            || self.vault_locked()
+            || self.vault_silent)
             && !self.cache_poisoned
+    }
+
+    /// The vault's last answer was that it's locked.
+    pub fn vault_locked(&self) -> bool {
+        self.vault_enumeration_failure.as_deref() == Some(crate::vault_handles::VAULT_LOCKED)
     }
 
     /// The vault answers, but gives this module no permission to read sign-ins.

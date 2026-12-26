@@ -577,9 +577,7 @@ fn disambiguate_empty_response(attempt: FetchAttempt, expired: bool) -> FetchAtt
         attempt.observed,
         attempt.source,
         FetchError::CredentialUnusable(
-            "xai token in opencode auth.json expired; the endpoint answers an expired \
-             credential with an empty response. Sign in again to refresh it."
-                .to_string(),
+            "Sign in to xAI again in OpenCode. The sign-in stored there has expired.".to_string(),
         ),
     )
 }

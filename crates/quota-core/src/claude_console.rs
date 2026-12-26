@@ -217,8 +217,7 @@ fn api_organizations(body: &[u8]) -> Result<Vec<Organization>, FetchError> {
 
 fn billing_denied() -> FetchError {
     FetchError::CredentialUnusable(
-        "Claude Console login lacks billing access; ask the organization owner for billing access"
-            .to_string(),
+        "Claude Console login lacks billing access; ask the organization owner for it".to_string(),
     )
 }
 
@@ -276,10 +275,9 @@ impl UsageProvider for ClaudeConsoleProvider {
         let resolved = async {
             let (jar, _) = self.vault.jar_for(handle).await?;
             if !jar.has_cookie_named(|name| name == "sessionKey") {
-                return Err(FetchError::CredentialUnusable(format!(
-                    "no sessionKey {}: sign in before capturing",
-                    crate::cookie_vault::DEPOSIT_PHRASE
-                )));
+                return Err(FetchError::CredentialUnusable(
+                    "Sign in at platform.claude.com and store that session again.".to_string(),
+                ));
             }
             let body = self
                 .request(&self.organizations_url, &jar.header(), false)

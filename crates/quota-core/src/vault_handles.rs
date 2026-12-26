@@ -148,7 +148,7 @@ pub(crate) struct RefusedDeposits {
 
 impl RefusedDeposits {
     /// What to tell the person. Record ids can carry a person's name, so none is
-    /// in it; the health warning lists them.
+    /// in it; `ck auth list` and the health warning show them.
     pub(crate) fn error(&self) -> FetchError {
         let deposits = if self.family.starts_with("cookie:") {
             "web sign-ins"
@@ -156,8 +156,7 @@ impl RefusedDeposits {
             "keys"
         };
         FetchError::CredentialUnusable(format!(
-            "{} {deposits} are stored for this provider, and it can't say whose is whose. \
-             Keep one of them in the vault.",
+            "Keep one of the {} {deposits}: `ck auth list`, `ck auth logout --id <id>`",
             self.count
         ))
     }
@@ -354,6 +353,8 @@ struct LoaderState {
     snapshot: Option<ScopedSnapshot>,
     mapped: ProviderHandleSnapshot,
     installed_at: Option<Instant>,
+    /// Since when the first answer is awaited.
+    awaited_since: Option<Instant>,
     /// The first refusal since the last answer; see [`NOT_GRANTED_GRACE`].
     refused_since: Option<Instant>,
     enumeration_failure: Option<String>,
@@ -391,6 +392,13 @@ const RETIRED_STATE: &str = "retired";
 /// permission at all.
 pub const NOT_GRANTED: &str = "principal is not granted";
 
+/// The enumeration failure of a vault that waits for its password.
+pub const VAULT_LOCKED: &str = "the vault is locked";
+
+/// How long a vault may go without an answer after a start before health says so.
+/// After a restart of the computer the vault and this module start together.
+const FIRST_ANSWER_PATIENCE: Duration = Duration::from_secs(60);
+
 /// How long a loader that has no answer yet keeps waiting when the vault gives
 /// this module no permission. Permissions declared in the manifest begin only
 /// when the daemon has recognised the module, one or two seconds after it
@@ -426,7 +434,21 @@ impl VaultHandleLoader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.phase != VaultHandleState::Answered {
             state.phase = VaultHandleState::Awaiting;
+            state.awaited_since.get_or_insert_with(crate::scheduler_now);
         }
+    }
+
+    /// Whether the vault has given no usable answer since the start, for longer
+    /// than starting takes.
+    pub(crate) fn silent_since_start(&self, now: Instant) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.phase == VaultHandleState::Awaiting
+            && state
+                .awaited_since
+                .is_some_and(|since| now.saturating_duration_since(since) > FIRST_ANSWER_PATIENCE)
     }
 
     /// Current state of the mapping, for the health surface.
@@ -1783,5 +1805,15 @@ mod tests {
         loader.await_first_answer();
         assert_eq!(loader.handle_state(), VaultHandleState::Answered);
         assert_eq!(loader.anthropic_handles().unwrap().len(), 1);
+    }
+
+    /// The way out has to be read whole; `ck quota` cuts long messages.
+    #[test]
+    fn a_conflict_names_the_way_out_in_a_short_message() {
+        for family in ["apikey:deepseek", "cookie:ollama.com"] {
+            let error = RefusedDeposits { family, count: 12 }.error().to_string();
+            assert!(error.contains("`ck auth logout --id <id>`"), "{error}");
+            assert!(error.chars().count() <= 100, "{error}");
+        }
     }
 }

@@ -128,11 +128,7 @@ async fn competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane() {
         let entry = published(provider).await;
         assert_eq!(entry.api_provider, None);
         assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
-        assert!(entry
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("2 keys are stored"));
+        assert!(entry.error.as_deref().unwrap().contains("2 keys"));
     }
 
     let (source, reports) = MockSource::serving(&[(COOKIE, credential("tracking=fixture", 17))]);

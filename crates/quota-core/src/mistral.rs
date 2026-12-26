@@ -145,8 +145,10 @@ impl MistralProvider {
                 401,
                 "Mistral rejected the API key (HTTP 401)".into(),
             )),
-            403 => Err(FetchError::NoQuotaReported(
-                "Mistral budget access refused (HTTP 403); check see_org_inference_usage".into(),
+            // Readers hide an account without a quota, and here somebody has to act.
+            403 => Err(FetchError::CredentialUnusable(
+                "Give the key the right see_org_inference_usage. Mistral refused it (HTTP 403)."
+                    .into(),
             )),
             status => Err(FetchError::Upstream(format!(
                 "Mistral returned HTTP {status}"
@@ -350,7 +352,7 @@ mod tests {
         // does not invalidate the key in insula.
         for (status, class) in [
             (401, "credential_rejected"),
-            (403, "no_quota_reported"),
+            (403, "credential_unusable"),
             (429, "upstream_failed"),
             (500, "upstream_failed"),
             (201, "upstream_failed"),

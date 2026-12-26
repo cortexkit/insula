@@ -929,6 +929,119 @@ async fn a_seat_spend_is_journaled_per_person_and_replays_per_seat() {
     assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 2);
 }
 
+/// The registry of a module that has just started, over the journal of `seats`:
+/// nothing has been read and the vault hasn't answered.
+fn just_started(seats: &RealSeats) -> Registry {
+    let loader = Arc::new(VaultHandleLoader::default());
+    loader.await_first_answer();
+    let provider = crate::codex::CodexProvider::new_for_test(
+        crate::config::CodexConfig::default(),
+        Some(Arc::new(SeatVaultSource::new(SPLIT))),
+        seats.transport.clone(),
+        Arc::new(ResetCoordinator::new(seats.journal.clone()).unwrap()),
+        Arc::clone(&loader),
+        seats._temp.dir.join("codex-home"),
+    );
+    let mut registry = Registry::new(vec![Box::new(provider)]);
+    registry.attach_vault_handle_loader(loader);
+    registry
+}
+
+/// The apps drop a request whose account is unknown, and the next press is then
+/// a new one.
+#[tokio::test]
+async fn a_repeat_right_after_a_start_gets_its_answer_or_is_kept() {
+    let seats = real_seats(SPLIT).await;
+    let ask = |registry: Registry, person: Option<&'static str>, id: &'static str| async move {
+        registry
+            .use_saved_reset("codex", WORKSPACE, person, id, None)
+            .await
+    };
+    let first = seats
+        .registry
+        .use_saved_reset("codex", WORKSPACE, Some(FIRST), "phone-request-0001", None)
+        .await
+        .unwrap();
+    // Sent for the second person, and the answer was lost.
+    seats
+        .journal
+        .reserve_manual(
+            &seat_key(WORKSPACE, Some(SECOND)),
+            "phone-request-0002",
+            reset_now(),
+        )
+        .unwrap();
+    let before = seats.journal.records().unwrap();
+
+    for person in [Some(FIRST), None] {
+        let repeat = ask(just_started(&seats), person, "phone-request-0001").await;
+        assert_eq!(repeat, Ok(first), "{person:?}");
+    }
+    for (person, id) in [
+        (Some(SECOND), "phone-request-0002"),
+        (None, "phone-request-0002"),
+        (Some(FIRST), "phone-request-0003"),
+        (None, "phone-request-0003"),
+    ] {
+        let kept = ask(just_started(&seats), person, id).await;
+        assert!(
+            matches!(kept, Err(SavedResetError::ProviderUnavailable(_))),
+            "{person:?} {id}: {kept:?}"
+        );
+    }
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(seats.journal.records().unwrap(), before);
+}
+
+/// A sign-in that fails still belongs to its account, and one that nobody could
+/// read yet may belong to any.
+#[tokio::test]
+async fn an_account_is_unknown_only_when_every_sign_in_is_known() {
+    let ask = |registry: Registry, account: &'static str| async move {
+        registry
+            .use_saved_reset("codex", account, None, "phone-request-0001", None)
+            .await
+    };
+    let failing = |person: Option<&'static str>| {
+        let mut provider = SeatProvider::new(listed(vec![seat_row(ORIGINAL, person, "active")]));
+        provider.failing.insert(ORIGINAL);
+        seat_registry(provider)
+    };
+    let registry = failing(Some(FIRST));
+    tick(&registry).await;
+    let known = ask(registry, WORKSPACE).await;
+    assert!(
+        matches!(known, Err(SavedResetError::ProviderUnavailable(_))),
+        "{known:?}"
+    );
+
+    let registry = failing(Some(FIRST));
+    tick(&registry).await;
+    assert_eq!(
+        ask(registry, "workspace-synthetic-other").await,
+        Err(SavedResetError::UnknownAccount)
+    );
+
+    // Listed without an account, and never read.
+    let mut unnamed = seat_row(ORIGINAL, None, "active");
+    unnamed.account_id = None;
+    let registry = seat_registry(SeatProvider::new(listed(vec![unnamed])));
+    tick(&registry).await;
+    let key = SlotKey::new("codex", CredentialHandle::scoped(ORIGINAL, "oauth"));
+    {
+        let mut store = registry.store.lock().unwrap();
+        let held = store.get(&key).unwrap().clone();
+        let mut unread = ProviderSlot::due_now(Instant::now(), held.incarnation);
+        unread.attempt_sequence = held.attempt_sequence;
+        assert!(store.publish_if_current(&key, held.incarnation, held.attempt_sequence, unread));
+    }
+    let unread = ask(registry, "workspace-synthetic-other").await;
+    assert!(
+        matches!(unread, Err(SavedResetError::ProviderUnavailable(_))),
+        "{unread:?}"
+    );
+}
+
 /// The served sign-in must still be the named person's: another person signing
 /// in on the same vault record is never charged for the seat.
 #[tokio::test]
@@ -1162,4 +1275,24 @@ async fn nothing_changes_until_the_vault_sends_a_person() {
     );
     let bytes = std::fs::read_to_string(journal.path()).unwrap();
     assert!(!bytes.contains("person"), "{bytes}");
+}
+
+/// The notice about a used reset names the account only when there are several.
+#[tokio::test]
+async fn several_accounts_are_counted_like_the_rows() {
+    let two_seats = vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ];
+    let one_seat_twice = vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(COPY, Some(FIRST), "active"),
+    ];
+    for (rows, several) in [(two_seats, true), (one_seat_twice, false)] {
+        let registry = seat_registry(SeatProvider::new(listed(rows)));
+        let (shown, _) = published(&registry).await;
+        assert_eq!(registry.has_several_accounts("codex"), several, "{shown:?}");
+        assert_eq!(shown.len() > 1, several);
+        assert!(!registry.has_several_accounts("claude"));
+    }
 }

@@ -476,7 +476,7 @@ async fn run(
     let notices = reset_notice::spawn(
         config.connection_file_path.clone(),
         claims.clone(),
-        registry.automatic_saved_reset_uses(),
+        Arc::clone(&registry),
         refresher_cancel.clone(),
     );
     let refresher = {
@@ -1035,7 +1035,7 @@ const BUILD_COMMIT: &str = env!("CK_QUOTA_BUILD_COMMIT");
 /// ladder: `failing` when the slot store is poisoned (a serving/refresher task
 /// panicked); `degraded` when the refresher loop is stalled (wedged/dead — its
 /// last-known windows still serve, only freshness decays) or the vault gives
-/// this module no permission at all; otherwise `ok` with
+/// this module no permission at all, is locked or doesn't answer; otherwise `ok` with
 /// per-provider staleness carried as opaque `detail`/`metrics`, because a
 /// provider lacking local creds is this prober's normal resting state.
 fn health_report(
@@ -1065,6 +1065,13 @@ fn health_report(
              missing. {} providers are read without it.",
             snapshot.serving()
         ))
+    } else if snapshot.vault_locked() {
+        Some(
+            "The Credential Vault is locked, so limits are missing. Run `ck auth unlock`."
+                .to_string(),
+        )
+    } else if snapshot.vault_silent {
+        Some("The Credential Vault doesn't answer, so limits are missing.".to_string())
     } else if !snapshot.degraded.is_empty() || snapshot.serving() < snapshot.providers_total {
         // Serving first, then the number an operator should act on, then the
         // ones that are merely not set up here. Leading with degraded made the
@@ -3480,6 +3487,7 @@ mod tests {
             vault_mapping_warning: None,
             scoped_credential_ids: Vec::new(),
             vault_handle_state: None,
+            vault_silent: false,
             last_tick_age: Some(std::time::Duration::from_secs(5)),
             refresher_stalled: false,
             last_fetch_success_age: Some(std::time::Duration::from_secs(5)),
@@ -3515,6 +3523,9 @@ mod tests {
             assert_eq!(status, HealthStatus::Ok, "{other:?}");
             assert!(!detail.contains("Credential Vault"), "{detail}");
         }
+        let (status, detail) = report(Some(quota_core::vault_handles::VAULT_LOCKED));
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(detail.contains("`ck auth unlock`"), "{detail}");
         let mut starting = healthy_snapshot();
         starting.vault_enumeration_failure =
             Some(quota_core::vault_handles::NOT_GRANTED.to_string());

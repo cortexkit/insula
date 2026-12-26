@@ -267,9 +267,9 @@ fn console_cookies(jar: &CookieJar) -> Result<String, FetchError> {
             .insert(name, &cookie.value)
             .is_some_and(|previous| previous != cookie.value)
         {
-            return Err(FetchError::CredentialUnusable(format!(
-                "mimo: the deposited cookie has two different {name} values; capture one signed-in session again"
-            )));
+            return Err(FetchError::CredentialUnusable(
+                "Store one session of mimo.mi.com again. This one mixes two sign-ins.".to_string(),
+            ));
         }
     }
     if REQUIRED_COOKIES
@@ -584,9 +584,14 @@ impl UsageProvider for MimoProvider {
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
         if matches!(handle, CredentialHandle::Named(name) if name == CONSOLE_MOVED) {
-            return FetchAttempt::failure(None, Some("vault".to_string()), FetchError::CredentialUnusable(
-                "mimo: the MiMo console moved to mimo.mi.com and the deposited xiaomimimo.com session no longer works; sign in at mimo.mi.com and deposit that session as cookie:mimo.mi.com".to_string(),
-            ));
+            return FetchAttempt::failure(
+                None,
+                Some("vault".to_string()),
+                FetchError::CredentialUnusable(
+                    "Store a mimo.mi.com session as cookie:mimo.mi.com. The old console is closed."
+                        .to_string(),
+                ),
+            );
         }
         if let Some(region) = Region::for_handle(handle) {
             return self.fetch_token_plan(handle, region).await;

@@ -81,6 +81,10 @@ pub enum VaultGetError {
     /// in time. It says nothing about the credential, so the scheduler asks
     /// again sooner than after [`Self::Transient`].
     Unreachable,
+    /// A password protects the vault, and nobody has unlocked it since it
+    /// started. A repeat behaves as after [`Self::Transient`], but only a person
+    /// can end it.
+    Locked,
     AuthRequired,
     Permanent,
     /// No credential exists for this handle at all.
@@ -142,6 +146,7 @@ impl std::fmt::Debug for VaultGetError {
         formatter.write_str(match self {
             Self::Transient => "Transient",
             Self::Unreachable => "Unreachable",
+            Self::Locked => "Locked",
             Self::AuthRequired => "AuthRequired",
             Self::Permanent => "Permanent",
             Self::NotFound => "NotFound",
@@ -158,6 +163,7 @@ impl std::fmt::Display for VaultGetError {
         formatter.write_str(match self {
             Self::Transient => "credential vault temporarily unavailable",
             Self::Unreachable => "credential vault did not answer",
+            Self::Locked => "credential vault is locked",
             Self::AuthRequired => "credential requires authentication",
             Self::Permanent => "credential is unavailable",
             Self::NotFound => "no credential exists for this handle",
@@ -803,6 +809,7 @@ mod tests {
         for (error, expected) in [
             (VaultGetError::Transient, "Transient"),
             (VaultGetError::Unreachable, "Unreachable"),
+            (VaultGetError::Locked, "Locked"),
             (VaultGetError::AuthRequired, "AuthRequired"),
             (VaultGetError::Permanent, "Permanent"),
             (VaultGetError::NotFound, "NotFound"),

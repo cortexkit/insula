@@ -162,9 +162,10 @@ fn parse(body: &[u8]) -> Result<Reading, FetchError> {
     let response: KeyResponse = serde_json::from_slice(body)
         .map_err(|error| FetchError::Decode(format!("muse-code/key: {error}")))?;
     if response.require_payment == Some(true) {
-        return Err(FetchError::NoQuotaReported(
-            "Muse Code billing is incomplete: add a payment method at https://dev.meta.ai"
-                .to_string(),
+        // Somebody has to act, so this isn't an account without a quota: readers
+        // hide those.
+        return Err(FetchError::CredentialUnusable(
+            "Add a payment method at https://dev.meta.ai for Muse Code.".to_string(),
         ));
     }
     if response.is_subs_active != Some(true) {
@@ -307,8 +308,6 @@ struct AuthProviders {
 struct MetaLogin {
     #[serde(default)]
     access_token: Option<String>,
-    #[serde(default)]
-    storage: Option<String>,
 }
 
 /// An account's last full reading.
@@ -458,17 +457,14 @@ impl MuseProvider {
         if let Some(token) = trimmed(login.access_token) {
             return Ok(token);
         }
-        let storage = login
-            .storage
-            .unwrap_or_else(|| "an external store".to_string());
         // insula reads no OS credential store by design, so a CLI login kept
         // there gives it nothing to use: the same as no login. Reporting it as
         // unusable kept a permanent broken Muse row on every computer where the
         // CLI is signed in but nobody gave insula a key.
-        Err(FetchError::NoSession(format!(
-            "the Muse CLI keeps its token in {storage}, which insula does not read; \
-             deposit the token in the vault as apikey:muse"
-        )))
+        Err(FetchError::NoSession(
+            "Store the Muse token in the vault as apikey:muse. The Muse CLI keeps it elsewhere."
+                .to_string(),
+        ))
     }
 
     async fn request(&self, token: &str, vault: bool) -> Result<Vec<u8>, FetchError> {
@@ -500,8 +496,7 @@ impl MuseProvider {
             // A dashboard `LLM_` key or a minted `LLM|` inference key: Meta refuses
             // both on this endpoint, so asking would only record a rejection.
             let error = FetchError::CredentialUnusable(
-                "the Muse credential is not a device-code login token (dca:…); \
-                 run `muse login` and use its token"
+                "Use the token of `muse login` (it begins with dca:). This one is another kind."
                     .to_string(),
             );
             return (
@@ -870,13 +865,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn incomplete_billing_and_an_inactive_subscription_report_no_quota() {
+    fn incomplete_billing_asks_for_a_step_and_an_inactive_subscription_does_not() {
         let billing = r#"{"require_payment": true, "is_subs_active": true}"#;
         let inactive = r#"{"require_payment": false, "is_subs_active": false}"#;
         let missing = r#"{}"#;
-        for body in [billing, inactive, missing] {
+        for (body, class) in [
+            (billing, "credential_unusable"),
+            (inactive, "no_quota_reported"),
+            (missing, "no_quota_reported"),
+        ] {
             let error = parse(body.as_bytes()).unwrap_err();
-            assert_eq!(error.error_class(), "no_quota_reported", "{body}");
+            assert_eq!(error.error_class(), class, "{body}");
         }
     }
 

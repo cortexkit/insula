@@ -123,7 +123,7 @@ fn settings_from_values(
     // URL. That is a configuration someone can fix, not an absent credential.
     let base_url = validate_base_url(&raw_base_url).ok_or_else(|| {
         FetchError::CredentialUnusable(
-            "SUB2API_BASE_URL must be HTTPS, or loopback HTTP, without credentials, query, or fragment"
+            "Set SUB2API_BASE_URL to a plain https:// address, or http:// on this computer."
                 .to_string(),
         )
     })?;

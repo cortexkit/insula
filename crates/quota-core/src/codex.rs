@@ -821,14 +821,39 @@ async fn send_codex_request(
     client: &reqwest::Client,
     preserve_provider_status: bool,
 ) -> Result<Vec<u8>, FetchError> {
-    if preserve_provider_status {
+    let reply = if preserve_provider_status {
         request
             .send_provider_status_first(client, PROVIDER_NAME)
             .await
             .map(|response| response.body)
     } else {
         request.send(client).await
-    }
+    };
+    reply.map_err(|error| {
+        if !says_workspace_is_closed(&error) {
+            error
+        } else if preserve_provider_status {
+            FetchError::CredentialUnusable(
+                "This ChatGPT workspace is closed. Remove its sign-in: `ck auth logout`."
+                    .to_string(),
+            )
+        } else {
+            FetchError::CredentialUnusable(
+                "This ChatGPT workspace is closed. Remove its sign-in: `codex logout`.".to_string(),
+            )
+        }
+    })
+}
+
+/// Whether ChatGPT refused because the workspace doesn't exist any more. That
+/// doesn't pass, so its last figures must not stay. Any other HTTP 402 may.
+fn says_workspace_is_closed(error: &FetchError) -> bool {
+    let detail = match error {
+        FetchError::ProviderStatus(402, body) => body,
+        FetchError::Upstream(detail) if detail.starts_with("HTTP 402") => detail,
+        _ => return false,
+    };
+    detail.contains("deactivated_workspace")
 }
 
 pub(crate) fn normalize_credits_tick(
@@ -1200,21 +1225,26 @@ impl CodexProvider {
             .await
             .map_err(|_| SavedResetError::ProviderUnavailable("credential unavailable".into()))?;
             (
-                ServedCodexContext::vault(handle.clone(), credential)
-                    .map_err(|_| SavedResetError::UnknownAccount)?,
+                ServedCodexContext::vault(handle.clone(), credential).map_err(|_| {
+                    SavedResetError::ProviderUnavailable("credential unreadable".into())
+                })?,
                 self.vault_base(),
             )
         } else {
-            let home = self
-                .resolved_codex_home()
-                .ok_or(SavedResetError::UnknownAccount)?;
+            // Without the file nobody is signed in. One that can't be read says
+            // nothing about whose it is.
+            let refused = |error: FetchError| match error.error_class() {
+                "credential_absent" => SavedResetError::UnknownAccount,
+                _ => SavedResetError::ProviderUnavailable("credential unreadable".into()),
+            };
+            let home = self.resolved_codex_home().ok_or_else(|| {
+                SavedResetError::ProviderUnavailable("no home folder to look in".into())
+            })?;
             let data = crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
-                .map_err(|_| SavedResetError::UnknownAccount)?;
+                .map_err(refused)?;
             let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
             (
-                ServedCodexContext::local(
-                    parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
-                ),
+                ServedCodexContext::local(parse_credentials(&data).map_err(refused)?),
                 resolve_base_url(config_toml.as_deref()),
             )
         };
@@ -1698,12 +1728,23 @@ impl UsageProvider for CodexProvider {
                         );
                     }
                 };
-                self.fetch_context(
-                    context,
-                    resolve_base_url(config_toml.as_deref()),
-                    attempt_started,
-                )
-                .await
+                let mut attempt = self
+                    .fetch_context(
+                        context,
+                        resolve_base_url(config_toml.as_deref()),
+                        attempt_started,
+                    )
+                    .await;
+                // insula never renews this sign-in, and nothing else in the entry
+                // says that it isn't one of the vault's.
+                if attempt.sign_in_rejected {
+                    attempt.usage = Err(FetchError::Unauthorized(
+                        "Run `codex login`, or `codex logout` if unused. The Codex CLI's \
+                         auth.json was refused."
+                            .to_string(),
+                    ));
+                }
+                attempt
             }
         }
         .await;
@@ -2415,6 +2456,67 @@ mod tests {
             leaked.is_empty(),
             "the vault bearer reached the override host {override_host}: {leaked:?}"
         );
+    }
+
+    /// The local login of `home`, answered by ChatGPT with `reply`.
+    async fn local_attempt(reply: &str) -> FetchAttempt {
+        let temp = crate::tests::ResetTempDir::with_prefix("ck-codex-local", "refused");
+        let base = serve_one_raw_response(reply.as_bytes().to_vec()).await;
+        crate::tests::write_owner_only_test_file(
+            &temp.path().join("auth.json"),
+            br#"{"tokens":{"access_token":"local-token"}}"#,
+        );
+        crate::tests::write_owner_only_test_file(
+            &temp.path().join("config.toml"),
+            context_config(&base).unwrap().as_bytes(),
+        );
+        CodexProvider::default()
+            .with_codex_home_for_test(temp.path().to_path_buf())
+            .fetch_handle(&CredentialHandle::implicit())
+            .await
+    }
+
+    fn refusal(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// An account that was removed from the vault can come back as the Codex CLI's
+    /// own old login, so its refusal says where it is and how to end it.
+    #[tokio::test]
+    async fn a_refused_codex_cli_login_names_its_file_and_the_way_out() {
+        let attempt = local_attempt(&refusal("401 Unauthorized", "{}")).await;
+        assert!(attempt.sign_in_rejected);
+        let error = attempt.usage.unwrap_err();
+        assert_eq!(error.error_class(), "credential_rejected");
+        for words in ["auth.json", "`codex login`", "`codex logout`"] {
+            assert!(error.to_string().contains(words), "{error}");
+        }
+
+        // A 403 can refuse just this request. Another sign-in wouldn't help.
+        let forbidden = local_attempt(&refusal("403 Forbidden", "{}")).await;
+        let error = forbidden.usage.unwrap_err();
+        assert!(!error.to_string().contains("codex login"), "{error}");
+    }
+
+    /// The old figures of a workspace that is gone must not stay, while a 402 for
+    /// another reason can pass.
+    #[tokio::test]
+    async fn only_a_closed_workspace_ends_the_reading_of_a_402() {
+        let closed = r#"{"detail":{"code":"deactivated_workspace"}}"#;
+        let other = r#"{"detail":{"code":"payment_required"}}"#;
+        for vault in [true, false] {
+            for (body, class) in [(closed, "credential_unusable"), (other, "upstream_failed")] {
+                let base = serve_one_raw_response(refusal("402 Payment", body).into_bytes()).await;
+                let request = JsonRequest::get(format!("{base}{USAGE_PATH}"));
+                let error = send_codex_request(request, &reqwest::Client::new(), vault)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.error_class(), class, "vault: {vault}, {error}");
+            }
+        }
     }
 
     /// A refusal whose body echoes the rejected bearer must not publish it.
