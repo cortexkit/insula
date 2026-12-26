@@ -53,7 +53,7 @@
 //! is a string scan (the real `"` delimiters are unambiguous because the inner JSON
 //! quotes are `&quot;`), mirroring CodexBar's own regex-free Linux path.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -186,19 +186,37 @@ fn discover_usage_from(
 ) -> Result<TimedUsage, FetchError> {
     let mut installations = Vec::new();
     let mut best: Option<(SystemTime, PathBuf)> = None;
+    let inspect_failed = |error| {
+        FetchError::LocalSourceUnavailable(format!(
+            "cannot inspect JetBrains installation: {error}"
+        ))
+    };
     for base in bases {
-        let Ok(entries) = std::fs::read_dir(base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
+        let entries = match std::fs::read_dir(base) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A failed directory listing does not prove the path is missing.
+                match std::fs::metadata(base) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(inspect_failed(error)),
+                    Ok(_) => return Err(inspect_failed(error)),
+                }
             }
-            installations.push(entry.path());
-            let candidate = entry.path().join(QUOTA_FILE_REL);
+            Err(error) => return Err(inspect_failed(error)),
+        };
+        for entry in entries {
+            let ide = entry.map_err(inspect_failed)?.path();
+            match std::fs::metadata(&ide) {
+                Ok(meta) if meta.is_dir() => (),
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(inspect_failed(error)),
+            }
+            let candidate = ide.join(QUOTA_FILE_REL);
+            installations.push(ide);
             let meta = match std::fs::metadata(&candidate) {
                 Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(FetchError::LocalSourceUnavailable(format!(
                         "cannot inspect JetBrains quota XML: {error}"
@@ -215,7 +233,12 @@ fn discover_usage_from(
             }
         }
     }
-    let read_log = |ide: &Path| log_path(ide).and_then(|path| latest_log_entry(&path));
+    let read_log = |ide: &Path| match log_path(ide) {
+        Some(path) => latest_log_entry(&path),
+        None => Ok(None),
+    };
+    let log_unavailable =
+        |error| FetchError::LocalSourceUnavailable(format!("cannot read JetBrains log: {error}"));
     if let Some((mtime, path)) = best {
         let ide = path
             .parent()
@@ -223,25 +246,39 @@ fn discover_usage_from(
             .expect("quota path has options parent");
         // An older log may belong to the previous login. An XML read fault
         // does not make that log current or prove the account is unchanged.
-        if let Some(log) = read_log(ide).filter(|log| log.timestamp > mtime) {
-            return Ok(log);
-        }
-        let normalized = normalize(&crate::env::read_credential_file(
-            &path,
-            "JetBrains quota XML",
-        )?)?;
+        let log_error = match read_log(ide) {
+            Ok(Some(log)) if log.timestamp > mtime => return Ok(log),
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        let xml = crate::env::read_credential_file(&path, "JetBrains quota XML")
+            .and_then(|bytes| normalize(&bytes));
+        let normalized = match (xml, log_error) {
+            (Err(FetchError::NoSession(_) | FetchError::Decode(_)), Some(error)) => {
+                return Err(log_unavailable(error));
+            }
+            (result, _) => result?,
+        };
         return Ok(TimedUsage {
             timestamp: mtime,
             normalized,
         });
     }
-    installations
+    let mut log_error = None;
+    let latest = installations
         .iter()
-        .filter_map(|ide| read_log(ide))
-        .max_by_key(|entry| entry.timestamp)
-        .ok_or_else(|| {
-            FetchError::NoSession("no JetBrains quota XML or valid log found".to_string())
+        .filter_map(|ide| match read_log(ide) {
+            Ok(log) => log,
+            Err(error) => {
+                log_error.get_or_insert(error);
+                None
+            }
         })
+        .max_by_key(|entry| entry.timestamp);
+    latest.ok_or_else(|| match log_error {
+        Some(error) => log_unavailable(error),
+        None => FetchError::NoSession("no JetBrains quota XML or valid log found".to_string()),
+    })
 }
 
 // Read at most 4 MiB of complete UTF-8 lines and accept only recognized quota
@@ -261,20 +298,32 @@ struct TimedUsage {
     normalized: Normalized,
 }
 
-fn latest_log_entry(path: &Path) -> Option<TimedUsage> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let end = file.seek(SeekFrom::End(0)).ok()?;
-    latest_log_entry_in(&read_log_tail(&mut file, end)?)
+fn latest_log_entry(path: &Path) -> io::Result<Option<TimedUsage>> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Err(io::Error::other("JetBrains log is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let end = file.seek(SeekFrom::End(0))?;
+    Ok(read_log_tail(&mut file, end)?
+        .as_deref()
+        .and_then(latest_log_entry_in))
 }
 
-fn read_log_tail(reader: &mut (impl Read + Seek), end: u64) -> Option<String> {
+fn read_log_tail(reader: &mut (impl Read + Seek), end: u64) -> io::Result<Option<String>> {
     let count = end.min(LOG_TAIL_BYTES);
     let offset = end - count;
-    reader.seek(SeekFrom::Start(offset)).ok()?;
+    reader.seek(SeekFrom::Start(offset))?;
     let mut bytes = vec![0; count as usize];
-    reader.read_exact(&mut bytes).ok()?;
+    reader.read_exact(&mut bytes)?;
     if bytes.last() != Some(&b'\n') {
-        return None;
+        return Ok(None);
     }
     // A captured end prevents appends growing the read. Drop a partial first
     // line (possibly split UTF-8); an unfinished final write rejects the tail.
@@ -286,7 +335,7 @@ fn read_log_tail(reader: &mut (impl Read + Seek), end: u64) -> Option<String> {
     } else {
         0
     };
-    String::from_utf8(bytes.split_off(start)).ok()
+    Ok(String::from_utf8(bytes.split_off(start)).ok())
 }
 
 fn latest_log_entry_in(content: &str) -> Option<TimedUsage> {
@@ -1650,6 +1699,50 @@ mod tests {
         assert_eq!(files.fetch().unwrap().usage, expected);
     }
 
+    #[test]
+    fn an_unreadable_installation_root_does_not_report_no_login() {
+        let files = IdeFiles::new();
+        let missing = files.home.join("missing");
+        let base = files.home.join("not-a-directory");
+        let probe = || fetch_usage_from(&[missing.clone(), base.clone()], |_| None);
+
+        assert_eq!(
+            probe().usage.unwrap_err().error_class(),
+            "credential_absent"
+        );
+
+        std::fs::write(&base, b"not a directory").unwrap();
+        assert_eq!(
+            probe().usage.unwrap_err().error_class(),
+            "local_source_unavailable"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_log_without_usable_xml_does_not_report_no_login() {
+        let files = IdeFiles::new();
+        files.install("DataGrip2026.2");
+        let probe = || fetch_usage_from(&[files.base()], |ide| files.log_path(ide));
+        assert_eq!(
+            probe().usage.unwrap_err().error_class(),
+            "credential_absent"
+        );
+
+        let path = files.log("DataGrip2026.2", "");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            probe().usage.unwrap_err().error_class(),
+            "local_source_unavailable"
+        );
+
+        files.xml("DataGrip2026.2", "<application/>", SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            probe().usage.unwrap_err().error_class(),
+            "local_source_unavailable"
+        );
+    }
+
     // Port of v0.73.0 JetBrainsStatusProbeTests.swift:
     // `auto-detect does not combine another IDE log with selected XML`.
     #[test]
@@ -1816,7 +1909,7 @@ mod tests {
             cursor: std::io::Cursor::new(bytes),
             bytes_read: 0,
         };
-        let tail = read_log_tail(&mut reader, end).unwrap();
+        let tail = read_log_tail(&mut reader, end).unwrap().unwrap();
         assert_eq!(reader.bytes_read, 4 * 1024 * 1024);
         assert_eq!(reader.cursor.position(), end);
         assert!(
@@ -1837,7 +1930,10 @@ mod tests {
             .unwrap();
         let end = file.seek(SeekFrom::End(0)).unwrap();
         std::io::Write::write_all(&mut file, log_fixture().as_bytes()).unwrap();
-        assert_eq!(read_log_tail(&mut file, end).unwrap(), "unrelated\n");
+        assert_eq!(
+            read_log_tail(&mut file, end).unwrap().as_deref(),
+            Some("unrelated\n")
+        );
         assert_eq!(file.stream_position().unwrap(), end);
     }
 
@@ -1852,11 +1948,11 @@ mod tests {
         bytes.extend(vec![b'x'; cap - suffix.len() - 3]);
         bytes.extend(suffix.as_bytes());
         let path = files.log("DataGrip2026.2", bytes);
-        assert!(latest_log_entry(&path).is_some());
+        assert!(latest_log_entry(&path).unwrap().is_some());
         files.log("DataGrip2026.2", log_fixture().trim_end());
-        assert!(latest_log_entry(&path).is_none());
+        assert!(latest_log_entry(&path).unwrap().is_none());
         files.log("DataGrip2026.2", [0xff, b'\n']);
-        assert!(latest_log_entry(&path).is_none());
+        assert!(latest_log_entry(&path).unwrap().is_none());
     }
 
     #[test]
