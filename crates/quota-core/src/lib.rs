@@ -359,6 +359,32 @@ fn credential_ref(key: &SlotKey) -> Option<String> {
         .then(|| key.handle.stable_id().to_string())
 }
 
+/// Replace a reading that is past its source's time limit with the reason. The
+/// account keeps its entry: it still exists, only its figures are unknown.
+fn withhold_expired_reading(
+    key: &SlotKey,
+    slot: &mut ProviderSlot,
+    read_at: chrono::DateTime<chrono::Utc>,
+) {
+    let expired = slot.value_expires_at.is_some_and(|limit| read_at > limit);
+    let shows_usage = slot
+        .entry
+        .as_ref()
+        .is_some_and(|entry| entry.usage.is_some());
+    if !(expired && shows_usage) {
+        return;
+    }
+    let error = provider::FetchError::LocalSourceUnavailable(
+        "the last local reading is too old to describe the current quota".to_string(),
+    );
+    slot.entry = Some(ProviderUsage::degraded_with_class(
+        &key.provider,
+        &error,
+        error.error_class(),
+    ));
+    slot.status = SlotStatus::Degraded;
+}
+
 fn relax_usage_for_read(entry: &mut ProviderUsage, slot: &ProviderSlot, read_now: Instant) {
     if !(slot.relax_eligible && slot.is_fresh(read_now)) {
         return;
@@ -1253,14 +1279,16 @@ impl Registry {
                 + 1;
             (store.snapshot(), enumerated_ok, number)
         };
-        // Once `codex.saved_resets` is set, the published figure is OpenAI's own.
-        // Checked here too, because a poll from before the setting may still
-        // carry the older settings' relaxation.
-        let codex_unrelaxed = self.live_config.as_ref().is_some_and(|config| {
-            config.saved_reset_policy(codex::PROVIDER_NAME)
-                != saved_resets::settings::SavedResetPolicy::OlderSettings
-        });
+        // The published figure is OpenAI's own unless `codex.auto_use_resets` is
+        // on and `codex.saved_resets` is absent. Checked here too, because a poll
+        // from before a change of the settings may still carry the relaxation.
+        let codex_unrelaxed = self
+            .live_config
+            .as_ref()
+            .is_some_and(|config| !config.codex().is_enabled());
+        let read_at = chrono::Utc::now();
         for (key, slot) in &mut snapshot {
+            withhold_expired_reading(key, slot, read_at);
             slot.relax_eligible &= !(codex_unrelaxed && key.provider == codex::PROVIDER_NAME);
             // Read before the mutable borrow: the disclosure describes the SLOT,
             // and the entry it lands on is a clone of an earlier successful read.
@@ -2018,10 +2046,11 @@ impl Registry {
     ///
     /// These are never fetched, so no fetch would report them: one that had ended
     /// before this process started would have no entry at all, and one that ended
-    /// later would keep showing its last good reading. The slot takes the same
-    /// state as if the vault had refused the fetch, and the account is the one
-    /// that the listing names. So an ended sign-in of an account that another
-    /// sign-in still reads folds into that account's entry.
+    /// later would keep showing its last good reading or an earlier failure. The
+    /// slot takes the same state as if the vault had refused the fetch, and the
+    /// account and person are the ones that the listing names. So an ended sign-in
+    /// of an account that another sign-in still reads folds into that account's
+    /// entry.
     fn show_ended_sign_ins(
         &self,
         slots: &[(SlotKey, ProviderSlot)],
@@ -2033,28 +2062,52 @@ impl Registry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (key, slot) in slots {
-            let row = key
+            let Some(row) = key
                 .handle
                 .vault_credential_id()
                 .and_then(|id| listing.get(id))
-                .filter(|row| row.state == "needs_reauth");
-            let shows_a_failure =
-                slot.last_failure_class == Some(refresh::FetchClass::NonTransient);
-            let Some(row) = row.filter(|_| !shows_a_failure) else {
+                .filter(|row| row.state == "needs_reauth")
+            else {
                 continue;
+            };
+            let account = row
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|account| !account.is_empty());
+            let listed = provider::AccountObservation {
+                account_id: account.map(str::to_string),
+                person_id: account.and_then(|account| self.codex_seat_person(key, account)),
+                record_version: Some(row.record_version),
             };
             let mut refused = FetchAttempt::unverified_vault_failure(
                 credential_source::VaultGetError::AuthRequired,
             );
-            let account = row.account_id.as_deref().map(str::trim);
-            if let Some(account) = account.filter(|account| !account.is_empty()) {
-                refused.observed = Some(provider::AccountObservation::new(
-                    Some(account.to_string()),
-                    Some(row.record_version),
-                ));
+            // Publishing the same verdict every turn would count as another
+            // failure each time. Any other failure isn't this verdict.
+            let verdict = refused
+                .usage
+                .as_ref()
+                .err()
+                .map(provider::FetchError::error_class);
+            if slot.error_class == verdict
+                && slot.observation.as_ref() == Some(&listed)
+                && !(slot.label_in_flux && account.is_some())
+            {
+                continue;
+            }
+            refused.observed = Some(listed);
+            if account.is_some() {
                 refused.credential_resolution = provider::CredentialResolution::Verified;
             }
-            let next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            let mut next = next_slot_after_attempt(slot, &key.provider, refused, now, now);
+            // The listing itself says whose sign-in ended, so nothing is left to
+            // confirm, and the entry holds no reading that could be another's.
+            next.label_in_flux &= account.is_none();
+            // Nothing was fetched, so a backoff that is already running goes on.
+            if slot.last_failure_class == Some(refresh::FetchClass::NonTransient) {
+                next.next_due_at = slot.next_due_at;
+            }
             self.publish_reading(&mut store, key, slot, next, now);
         }
     }
@@ -2076,7 +2129,11 @@ impl Registry {
                 let started = saved_resets::desk::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
-                let mut task = tokio::spawn(async move { provider.fetch_handle(&handle).await });
+                let mut task = tokio::spawn(credential_source::noting_served_version(
+                    unit.key.handle.clone(),
+                    async move { provider.fetch_handle(&handle).await },
+                ));
+                let mut served_version = None;
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -2085,7 +2142,10 @@ impl Registry {
                         FetchOutcome::Cancelled
                     },
                     result = tokio::time::timeout(fetch_deadline, &mut task) => match result {
-                        Ok(Ok(attempt)) => FetchOutcome::Attempt(Box::new(attempt)),
+                        Ok(Ok((attempt, version))) => {
+                            served_version = version;
+                            FetchOutcome::Attempt(Box::new(attempt))
+                        }
                         Ok(Err(_join_error)) => FetchOutcome::Panicked,
                         Err(_elapsed) => {
                             task.abort();
@@ -2094,12 +2154,14 @@ impl Registry {
                         }
                     },
                 };
-                (unit, started, scheduler_now(), outcome)
+                (unit, started, scheduler_now(), outcome, served_version)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, started, completed_at, outcome)) = fetches.next().await {
+        while let Some((unit, started, completed_at, mut outcome, served_version)) =
+            fetches.next().await
+        {
             let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
@@ -2114,6 +2176,10 @@ impl Registry {
             else {
                 continue;
             };
+            if let (FetchOutcome::Attempt(attempt), Some(version)) = (&mut outcome, served_version)
+            {
+                refresh::note_record_version(attempt, &prev, version);
+            }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);
             let next = match outcome {
@@ -2129,14 +2195,20 @@ impl Registry {
                         "fetch exceeded {}ms deadline",
                         fetch_deadline.as_millis()
                     ));
-                    let observed_version = prev.observation.as_ref().and_then(|o| o.record_version);
-                    let identity_verified = unit
+                    let observed = prev.observation.as_ref().and_then(|o| o.record_version);
+                    let listed = unit
                         .key
                         .handle
                         .vault_credential_id()
                         .and_then(|id| listed_versions.get(id))
-                        .is_some_and(|listed| observed_version == Some(*listed));
-                    if identity_verified {
+                        .copied();
+                    // Without both versions, only a reading that names no account
+                    // can stay: it claims nobody's identity.
+                    let unchanged = match (observed, listed) {
+                        (Some(observed), Some(listed)) => observed == listed,
+                        _ => prev.account_id().is_none(),
+                    };
+                    if unchanged {
                         next_slot_after_attempt(
                             &prev,
                             &unit.key.provider,
@@ -2495,23 +2567,15 @@ impl Registry {
                     .is_some()
             });
 
-            let vault_rows: Vec<_> = keyed
-                .iter()
-                .filter(|(key, _)| key.handle.is_vault())
-                .collect();
-            let all_vault_rows_are_unidentified_oauth = !vault_rows.is_empty()
-                && vault_rows.iter().all(|(key, slot)| {
-                    key.handle.vault_credential_type() == Some("oauth")
-                        && slot
-                            .observation
-                            .as_ref()
-                            .and_then(|observation| observation.account_id.as_deref())
-                            .is_none()
-                });
-            if (has_fresh || has_stale)
-                && has_identified_handle
-                && all_vault_rows_are_unidentified_oauth
-            {
+            // One is enough, also beside a vault sign-in that resolves: either way
+            // it takes the names off its siblings, or fails without one. A sign-in
+            // that hasn't been read yet can't be judged.
+            let has_unidentified_sign_in = keyed.iter().any(|(key, slot)| {
+                key.handle.vault_credential_type() == Some("oauth")
+                    && slot.last_attempt_at.is_some()
+                    && slot.account_id().is_none()
+            });
+            if (has_fresh || has_stale) && has_identified_handle && has_unidentified_sign_in {
                 handles_without_account.push(name.to_string());
             }
 

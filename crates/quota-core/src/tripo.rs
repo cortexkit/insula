@@ -305,6 +305,65 @@ mod tests {
         assert!(reports.lock().unwrap().is_empty());
     }
 
+    /// A balance names no account, so only the record's version shows that the
+    /// key now belongs to somebody else.
+    #[tokio::test]
+    async fn a_failing_read_of_a_replaced_key_drops_the_old_keys_balance() {
+        use crate::credential_source::{VaultCredential, VaultGetError};
+        use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+
+        struct Vault(Arc<AtomicU64>);
+        #[async_trait]
+        impl CredentialSource for Vault {
+            async fn get_scoped(&self, _: &str, _: u64) -> Result<VaultCredential, VaultGetError> {
+                Ok(credential("tripo_fixture", self.0.load(Ordering::SeqCst)))
+            }
+        }
+
+        let status = Arc::new(AtomicU16::new(200));
+        let answered = Arc::clone(&status);
+        let (base, _) =
+            routes(move |_, _| (answered.load(Ordering::SeqCst), BALANCE.as_bytes().to_vec()))
+                .await;
+        let version = Arc::new(AtomicU64::new(1));
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[(ID, "apikey")]);
+        let mut provider = TripoProvider::new_with_handle_loader(
+            Some(Arc::new(Vault(Arc::clone(&version)))),
+            loader,
+        );
+        provider.base = base;
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        registry.refresh_tick(&cancel).await;
+        let entry = registry.get_usage(None).await.remove(0);
+        assert!(entry.spend.is_some());
+        assert!(entry.account.is_none(), "a version is not an account");
+
+        // The same key keeps its balance through a passing failure.
+        status.store(503, Ordering::SeqCst);
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+        let entry = registry.get_usage(None).await.remove(0);
+        assert!(entry.spend.is_some() && entry.stale.is_some());
+
+        version.store(2, Ordering::SeqCst);
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+        let entry = registry.get_usage(None).await.remove(0);
+        assert!(
+            entry.spend.is_none() && entry.usage.is_none(),
+            "the old key's balance was shown for the new key"
+        );
+        assert_eq!(entry.error_class.as_deref(), Some("upstream_failed"));
+
+        status.store(200, Ordering::SeqCst);
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+        assert!(registry.get_usage(None).await[0].spend.is_some());
+    }
+
     #[test]
     fn decimal_credits_keep_exact_minor_units_without_float_rounding() {
         for (balance, expected) in [

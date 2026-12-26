@@ -271,6 +271,9 @@ pub struct ProviderSlot {
     /// horizons -- where a monotonic clock is the right tool and a wall clock that
     /// can jump is not. This field exists only to be published.
     pub last_success_wall: Option<DateTime<Utc>>,
+    /// Until when the held reading may be shown, if its source sets a limit. It
+    /// stays with the reading through failures; readers withhold it afterwards.
+    pub value_expires_at: Option<DateTime<Utc>>,
     /// When the CURRENT run of consecutive failures began, cleared on success.
     ///
     /// Distinct from `last_attempt_at`, which moves on every retry: during an
@@ -364,6 +367,7 @@ impl ProviderSlot {
             relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
+            value_expires_at: None,
             last_attempt_at: None,
             last_poll_completed_at: None,
             poll_window_used_percent: [None; 2],
@@ -420,6 +424,9 @@ impl ProviderSlot {
     /// backstop regardless let an idle session's reading age up to 15 minutes,
     /// and consumers that treat a reading over a few minutes old as absent then
     /// fell back to polling the provider themselves.
+    ///
+    /// A replaced record is read when it's due, however many replies arrive:
+    /// they can still come from the credential that it replaced.
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
@@ -430,6 +437,7 @@ impl ProviderSlot {
         }
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
+            && !self.awaits_replaced_record()
             && self
                 .last_call_observation_at
                 .is_some_and(|at| now.saturating_duration_since(at) < CALL_OBSERVED_INTERVAL)
@@ -443,6 +451,14 @@ impl ProviderSlot {
             }
         }
         self.next_due_at
+    }
+
+    /// Whether the vault listed a newer record than the last one read. True until
+    /// a fetch reads that record, also when it isn't admitted at once.
+    fn awaits_replaced_record(&self) -> bool {
+        let read = self.observation.as_ref().and_then(|o| o.record_version);
+        self.last_accelerated_listed_version
+            .is_some_and(|listed| read.is_none_or(|read| listed > read))
     }
 
     /// Resolved account label, if the credential source exposes one.
@@ -626,6 +642,31 @@ pub fn observations_differ(
     }
 }
 
+/// Name the vault record that a fetch read, when its provider didn't.
+///
+/// Without the version a replaced key looks unchanged, so a failing fetch would
+/// keep serving the previous key's reading under the new key.
+///
+/// An attempt that couldn't verify its credential stays as it is. So does one
+/// that says nothing about the account of a record whose account is already
+/// known: the record is the same, and its silence is not a second account.
+pub(crate) fn note_record_version(attempt: &mut FetchAttempt, prev: &ProviderSlot, version: u64) {
+    if attempt.credential_resolution == CredentialResolution::Unverified {
+        return;
+    }
+    if let Some(observed) = attempt.observed.as_mut() {
+        observed.record_version = observed.record_version.or(Some(version));
+        return;
+    }
+    let account_known = prev
+        .observation
+        .as_ref()
+        .is_some_and(|held| held.account_id.is_some() && held.record_version == Some(version));
+    if !account_known {
+        attempt.observed = Some(AccountObservation::new(None, Some(version)));
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous
@@ -638,7 +679,16 @@ pub fn next_slot_after_attempt(
     attempt_start: Instant,
     completed: Instant,
 ) -> ProviderSlot {
-    let identity_unverified = attempt.credential_resolution == CredentialResolution::Unverified;
+    // A reading without an account claims nobody's identity, so it stays while the
+    // vault can't be read for a moment. If its record was replaced meanwhile, the
+    // version says so at the next read.
+    let keeps_unlabelled = prev.account_id().is_none()
+        && attempt
+            .usage
+            .as_ref()
+            .is_err_and(|error| classify(error) == FetchClass::Transient);
+    let identity_unverified =
+        attempt.credential_resolution == CredentialResolution::Unverified && !keeps_unlabelled;
     next_slot_after_attempt_inner(
         prev,
         provider_name,
@@ -737,6 +787,7 @@ fn next_slot_after_attempt_inner(
             relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
+            value_expires_at: None,
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
             poll_window_used_percent: [None; 2],
@@ -797,6 +848,22 @@ fn next_slot_after_attempt_inner(
         // `StaleTransient`, so a slot discarding older readings publishes a frozen
         // timestamp with nothing saying why.
         //
+        // Not disclosed when a model reply reported newer usage while this poll
+        // ran: then the reading served is the newest there is.
+        let overtaken = prev.status == SlotStatus::Fresh
+            && prev
+                .last_call_observation_at
+                .is_some_and(|at| at >= attempt_start);
+        if overtaken {
+            return ProviderSlot {
+                observation,
+                last_success_at: Some(completed),
+                last_attempt_at: Some(attempt_start),
+                last_poll_completed_at: Some(completed),
+                next_due_at: completed + poll_interval(provider_name),
+                ..prev.clone()
+            };
+        }
         // BOUNDED, WHICH IS WHY THIS IS AN HOUR OF SILENCE RATHER THAN FOREVER:
         // the antigravity cache lane withholds past `CACHED_QUOTA_MAX_AGE`, and a
         // paid row then fails with `local_source_unavailable`, which discloses on
@@ -807,6 +874,8 @@ fn next_slot_after_attempt_inner(
         // type already makes it optional, so "preserved since X, no failure" is
         // representable without a new variant.
         return ProviderSlot {
+            // Same account, but the record it was read with can be a newer one.
+            observation,
             last_success_at: Some(completed),
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
@@ -840,7 +909,7 @@ fn next_slot_after_attempt_inner(
             // share this status.
             last_failure_message: Some(
                 "a successful fetch returned a reading older than the one held, so it was \
-                 discarded: the lane is serving a value it does not poll"
+                 discarded: the lane also serves readings it does not poll"
                     .to_string(),
             ),
             ..prev.clone()
@@ -878,6 +947,7 @@ fn next_slot_after_attempt_inner(
             // Read now rather than derived, so a suspend cannot shift it. Only
             // the published wall timestamp may inherit the source's value-time.
             last_success_wall: Some(value_observed_at.unwrap_or_else(Utc::now)),
+            value_expires_at: attempt.value_expires_at,
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
             last_call_observation_at: if account_changed {
@@ -1009,6 +1079,7 @@ fn next_slot_after_attempt_inner(
                 } else {
                     retry_base.last_success_wall
                 },
+                value_expires_at: retry_base.value_expires_at,
                 last_attempt_at: Some(attempt_start),
                 last_poll_completed_at: Some(completed),
                 poll_window_used_percent: if status == SlotStatus::StaleTransient {
@@ -1054,12 +1125,11 @@ pub struct ReplacedRecordAcceleration {
 /// accelerates on its own signal.
 ///
 /// THE VERSION COMPARISON NEEDS A VERSION TO COMPARE. A slot whose observation
-/// carries no `record_version` -- one that has never served, or a lane whose
-/// provider records none, as cookie and api-key lanes do -- has no basis to call
-/// the row "replaced". Treating that absence as a mismatch made such a slot due
-/// on EVERY turn, so a dead credential in non-transient backoff was fetched
-/// every minute instead of every five. Absence of a basis waits out the backoff,
-/// as it did before the scoped cutover.
+/// carries no `record_version` -- one for which the vault has never served a
+/// record -- has no basis to call the row "replaced". Treating that absence as a
+/// mismatch made such a slot due on EVERY turn, so a dead credential in
+/// non-transient backoff was fetched every minute instead of every five. Absence
+/// of a basis waits out the backoff.
 /// When there is an observed version, use the higher of it and the last listed
 /// version that accelerated a fetch: the listing must not clear backoff again
 /// just because the accelerated fetch failed before observing the credential.
@@ -1470,6 +1540,7 @@ mod tests {
             source: Some("test".to_string()),
             usage,
             value_observed_at: None,
+            value_expires_at: None,
             account_info: None,
             saved_resets: None,
             pools: None,
@@ -1987,6 +2058,28 @@ mod tests {
         assert!(next.label_in_flux);
         assert!(next.last_success_at.is_none());
         assert_eq!(next.retry_count, 1);
+    }
+
+    /// A key's balance names no account. It stays through a moment in which the
+    /// vault can't be read, and a verdict on the key itself still ends it.
+    #[test]
+    fn an_unlabelled_reading_outlives_an_unreadable_vault_but_not_a_verdict() {
+        let t0 = Instant::now();
+        let cold = ProviderSlot::due_now(t0, incarnation());
+        let mut read = attempt(None, Ok(Usage::default()));
+        read.observed = Some(AccountObservation::new(None, Some(1)));
+        let good = next_slot_after_attempt(&cold, "deepseek", read, t0, t0);
+        let after = |error| {
+            let failed = FetchAttempt::unverified_vault_failure(error);
+            next_slot_after_attempt(&good, "deepseek", failed, t0, t0)
+        };
+        let kept = after(VaultGetError::Transient);
+        assert_eq!(kept.status, SlotStatus::StaleTransient);
+        assert!(kept.entry.unwrap().usage.is_some());
+        let ended = after(VaultGetError::AuthRequired);
+        assert_eq!(ended.status, SlotStatus::Degraded);
+        assert!(ended.entry.unwrap().usage.is_none());
+        assert!(ended.last_success_wall.is_none());
     }
 
     #[test]

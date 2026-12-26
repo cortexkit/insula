@@ -295,6 +295,11 @@ pub fn detect(
 /// and comparing a 5-hour window against a weekly one manufactures a drop out of
 /// two unrelated numbers. Windows with no counterpart are skipped: a window that
 /// did not exist last time has nothing to have decreased from.
+///
+/// A slot can also change which allowance it holds: when a Doubao account gets a
+/// Coding Plan, that plan takes the slots and the Agent Plan moves to the extras.
+/// The stated model scope tells the two apart, so slots pair only while it stays
+/// the same.
 fn largest_decrease(prev: &Usage, next: &Usage) -> Option<f64> {
     let mut largest: Option<f64> = None;
 
@@ -304,7 +309,9 @@ fn largest_decrease(prev: &Usage, next: &Usage) -> Option<f64> {
         (prev.tertiary.as_ref(), next.tertiary.as_ref()),
     ];
     for (before, after) in slots {
-        consider(before, after, &mut largest);
+        if before.map(|window| &window.model_scope) == after.map(|window| &window.model_scope) {
+            consider(before, after, &mut largest);
+        }
     }
 
     if let (Some(before_extras), Some(after_extras)) = (

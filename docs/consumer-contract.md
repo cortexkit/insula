@@ -609,8 +609,9 @@ exchanges its refresh tokens.
 
 Guarantees:
 
-- **No upper bound on age.** On a transient failure this module keeps serving
-  the last healthy window. Retries back off from 60 s to at most 15 minutes,
+- **No upper bound on age**, except for an Antigravity sidebar reading
+  ([4.2](#sizing-a-staleness-threshold)). On a transient failure this module keeps
+  serving the last healthy window. Retries back off from 60 s to at most 15 minutes,
   but that caps how often it retries, not how long it serves: a provider down
   for six hours serves a six-hour-old window. `fetchedAt` is the only age, and
   it is authoritative without limit.
@@ -727,9 +728,10 @@ failing; whether the producer is failing is answered by health
 
 **Sidebar-backed readings age by design.** The Antigravity plugin polls quota
 and publishes a sidebar snapshot. A quota group is served only while its
-observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`); an
-undated group means no reading yet. Groups age independently, and `fetchedAt`
-carries the oldest served group's `checkedAt`, never the file's publication
+observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`), also when
+no later poll succeeds: the entry then keeps its account and `fetchedAt`, without
+`usage`, as `local_source_unavailable`. An undated group means no reading yet.
+Groups age independently, and `fetchedAt` carries the oldest served group's `checkedAt`, never the file's publication
 time or the time this module read it. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
@@ -742,7 +744,8 @@ paid-tier evidence, so a matching fresh sidebar outranks the cloud's standard
 pool. An absent tier is unknown, not paid.
 
 **Proven by:** `a_healthy_slot_stays_fresh_across_its_whole_refresh_cycle`,
-`freshness_is_computed_from_last_success`.
+`freshness_is_computed_from_last_success`,
+`a_held_sidebar_reading_is_withheld_after_one_hour_and_a_live_one_is_not`.
 
 ### 4.3 `stale`: a reading preserved through failure
 
@@ -787,21 +790,22 @@ and no `usage`. Which failures degrade is decided by `classify` in
 | a contained panic in a provider fetch | non-transient | degrades |
 | HTTP 429, any 5xx, network error | transient | keeps serving the last window, marked `stale`, if identity is unchanged |
 | fetch deadline | transient | keeps serving the last window, marked `stale`, if identity can still be attributed (see below) |
-| a local source (editor, app) not reachable | transient | keeps serving the last window, marked `stale` |
+| a local source (editor, app) not reachable | transient | keeps serving the last window, marked `stale`; a sidebar reading for one hour at most ([4.2](#sizing-a-staleness-threshold)) |
 
 A transient failure on a slot that has **never** succeeded has nothing to
 serve, so it degrades like any other: a provider whose first fetch times out
 publishes a degraded entry carrying a timeout error.
 
 A fetch that exceeds the scheduler's deadline returns no credential
-observation. A labelled vault slot keeps its prior account and window if the
-current authoritative vault listing shows the same record version the slot
+observation. A vault slot keeps its prior window, and its account if it has one,
+if the current authoritative vault listing shows the same record version the slot
 last observed. It serves that window with `stale.class: "upstream_failed"` and
 the timeout does not by itself remove the provider from `completeProviders`.
 Without a matching observed and listed version, or if the listing was only
 retained after an enumeration failure, a previously attributed slot withholds
-its old account and window and publishes an unlabelled error instead. Local
-handles cannot use the vault version check.
+its old account and window and publishes an unlabelled error instead. A slot
+without an account keeps its window unless the listing shows another version.
+Local handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s
 (`NON_TRANSIENT_BACKOFF`); a transient one after an exponential backoff from
@@ -853,7 +857,7 @@ Notes on single rows:
   not `credential_absent`.
 - `upstream_failed` and `local_source_unavailable` are rare on a degraded entry,
   because both are transient: seeing either means the slot never had a healthy
-  window to fall back on.
+  window to fall back on, or that a sidebar reading passed its one-hour limit.
 - For DeepSeek's local OpenCode auth-store fallback, a missing API key is
   `credential_absent`; a store read or decode fault retains the store's error
   class (`local_source_unavailable` or `credential_unusable`).
@@ -942,13 +946,15 @@ credential recovers sooner:
 | the vault record is re-sealed (its `record_version` increases) | on the first refresher turn whose vault listing shows the new version |
 | the vault record is reactivated (`needs_reauth` cleared) | on the first turn whose listing shows it reactivated |
 | a vault-backed slot is in non-transient backoff | it also asks the vault for the credential's status once per 60 s, and a replaced record ends the backoff |
-| a cookie or API-key lane, which records no version | after the 300 s backoff |
+| a vault slot whose record was never read, so its version isn't known | after the 300 s backoff |
 
 A record in `needs_reauth` is not fetched at all until it is repaired. Its entry
 says `credential_unusable` from the first listing that shows that state, also right
-after a start of insula, until the vault shows the repair. It carries `account`
-where the vault's listing names one.
-(Proven by `a_sign_in_that_ended_before_the_start_has_its_entry_without_a_fetch`.)
+after a start of insula or after another failure, until the vault shows the repair.
+It carries `account` and `personId` where the vault's listing names them.
+(Proven by `a_sign_in_that_ended_before_the_start_has_its_entry_without_a_fetch`,
+`an_ended_sign_in_replaces_an_earlier_failure`,
+`seats_that_end_after_a_reading_keep_their_people`.)
 
 A record in the vault's `retired` state is dropped from the listing before
 anything reads it: it produces no entry, no account id and no handle, exactly
@@ -961,7 +967,8 @@ this build doesn't know, still produces its `credential_unusable` entry.
 `enumeration_version_and_reactivation_accelerate_while_needs_reauth_suppresses_fetch`,
 `refresh_loop_reactivated_handle_is_admitted_within_one_discovery_interval`,
 `scoped_non_transient_backoff_polls_status_once_per_base_interval`,
-`an_advanced_record_version_clears_non_transient_backoff`.
+`an_advanced_record_version_clears_non_transient_backoff`,
+`a_replaced_cookie_is_read_at_once_and_an_unchanged_dead_one_waits`.
 
 <a id="the-window-slots-are-positions-not-a-ranking"></a>
 
@@ -3362,6 +3369,8 @@ a goodwill grant, a plan change and an upstream correction look the same.
 These do not count as drops:
 
 - a decrease across an account change (two accounts are not one series);
+- a lower figure in a slot that now holds another allowance, shown by another
+  `modelScope` (a `doubao` slot when a Coding Plan starts or ends);
 - a decrease on a window that states a continuous `drip` or a stepped `step`
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
@@ -3389,6 +3398,7 @@ because two identity-less credentials cannot be shown to be one account.
 `a_suspend_shaped_clock_disagreement_is_not_observed_continuously`,
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
 `a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
+`a_plan_that_starts_or_ends_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
 `the_fold_window_folds_siblings_and_spares_a_later_reset`,
 `the_refresher_attributes_a_drop_to_the_account_it_observed`.

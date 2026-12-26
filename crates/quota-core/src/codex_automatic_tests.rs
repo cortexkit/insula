@@ -282,11 +282,25 @@ async fn the_zero_percent_relaxation_belongs_to_the_older_setting() {
     }
     let fixture = Fixture::new(json!({"auto_use_resets": 86_400}), below()).await;
     assert_eq!(fixture.week().await, (0.0, Some(40.0)));
-    // It ends with the setting, not only with the next poll.
-    fixture
-        .config
-        .apply_managed(Ok(settings(when_work_stops())));
-    assert_eq!(fixture.week().await, (40.0, None));
+}
+
+/// It ends with the setting, not only with the next poll: when the new setting
+/// takes over, and when the older one is zero, gone or refused.
+#[tokio::test]
+async fn the_zero_percent_relaxation_ends_when_the_older_setting_does() {
+    let older = json!({"auto_use_resets": 86_400});
+    let fixture = Fixture::new(older.clone(), usage(40.0, Some(false))).await;
+    for (change, ended) in [
+        ("replaced", Ok(settings(when_work_stops()))),
+        ("zero", Ok(settings(json!({"auto_use_resets": 0})))),
+        ("gone", Ok(settings(json!({})))),
+        ("refused", Err("not usable".to_string())),
+    ] {
+        fixture.config.apply_managed(Ok(settings(older.clone())));
+        assert_eq!(fixture.week().await, (0.0, Some(40.0)), "before {change}");
+        fixture.config.apply_managed(ended);
+        assert_eq!(fixture.week().await, (40.0, None), "{change}");
+    }
 }
 
 /// A use by the older setting still works as it did, and gets its notice.

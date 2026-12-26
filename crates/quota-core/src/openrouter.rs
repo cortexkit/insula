@@ -255,16 +255,16 @@ impl OpenRouterProvider {
 
     /// The account behind `key`, looked up once per credential.
     ///
-    /// Returns none, and caches nothing, when the lookup fails: a missing
-    /// identity must not cost the balance reading it would have labelled, and the
-    /// next fetch tries again. A successful answer is cached even when it names
-    /// no account, because a key's owner does not change.
+    /// The outer `None`, which caches nothing, means that the lookup failed: a
+    /// missing identity must not cost the balance reading it would have labelled,
+    /// and the next fetch tries again. `Some(None)` is an answer that names no
+    /// account. It's cached like any other, because a key's owner does not change.
     async fn resolve_account(
         &self,
         handle_id: &str,
         version: CredentialVersion,
         key: &str,
-    ) -> Option<String> {
+    ) -> Option<Option<String>> {
         if let Some(cached) = self
             .accounts
             .lock()
@@ -272,7 +272,7 @@ impl OpenRouterProvider {
             .get(handle_id)
             .filter(|cached| cached.version == version)
         {
-            return cached.account.clone();
+            return Some(cached.account.clone());
         }
 
         let lookup = JsonRequest::get(&self.key_url)
@@ -292,7 +292,7 @@ impl OpenRouterProvider {
                             account: account.clone(),
                         },
                     );
-                account
+                Some(account)
             }
             Err(error) => {
                 // The class only: error text can quote a response body, and
@@ -348,8 +348,10 @@ impl OpenRouterProvider {
 
         // This endpoint has no rate windows. An otherwise empty Usage beside a
         // non-empty spend list is the balance-only shape accepted by wire_sanity.
-        // No account resolved means no observation, as before the lookup existed.
-        let observed = account.map(|account| AccountObservation::new(Some(account), None));
+        // A failed lookup is no observation. An answer without an owner is one:
+        // without it, the balance of an ownerless key would be withheld for good
+        // where a key with an owner was read before.
+        let observed = account.map(|account| AccountObservation::new(account, None));
         let mut attempt = FetchAttempt::success(observed, "api", Usage::default());
         attempt.pools = Some(pools);
         attempt
@@ -397,10 +399,9 @@ impl OpenRouterProvider {
                 let account = self
                     .resolve_account(handle_id, CredentialVersion::Vault(record_version), &key)
                     .await;
-                // No account resolved means no observation, which is what this
-                // lane published before it looked the account up.
-                let observed = account
-                    .map(|account| AccountObservation::new(Some(account), Some(record_version)));
+                // As on the local lane: only a failed lookup is no observation.
+                let observed =
+                    account.map(|account| AccountObservation::new(account, Some(record_version)));
                 let mut attempt = FetchAttempt::success(observed, "vault", Usage::default());
                 attempt.pools = Some(pools);
                 attempt
@@ -851,8 +852,7 @@ mod tests {
         assert_eq!(observed_account(&attempt), Some("org_billing"));
     }
 
-    /// A key payload naming neither id publishes the balance with no
-    /// observation, exactly as the lane did before the lookup existed.
+    /// A key payload naming neither id publishes the balance without a label.
     #[tokio::test]
     async fn a_key_naming_no_owner_publishes_the_balance_unlabelled() {
         let (base, _) = serve_openrouter(200, r#"{"data":{"workspace_id":"w"}}"#).await;
@@ -862,9 +862,92 @@ mod tests {
             .fetch_local_key(&CredentialHandle::implicit(), "local-key".to_string())
             .await;
 
-        assert!(attempt.observed.is_none());
+        assert_eq!(attempt.observed, Some(AccountObservation::new(None, None)));
         assert!(attempt.usage.is_ok());
         assert_eq!(attempt.pools.as_ref().unwrap().len(), 1);
+    }
+
+    /// The local key has no record version, so only the answer itself says that
+    /// the new key has no owner.
+    #[tokio::test]
+    async fn a_local_ownerless_key_after_one_with_an_owner_shows_its_balance() {
+        use crate::refresh::{next_slot_after_attempt, Incarnation, ProviderSlot};
+
+        const OWNERLESS: &str = r#"{"data":{"workspace_id":"w"}}"#;
+        let now = std::time::Instant::now();
+        let mut slot = ProviderSlot::due_now(now, Incarnation::from_counter(1));
+        for (key, body, owner) in [
+            ("first-key", PERSONAL_KEY, Some("user_creator")),
+            ("second-key", OWNERLESS, None),
+            ("second-key", OWNERLESS, None),
+        ] {
+            let (base, _) = serve_openrouter(200, body).await;
+            let attempt = provider_at(&base, None)
+                .fetch_local_key(&CredentialHandle::implicit(), key.to_string())
+                .await;
+            slot = next_slot_after_attempt(&slot, PROVIDER_NAME, attempt, now, now);
+            let entry = slot.entry.as_ref().expect("the balance was withheld");
+            assert!(entry.spend.is_some());
+            assert_eq!(entry.account.as_deref(), owner);
+            assert!(!slot.label_in_flux);
+        }
+    }
+
+    /// The balance of a key without an owner shows at once, and at every later
+    /// poll, although the key before it had one.
+    #[tokio::test]
+    async fn an_ownerless_key_after_one_with_an_owner_keeps_showing_its_balance() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Vault(Arc<AtomicU64>);
+        #[async_trait]
+        impl CredentialSource for Vault {
+            async fn get_scoped(&self, _: &str, _: u64) -> Result<VaultCredential, VaultGetError> {
+                Ok(credential(
+                    b"openrouter-vault-key",
+                    self.0.load(Ordering::SeqCst),
+                ))
+            }
+        }
+
+        let ownerless = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered = Arc::clone(&ownerless);
+        let (base, _) = crate::vercel::testkit::routes(move |path, _| {
+            let body = match (path, answered.load(Ordering::SeqCst)) {
+                ("/api/v1/credits", _) => LIVE_CAPTURE.to_vec(),
+                (_, true) => br#"{"data":{"workspace_id":"w"}}"#.to_vec(),
+                (_, false) => PERSONAL_KEY.as_bytes().to_vec(),
+            };
+            (200, body)
+        })
+        .await;
+        let version = Arc::new(AtomicU64::new(1));
+        let mut provider = provider_at(&base, Some(Arc::new(Vault(Arc::clone(&version)))));
+        let loader = Arc::new(VaultHandleLoader::default());
+        loader.install_rows_for_test(&[("apikey:openrouter", "apikey")]);
+        provider.handle_loader = loader;
+        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        registry.refresh_tick(&cancel).await;
+        let entry = registry.get_usage(None).await.remove(0);
+        assert_eq!(entry.account.as_deref(), Some("user_creator"));
+
+        version.store(2, Ordering::SeqCst);
+        ownerless.store(true, Ordering::SeqCst);
+        for poll in 1..=2 {
+            crate::tests::force_due(&registry, PROVIDER_NAME);
+            registry.refresh_tick(&cancel).await;
+            let snapshot = registry.usage_snapshot(None).await;
+            assert_eq!(
+                snapshot.entries.len(),
+                1,
+                "poll {poll} withheld the balance"
+            );
+            assert!(snapshot.entries[0].spend.is_some(), "poll {poll}");
+            assert!(snapshot.entries[0].account.is_none(), "poll {poll}");
+            assert!(snapshot.complete_providers.is_empty(), "poll {poll}");
+        }
     }
 
     /// A failing lookup costs the label, never the reading.

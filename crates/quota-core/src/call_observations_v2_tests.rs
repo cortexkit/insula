@@ -353,6 +353,107 @@ async fn codex_cadence_exception_tracks_live_config() {
     );
 }
 
+/// A replaced credential is read in the turn that lists it, also while model
+/// replies keep reporting. Without a replacement the replies still hold the poll.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_record_is_polled_although_replies_keep_arriving() {
+    use crate::credential_source::{
+        CredentialSource, ScopedRowState, ScopedSnapshot, VaultCredential, VaultGetError,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Lists and serves the one credential at the current version.
+    struct Vault(AtomicU64);
+    #[async_trait::async_trait]
+    impl CredentialSource for Vault {
+        async fn get_scoped(&self, _: &str, _: u64) -> Result<VaultCredential, VaultGetError> {
+            Ok(crate::vercel::testkit::credential(
+                "synthetic",
+                self.0.load(Ordering::SeqCst),
+            ))
+        }
+        async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+            Ok(ScopedSnapshot {
+                grants: 1,
+                rows: vec![ScopedRowState {
+                    credential_id: CREDENTIAL.into(),
+                    credential_type: "oauth".into(),
+                    record_version: self.0.load(Ordering::SeqCst),
+                    state: "active".into(),
+                    account_id: Some("synthetic-account".into()),
+                    person_id: None,
+                }],
+            })
+        }
+    }
+
+    struct VaultPoll {
+        poll: Poll,
+        vault: Arc<dyn CredentialSource>,
+        polls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl UsageProvider for VaultPoll {
+        fn name(&self) -> &str {
+            self.poll.name()
+        }
+        fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
+            self.poll.handles()
+        }
+        async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            crate::credential_source::get_vault_credential(&self.vault, handle, 0)
+                .await
+                .unwrap();
+            self.poll.fetch_handle(handle).await
+        }
+    }
+
+    let vault = Arc::new(Vault(AtomicU64::new(1)));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::new(vec![Box::new(VaultPoll {
+        poll: Poll("claude"),
+        vault: vault.clone(),
+        polls: Arc::clone(&polls),
+    })]);
+    registry.attach_vault_handle_loader(Arc::default());
+    registry.attach_credential_source(vault.clone());
+    let tick = || async { registry.refresh_tick(&CancellationToken::new()).await };
+
+    tick().await;
+    tokio::time::advance(std::time::Duration::from_secs(100)).await;
+    assert_eq!(
+        registry
+            .observe_calls(ObservationWriter::Broca, vec![row("claude")])
+            .accepted,
+        1
+    );
+    tokio::time::advance(std::time::Duration::from_secs(90)).await;
+    tick().await;
+    assert_eq!(polls.load(Ordering::SeqCst), 1, "a reply holds the poll");
+
+    vault.0.store(2, Ordering::SeqCst);
+    tick().await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "the new record is read now"
+    );
+    tick().await;
+    assert_eq!(polls.load(Ordering::SeqCst), 2, "and read once");
+
+    // The turn that lists the record may have no room for it. A reply that comes
+    // before the next turn doesn't put it off.
+    let key = SlotKey::new("claude", CredentialHandle::scoped(CREDENTIAL, "oauth"));
+    let now = scheduler_now();
+    let mut slot = registry.store.lock().unwrap().get(&key).unwrap().clone();
+    slot.last_accelerated_listed_version = Some(3);
+    slot.next_due_at = now;
+    slot.last_call_observation_at = Some(now);
+    assert_eq!(slot.poll_due_at("claude", now, false), now);
+}
+
 /// The weekly window as the registry publishes it.
 async fn published_weekly(registry: &Registry) -> f64 {
     registry.get_usage(None).await[0]
