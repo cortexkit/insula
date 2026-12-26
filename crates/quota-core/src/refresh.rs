@@ -420,6 +420,9 @@ impl ProviderSlot {
     /// backstop regardless let an idle session's reading age up to 15 minutes,
     /// and consumers that treat a reading over a few minutes old as absent then
     /// fell back to polling the provider themselves.
+    ///
+    /// A replaced record is read when it's due, however many replies arrive:
+    /// they can still come from the credential that it replaced.
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
@@ -430,6 +433,7 @@ impl ProviderSlot {
         }
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
+            && !self.awaits_replaced_record()
             && self
                 .last_call_observation_at
                 .is_some_and(|at| now.saturating_duration_since(at) < CALL_OBSERVED_INTERVAL)
@@ -443,6 +447,14 @@ impl ProviderSlot {
             }
         }
         self.next_due_at
+    }
+
+    /// Whether the vault listed a newer record than the last one read. True until
+    /// a fetch reads that record, also when it isn't admitted at once.
+    fn awaits_replaced_record(&self) -> bool {
+        let read = self.observation.as_ref().and_then(|o| o.record_version);
+        self.last_accelerated_listed_version
+            .is_some_and(|listed| read.is_none_or(|read| listed > read))
     }
 
     /// Resolved account label, if the credential source exposes one.
@@ -832,6 +844,8 @@ fn next_slot_after_attempt_inner(
         // type already makes it optional, so "preserved since X, no failure" is
         // representable without a new variant.
         return ProviderSlot {
+            // Same account, but the record it was read with can be a newer one.
+            observation,
             last_success_at: Some(completed),
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
