@@ -6,9 +6,10 @@
 //! `POST /api/organizations/{organization}/reset_rate_limits`.
 //!
 //! A grant's `id` is a redemption handle: whoever holds it can spend the
-//! reset. It is kept in memory only, for the request that spends it, and never
-//! reaches the wire, a log line or the journal. The same goes for `label`
-//! (the account's own text) and the block's `next_grant_id`.
+//! reset. The journal keeps it while its request has no final answer, so that a
+//! repeat names the same reset, and drops it with the answer. It never reaches a
+//! log line or insula's own replies. `label` (the account's own text) and the
+//! block's `next_grant_id` stay in memory only.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
