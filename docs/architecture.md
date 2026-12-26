@@ -188,7 +188,10 @@ into rate windows and `spend` pools, or returns a `FetchError`.
 Tasks queue their results without touching the store. The refresher publishes
 those results in completion order, fenced by the slot incarnation and attempt
 sequence. If a slot was made due again during a request, that wish survives the
-result, but it does not shorten a wait set by a 429.
+result, but it does not shorten a wait set by an HTTP 429 (Too Many Requests)
+response. If the vault lists a newer version, the request can satisfy that wish
+itself by reading that version or a later one; a token renewed by the read does
+not need another poll.
 
 The saved-reset desk uses the same running slots. It can start a request even
 when all eight normal places are filled, but those requests count against

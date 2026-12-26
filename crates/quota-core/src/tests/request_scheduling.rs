@@ -1,9 +1,11 @@
+use super::renewing_vault::{renewing_handle, RenewingVault};
 use super::*;
 
 struct PacedProvider {
     name: &'static str,
     latency: Duration,
     starts: Arc<Mutex<HashMap<CredentialHandle, usize>>>,
+    vault: Option<Arc<RenewingVault>>,
 }
 
 #[async_trait]
@@ -13,7 +15,7 @@ impl UsageProvider for PacedProvider {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        Ok(vec![handle("alpha"), handle("beta")])
+        Ok(vec![handle("alpha"), self.second_handle()])
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -23,8 +25,25 @@ impl UsageProvider for PacedProvider {
             .unwrap()
             .entry(handle.clone())
             .or_default() += 1;
+        if let Some(vault) = self.vault.as_ref().filter(|_| handle.is_vault()) {
+            let credential = vault
+                .get_scoped(handle.stable_id(), credential_source::VAULT_READ_MIN_TTL_MS)
+                .await
+                .unwrap();
+            credential_source::note_vault_read(handle, Ok(Some(credential.record_version)));
+        }
         tokio::time::sleep(self.latency).await;
         FetchAttempt::success(None, "test", Usage::default())
+    }
+}
+
+impl PacedProvider {
+    fn second_handle(&self) -> CredentialHandle {
+        if self.vault.is_some() {
+            renewing_handle()
+        } else {
+            handle("beta")
+        }
     }
 }
 
@@ -32,20 +51,23 @@ impl UsageProvider for PacedProvider {
 async fn request_cadence_over_one_hour() {
     let mut providers: Vec<Box<dyn UsageProvider>> = Vec::new();
     let mut counters = Vec::new();
+    let vault = Arc::new(RenewingVault::new(Duration::from_secs(10 * 60)));
     for (name, latency, count) in [
         ("codex", 2, 59),
         ("claude", 3, 20),
         ("claude-console", 4, 4),
     ] {
         let starts = Arc::new(Mutex::new(HashMap::new()));
-        providers.push(Box::new(PacedProvider {
+        let provider = PacedProvider {
             name,
             latency: Duration::from_secs(latency),
             starts: Arc::clone(&starts),
-        }));
-        counters.push((name, starts, count));
+            vault: (name == "claude").then(|| Arc::clone(&vault)),
+        };
+        counters.push((name, starts, count, provider.second_handle()));
+        providers.push(Box::new(provider));
     }
-    let registry = Registry::new(providers);
+    let registry = scoped_registry(providers, Arc::default(), vault.clone());
     let cancel = CancellationToken::new();
     let refresher = registry.refresh_loop(cancel.clone());
     let hour = async {
@@ -53,11 +75,12 @@ async fn request_cadence_over_one_hour() {
         cancel.cancel();
     };
     tokio::join!(refresher, hour);
-    for (name, starts, count) in counters {
+    assert_eq!(vault.renewals(), 5);
+    for (name, starts, count, second) in counters {
         let counts = starts.lock().unwrap();
         assert_eq!(
             *counts,
-            HashMap::from([(handle("alpha"), count), (handle("beta"), count)]),
+            HashMap::from([(handle("alpha"), count), (second, count)]),
             "{name}"
         );
     }

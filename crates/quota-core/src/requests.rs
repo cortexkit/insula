@@ -183,6 +183,7 @@ async fn fetch(
     let request = credential_source::noting_vault_read(unit.key.handle.clone(), async move {
         provider.fetch_handle(&handle).await
     });
+    let mut request = Box::pin(AssertUnwindSafe(request).catch_unwind());
     let mut vault = credential_source::VaultRead::default();
     let outcome = tokio::select! {
         biased;
@@ -190,7 +191,7 @@ async fn fetch(
         _ = cancel.cancelled() => FetchOutcome::Cancelled,
         result = tokio::time::timeout_at(
             (started.steady + deadline).into(),
-            AssertUnwindSafe(request).catch_unwind(),
+            &mut request,
         ) => match result {
             Ok(Ok((attempt, read))) => {
                 vault = read;
@@ -200,6 +201,9 @@ async fn fetch(
             Err(_) => FetchOutcome::TimedOut,
         },
     };
+    // CatchUnwind only guards polling. Cancelling or timing out drops a
+    // suspended provider future, which must not stop us from queuing its outcome.
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| drop(request)));
     Finished {
         unit,
         started,
@@ -365,11 +369,11 @@ impl Registry {
 
     fn publish_finished(&self, state: &mut RequestState) {
         while let Some(finished) = state.finished.pop_front() {
-            let key = finished.unit.key.clone();
+            // A panic while publishing must not leave the slot occupied.
+            state.running.remove(&finished.unit.key);
             if self.publish_fetch(finished) {
                 state.published = state.published.wrapping_add(1);
             }
-            state.running.remove(&key);
         }
     }
 
@@ -412,12 +416,10 @@ impl Registry {
         state.published
     }
 
-    pub(super) fn running_keys(&self) -> HashSet<SlotKey> {
-        lock(&self.requests.shared.state)
-            .running
-            .keys()
-            .cloned()
-            .collect()
+    /// Keep publication and admission excluded while applying discovery's wishes.
+    pub(super) fn with_running_keys(&self, visit: impl FnOnce(&dyn Fn(&SlotKey) -> bool)) {
+        let state = lock(&self.requests.shared.state);
+        visit(&|key| state.running.contains_key(key));
     }
 
     /// With every place occupied, only discovery or a completion can make progress.
@@ -499,6 +501,13 @@ impl Registry {
         };
         self.saved_resets
             .note_poll(&unit.key, &prev, &outcome, started, completed_at, unnamed);
+        let attempted_version = match &outcome {
+            FetchOutcome::Attempt(attempt) => attempt
+                .observed
+                .as_ref()
+                .and_then(|seen| seen.record_version),
+            _ => None,
+        };
         let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
         // For Copilot: the vault answered, so it may have asked GitHub.
         let vault_answered = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.source.as_deref() == Some("vault"));
@@ -584,8 +593,37 @@ impl Registry {
             next.next_due_at = due;
             next.rate_limited_until = Some(due);
         }
-        // Admission consumed the wishes it could satisfy. Preserve any made
-        // since then, but not at the expense of the provider's throttle.
+        // A read can renew its own token. A listing that changed during the
+        // flight only needs another poll if this attempt didn't read that version.
+        let served_version = vault.served_version.or_else(|| {
+            next.observation
+                .as_ref()
+                .and_then(|seen| seen.record_version)
+                .filter(|&version| attempted_version == Some(version))
+        });
+        if let Some(listed) = prev.last_accelerated_listed_version.filter(|&listed| {
+            unit.prev
+                .last_accelerated_listed_version
+                .is_none_or(|before| listed > before)
+                && served_version.is_none_or(|served| served < listed)
+        }) {
+            let ordinary_due = next.next_due_at;
+            next.wish_for_poll_at(completed_at.min(ordinary_due));
+            if prev.poll_wish_at.is_none()
+                && next.last_failure_class.is_some()
+                && next.next_due_at < ordinary_due
+            {
+                self.note_vault_backoff_cleared(
+                    &unit.key,
+                    served_version,
+                    listed,
+                    false,
+                    ordinary_due - next.next_due_at,
+                );
+            }
+        }
+        // Other wishes never fall away with a token renewal. None of the wishes
+        // can shorten the provider's throttle.
         if let Some(at) = prev.poll_wish_at {
             next.wish_for_poll_at(at.min(next.next_due_at));
         }

@@ -478,7 +478,6 @@ impl ProviderSlot {
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
             && self.poll_wish_at.is_none()
-            && !self.awaits_replaced_record()
             && self.reset_used_at.is_none()
             && self.full_reply != FullReply::WaitsForPoll
             && self
@@ -499,15 +498,11 @@ impl ProviderSlot {
     pub(crate) fn wish_for_poll_at(&mut self, at: Instant) {
         let at = self.poll_wish_at.map_or(at, |earlier| earlier.min(at));
         self.poll_wish_at = Some(at);
-        self.next_due_at = self.rate_limited_until.map_or(at, |until| at.max(until));
+        self.make_due_at(at);
     }
 
-    /// Whether the vault listed a newer record than the last one read. True until
-    /// a fetch reads that record, also when it isn't admitted at once.
-    fn awaits_replaced_record(&self) -> bool {
-        let read = self.observation.as_ref().and_then(|o| o.record_version);
-        self.last_accelerated_listed_version
-            .is_some_and(|listed| read.is_none_or(|read| listed > read))
+    pub(crate) fn make_due_at(&mut self, at: Instant) {
+        self.next_due_at = self.rate_limited_until.map_or(at, |until| at.max(until));
     }
 
     /// Resolved account label, if the credential source exposes one.
@@ -1323,17 +1318,9 @@ pub struct ReplacedRecordAcceleration {
 /// version that accelerated a fetch: the listing must not clear backoff again
 /// just because the accelerated fetch failed before observing the credential.
 ///
-/// A HEALTHY SLOT IS NOT IN BACKOFF, even though it is not due yet. Its next
-/// fetch sits up to one base interval ahead, and a routine vault refresh
-/// (a new `record_version` on a working credential) pulls it forward. Pulling
-/// it forward is right; calling the skipped interval "discarded backoff" is
-/// not, because the line exists to be the local record that a FAILURE was
-/// recovered from. So `in_backoff` -- the slot's last fetch failed -- gates the
-/// report, not the timing. Caught on a reporter's host within minutes of the
-/// line shipping (insula#20): every refresh of a healthy Claude credential
-/// printed "backoff cleared" with 0-60s "discarded", and the magnitude cannot
-/// tell the cases apart because a repair late in a real backoff also discards
-/// under 60s.
+/// A newer version can bring a healthy slot's ordinary poll forward, but a
+/// running poll might already have read it. Only a shortened failure backoff
+/// should be reported as discarded, not a skipped part of the ordinary interval.
 pub fn replaced_record_acceleration(
     replacement_basis: Option<u64>,
     row_version: u64,
@@ -1346,13 +1333,8 @@ pub fn replaced_record_acceleration(
     if row_state == "needs_reauth" {
         return None;
     }
-    // Only a HIGHER listed version is a replacement. The listing is re-read only
-    // when the vault reports a set change, not on every token refresh, while
-    // each fetch observes the record's current version. So after any refresh a
-    // fetch triggers, the listed row is older than what the slot observed.
-    // Treating that difference as "replaced" made the slot due on every turn:
-    // measured 2026-10-21, an Antigravity handle fetched about 14 times a minute,
-    // and a Claude account in 429 backoff had 891 s of that backoff discarded.
+    // The listing can lag behind what a fetch read. Only a higher listed
+    // version is a reason to consider moving the poll forward.
     let replacement_version = replacement_basis
         .filter(|&basis| row_version > basis)
         .map(|_| row_version);

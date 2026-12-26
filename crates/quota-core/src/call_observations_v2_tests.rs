@@ -492,7 +492,7 @@ async fn a_replaced_record_is_polled_although_replies_keep_arriving() {
     let now = scheduler_now();
     let mut slot = registry.store.lock().unwrap().get(&key).unwrap().clone();
     slot.last_accelerated_listed_version = Some(3);
-    slot.next_due_at = now;
+    slot.wish_for_poll_at(now);
     slot.last_call_observation_at = Some(now);
     assert_eq!(slot.poll_due_at("claude", now, false), now);
 }

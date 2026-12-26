@@ -37,6 +37,7 @@ mod ended_sign_ins;
 mod no_vault;
 mod percent_range;
 mod refused_deposits;
+mod renewing_vault;
 mod replaced_records;
 mod request_scheduling;
 mod two_sign_ins;

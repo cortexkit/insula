@@ -2081,8 +2081,7 @@ impl Registry {
             .flat_map(|listing| &listing.rows)
             .map(|row| (row.credential_id.as_str(), row))
             .collect();
-        let running = slept.then(|| self.running_keys());
-        {
+        self.with_running_keys(|running| {
             let mut store = self
                 .store
                 .lock()
@@ -2123,11 +2122,9 @@ impl Registry {
                 store.insert_known(provider, handles, turn_start);
             }
             store.note_refused_deposits(refused_deposits);
-            if let Some(running) = running {
+            if slept {
                 let due = turn_start + refresh::AFTER_SLEEP;
-                store.mark_healthy_due(turn_start, due, self.codex_resets_armed(), |key| {
-                    running.contains(key)
-                });
+                store.mark_healthy_due(turn_start, due, self.codex_resets_armed(), running);
             }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {
@@ -2163,39 +2160,31 @@ impl Registry {
                     ) else {
                         continue;
                     };
-                    // Logged only when a backoff was actually discarded -- the
-                    // slot's last fetch failed and it was not yet due -- so a
-                    // routine refresh of a healthy credential prints nothing. It
-                    // is this module's only record that a credential
-                    // failure was followed by an accelerated recovery: the degraded
-                    // window is usually shorter than a consumer's polling interval,
-                    // so nothing on the wire shows it either.
-                    if let Some(discarded) = acceleration.discarded_backoff {
-                        #[cfg(test)]
-                        self.backoffs_cleared
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!(
-                            "{LOG_TAG} {} vault record {}, backoff cleared: {credential_id} \
-                             record_version {observed_version:?} -> Some({}), discarded {:.1}s of backoff",
-                            key.provider,
-                            if acceleration.reactivated {
-                                "reactivated"
-                            } else {
-                                "replaced"
-                            },
-                            row.record_version,
-                            discarded.as_secs_f64(),
-                        );
-                    }
                     slot.last_accelerated_listed_version = acceleration
                         .replacement_version
                         .or(slot.last_accelerated_listed_version);
-                    slot.wish_for_poll_at(turn_start);
+                    if running(&key) && !acceleration.reactivated {
+                        // The running poll may have renewed and read this very
+                        // version. Compare versions before keeping a follow-up
+                        // wish or reporting a discarded backoff.
+                        slot.make_due_at(turn_start);
+                    } else {
+                        slot.wish_for_poll_at(turn_start);
+                        if let Some(discarded) = acceleration.discarded_backoff {
+                            self.note_vault_backoff_cleared(
+                                &key,
+                                observed_version,
+                                row.record_version,
+                                acceleration.reactivated,
+                                discarded,
+                            );
+                        }
+                    }
                     store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot);
                 }
             }
             store.mark_tick(turn_start);
-        }
+        });
         if check_inline {
             self.poll_replaced_credentials(turn_start).await;
         }
@@ -2217,6 +2206,31 @@ impl Registry {
             .latched_vault_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = latched_ids;
+    }
+
+    /// Report a failure backoff shortened by a vault change, not the ordinary
+    /// interval of a healthy credential.
+    fn note_vault_backoff_cleared(
+        &self,
+        key: &SlotKey,
+        observed_version: Option<u64>,
+        listed_version: u64,
+        reactivated: bool,
+        discarded: Duration,
+    ) {
+        let Some(credential_id) = key.handle.vault_credential_id() else {
+            return;
+        };
+        #[cfg(test)]
+        self.backoffs_cleared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "{LOG_TAG} {} vault record {}, backoff cleared: {credential_id} \
+             record_version {observed_version:?} -> Some({listed_version}), discarded {:.1}s of backoff",
+            key.provider,
+            if reactivated { "reactivated" } else { "replaced" },
+            discarded.as_secs_f64(),
+        );
     }
 
     /// The vault record behind `key` as the last good listing has it.
