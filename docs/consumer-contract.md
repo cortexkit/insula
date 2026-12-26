@@ -1198,10 +1198,18 @@ its scope alone does not tell you which models draw on it.
 Other registered providers publish no rate windows. Spend and credit pools are
 unchanged and do not carry `modelScope`.
 
-For `minimax`, the vault's `apikey:minimax-code` is the International Token
-Plan key and is sent only to that region. A listed `apikey:minimax-coding-plan`
-takes precedence, even if it is unreadable. The ordinary inference keys are not
-used to read the plan.
+For `minimax`, the vault's `apikey:minimax-code` and `apikey:minimax-code-cn`
+are the International and mainland Token Plan keys. Each is sent only to its
+own region. A listed `apikey:minimax-coding-plan` takes precedence over either,
+and the International key takes precedence over the mainland key, even if the
+preferred key is unreadable. The ordinary inference keys are not used to read
+the plan.
+
+The mainland plan reports the 5-hour and weekly windows in `primary` and
+`secondary`, respectively, with reset times taken from the reported Unix
+milliseconds. A window the plan does not have is absent; the other window stays
+in its usual slot. An exhausted window reports 100% used even when the response's
+percentage is lower. This lane does not publish a non-text window or wallet pools.
 
 **Proven by:** `scoped_weekly_limits_become_named_extra_windows`,
 `every_bucket_is_published_as_its_own_named_window`,

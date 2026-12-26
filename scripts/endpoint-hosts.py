@@ -111,7 +111,11 @@ EXPECTED: dict[str, dict[str, str]] = {
         "CHINA_TOKEN_PLAN_URL": "token-plan-cn.xiaomimimo.com",
         "SINGAPORE_TOKEN_PLAN_URL": "token-plan-sgp.xiaomimimo.com",
     },
-    "minimax": {"CHINA_API_BASE": "api.minimaxi.com", "GLOBAL_API_BASE": "api.minimax.io"},
+    "minimax": {
+        "CHINA_API_BASE": "api.minimaxi.com",
+        "GLOBAL_API_BASE": "api.minimax.io",
+        "MAINLAND_PLAN_BASE": "api.minimax.cn",
+    },
     "muse": {"KEY_URL": "api.meta.ai", "WEB_URL": "dev.meta.ai"},
     "neuralwatt": {"DEFAULT_BASE": "api.neuralwatt.com"},
     # Balance-only lane: this provider publishes no rate window, just a prepaid

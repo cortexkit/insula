@@ -10672,6 +10672,7 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:ollama-cloud",
         "apikey:minimax-coding-plan",
         "apikey:minimax-code",
+        "apikey:minimax-code-cn",
         "apikey:vercel",
         "apikey:vercel-ai-gateway",
         "apikey:vercel-budget",

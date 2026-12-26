@@ -90,10 +90,6 @@ const ENUMERATED_UNSUPPORTED: &[(&str, &str)] = &[
         "an inference key is not a Token Plan key",
     ),
     (
-        "apikey:minimax-code-cn",
-        "the catalogue and quota reader name different mainland hosts",
-    ),
-    (
         "apikey:zai-api",
         "a standard inference key is not a Coding Plan key",
     ),

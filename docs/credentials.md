@@ -74,7 +74,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `apikey:zai`, `apikey:zhipu-coding-plan` | `zai` (international and mainland Coding Plan keys respectively; `apikey:zai` takes precedence) |
 | `apikey:openrouter` | `openrouter` |
 | `apikey:openai-session` | `openai-platform` (Platform browser session key, never Codex) |
-| `apikey:minimax-coding-plan`, `apikey:minimax-code` | `minimax` (the older `apikey:minimax-coding-plan` takes precedence; `apikey:minimax-code` is for the International Token Plan only) |
+| `apikey:minimax-coding-plan`, `apikey:minimax-code`, `apikey:minimax-code-cn` | `minimax` (in that order of precedence; `apikey:minimax-code` is for the International Token Plan and `apikey:minimax-code-cn` is for the mainland plan) |
 | `apikey:muse` | `muse` |
 | `cookie:dev.meta.ai` | `muse` (idle-window enrichment only; `llama_dev_sess`) |
 | `apikey:vercel`, `apikey:vercel-ai-gateway` | `vercel` (the AI Gateway key; `apikey:vercel` takes precedence) |
