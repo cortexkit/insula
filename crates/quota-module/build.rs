@@ -48,6 +48,24 @@ use cortexkit_windows_program_info::{embed, module_name, Program};
 /// own sha, making the stamp itself the difference being measured.
 const STAMP_OVERRIDE: &str = "CK_QUOTA_BUILD_COMMIT_OVERRIDE";
 
+/// The files and folders that the program is made of, relative to this crate.
+///
+/// Cargo runs this script again only when something it names has changed. Without
+/// these, a build after an edit would keep the `clean` of the build before it and
+/// attest a commit that doesn't contain the edit. Files outside this list, such
+/// as docs and tests, don't change the program.
+const PROGRAM_SOURCES: &[&str] = &[
+    "build.rs",
+    "Cargo.toml",
+    "doctor-manifest.json",
+    "src",
+    "../quota-core/Cargo.toml",
+    "../quota-core/src",
+    "../../Cargo.toml",
+    // Also the source of the lock digest.
+    "../../Cargo.lock",
+];
+
 fn main() {
     // What Windows shows a person in Task Manager, in the firewall's question and in
     // the file's properties. Does nothing in a build for another system.
@@ -66,7 +84,9 @@ fn main() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
-    println!("cargo:rerun-if-changed=build.rs");
+    for path in PROGRAM_SOURCES {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rerun-if-env-changed={STAMP_OVERRIDE}");
 
     let commit = match std::env::var(STAMP_OVERRIDE) {
@@ -86,8 +106,6 @@ fn main() {
         "cargo:rustc-env=CK_QUOTA_BUILD_COMMIT={}",
         commit.as_deref().unwrap_or("unknown")
     );
-    // Re-run when the lockfile moves, or the stamped version outlives the bump.
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
 
     // Provenance stamps, kept SEPARATE from CK_QUOTA_BUILD_COMMIT above rather
     // than replacing it. The health stamp answers "is this build missing
@@ -372,6 +390,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// An edit to any crate of the workspace has to run this script again.
+    #[test]
+    fn every_crate_of_the_workspace_is_watched() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let watched: Vec<PathBuf> = PROGRAM_SOURCES
+            .iter()
+            .map(|path| {
+                // Cargo takes a missing path as always changed.
+                here.join(path)
+                    .canonicalize()
+                    .unwrap_or_else(|error| panic!("{path}: {error}"))
+            })
+            .collect();
+        let mut crates = 0;
+        for entry in std::fs::read_dir(here.join("..")).unwrap() {
+            let folder = entry.unwrap().path();
+            if !folder.join("Cargo.toml").exists() {
+                continue;
+            }
+            crates += 1;
+            for part in ["Cargo.toml", "src"] {
+                let part = folder.join(part).canonicalize().unwrap();
+                assert!(watched.contains(&part), "{} isn't watched", part.display());
+            }
+        }
+        assert!(crates >= 2, "the workspace's crates were not found");
     }
 
     #[test]
