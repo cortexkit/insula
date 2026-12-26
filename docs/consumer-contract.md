@@ -867,6 +867,10 @@ Notes on single rows:
   OAuth tokens itself. An entry with neither `account` nor `credentialRef` can
   also mean that several stored keys can't be told apart
   ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)).
+- `credential_unusable` also covers a working sign-in that somebody has to do
+  something for: a Muse Code account without a payment method, a Mistral key
+  without budget access, and a ChatGPT workspace that OpenAI has closed (HTTP 402
+  naming `deactivated_workspace`; any other 402 is `upstream_failed`).
 - `local_source_unavailable` exists so that `credential_absent` keeps one
   meaning. A provider that reads a running application would otherwise appear
   and disappear as someone opens and closes it, while `credential_absent` is a
@@ -1728,7 +1732,7 @@ is sent.
 
 MiMo moved its console from `platform.xiaomimimo.com` to `mimo.mi.com`, and old
 sessions don't work there. Any number of `cookie:xiaomimimo.com` deposits publish
-one `credential_unusable` row that asks for a new sign-in at `mimo.mi.com`.
+one `credential_unusable` row that asks for a session of `mimo.mi.com`.
 insula neither reads nor sends them, and ignores them completely once a
 `cookie:mimo.mi.com` deposit or a Token Plan key is listed.
 
@@ -1775,8 +1779,8 @@ read an environment key or browser session, or make a model request.
   `no_quota_reported`. If the JSON is unreadable, is not an object, or has a
   malformed non-null budget and no valid budget, it means `decode_failed`.
 - An HTTP 401 is `credential_rejected` and is reported to the vault with the
-  served record version. A 403 is `no_quota_reported` (the key may lack budget
-  access) and does not invalidate the key. Other non-200 statuses are
+  served record version. A 403 is `credential_unusable` (somebody has to give the
+  key budget access) and does not invalidate the key. Other non-200 statuses are
   `upstream_failed`. No refusal quotes the body or key.
 
 Unlike [CodexBar v0.87.0](https://github.com/steipete/CodexBar/blob/v0.87.0/TestsLinux/MistralBudgetAPITests.swift),
