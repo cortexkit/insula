@@ -25,14 +25,13 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-// Included by path rather than restated: this is a binary crate, so a test
-// cannot `use` its constants. A second copy would drift the moment this module
-// is renamed, leaving the suite exercising an id nothing uses -- which passes.
-#[path = "../../src/ids.rs"]
-mod ids;
+// The library's constants rather than a second copy, which would drift the
+// moment this module is renamed and leave the suite exercising an id nothing
+// uses -- which passes.
 #[allow(unused_imports)] // each consumer of this file uses a different subset
-pub use ids::CREDENTIALS_MODULE_ID as VAULT_MODULE_ID;
-pub use ids::DEFAULT_MODULE_ID as MODULE_ID;
+pub use quota_module::ids::{
+    CREDENTIALS_MODULE_ID as VAULT_MODULE_ID, DEFAULT_MODULE_ID as MODULE_ID,
+};
 /// How long a spawned module has to register before a test gives up.
 ///
 /// Generous because the first test to run pays for a cold `cargo` link of the

@@ -1,15 +1,12 @@
 //! Daemon module ids, in one place.
 //!
-//! This lives in its own file so the integration tests can include it by path
-//! rather than restating it. The module is a binary crate, so a test cannot
-//! `use` anything from it — and when the vault's id was written out twice, a
-//! rename left the client dialling the new name while the test stub still
-//! registered under the old one. Nothing failed to compile; the test simply
-//! stopped exercising the vault and reported that two accounts never arrived.
+//! The binary, the integration tests and the diagnostic examples all import
+//! these from the library. With the vault's id written out twice, a rename can
+//! leave the client dialling the new name while the test stub registers under
+//! the old one: nothing fails to compile, the test only stops exercising the
+//! vault.
 //!
-//! One definition means that divergence cannot recur.
-//!
-//! It also means the integration test can no longer tell whether this value is
+//! It also means the integration test cannot tell whether this value is
 //! *correct*, only that both sides agree: change the string here and the stub
 //! registers under the new name too, so the test passes. That check has to come
 //! from outside the process, against the real daemon — `cargo run -p

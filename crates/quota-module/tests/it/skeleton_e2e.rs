@@ -966,16 +966,9 @@ async fn scoped_inventory_routes_every_vault_backed_provider_family() {
         let response = usage_get(&mut consumer, route, corr).await;
         let entries = response["result"].as_array().cloned().unwrap_or_default();
         let provider_settled = |provider: &str| {
-            let has_declared_handle = stub_credentials.iter().any(|credential| match provider {
-                "claude" => credential.id.starts_with("oauth:anthropic"),
-                "kimi-for-coding" => credential.id == "apikey:kimi-for-coding",
-                "codex" => credential.id.starts_with("chatgpt:openai"),
-                _ => false,
-            });
-            !has_declared_handle
-                || response["completeProviders"]
-                    .as_array()
-                    .is_some_and(|providers| providers.iter().any(|name| name == provider))
+            response["completeProviders"]
+                .as_array()
+                .is_some_and(|providers| providers.iter().any(|name| name == provider))
                 || entries.iter().any(|entry| {
                     entry["provider"] == provider && entry["errorClass"] == "credential_absent"
                 })
