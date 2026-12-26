@@ -310,9 +310,9 @@ fn parse_console_go_status(text: &str, now_secs: i64) -> Option<Usage> {
         None,
         encoding,
     )?;
-    let secondary = match meters.get("week").and_then(Value::as_object) {
+    let secondary = match meters.get("week").filter(|week| !week.is_null()) {
         Some(week) => Some(console_meter_window(
-            week,
+            week.as_object()?,
             now_secs,
             WEEKLY_WINDOW_MINUTES,
             Some(cortexkit_provider_usage::window_kind::WEEKLY),
@@ -735,10 +735,10 @@ fn parse_api_usage(text: &str, now_secs: i64) -> Result<Usage, FetchError> {
         encoding,
     )
     .ok_or_else(missing)?;
-    let secondary = match usage.get("weekly").and_then(Value::as_object) {
+    let secondary = match usage.get("weekly").filter(|weekly| !weekly.is_null()) {
         Some(weekly) => Some(
             console_meter_window(
-                weekly,
+                weekly.as_object().ok_or_else(missing)?,
                 now_secs,
                 WEEKLY_WINDOW_MINUTES,
                 Some(cortexkit_provider_usage::window_kind::WEEKLY),
@@ -1963,13 +1963,38 @@ pub(crate) mod tests {
             assert_eq!(error.error_class(), "decode_failed", "{body}: {error}");
         }
         // A present-but-unreadable weekly window fails the whole payload, as
-        // upstream's `buildSnapshot` does.
-        let error = parse_api_usage(
-            r#"{"usage":{"rolling":{"percent":1},"weekly":{}}}"#,
-            UPSTREAM_NOW,
-        )
-        .expect_err("an unreadable weekly window");
-        assert_eq!(error.error_class(), "decode_failed");
+        // upstream's `buildSnapshot` does. What stands there instead of a meter
+        // makes no difference: the account has a weekly limit that wasn't read.
+        for weekly in ["{}", r#""unavailable""#, "[]", "false"] {
+            let error = parse_api_usage(
+                &format!(r#"{{"usage":{{"rolling":{{"percent":1}},"weekly":{weekly}}}}}"#),
+                UPSTREAM_NOW,
+            )
+            .expect_err(weekly);
+            assert_eq!(error.error_class(), "decode_failed", "{weekly}");
+            let console = format!(
+                r#"{{"access":{{"meters":{{"fiveHour":{{"percent":1}},"week":{weekly}}}}}}}"#
+            );
+            assert_eq!(
+                parse_console_go_status(&console, UPSTREAM_NOW),
+                None,
+                "{weekly}"
+            );
+        }
+        for (api, console) in [
+            (
+                r#"{"usage":{"rolling":{"percent":1}}}"#,
+                r#"{"access":{"meters":{"fiveHour":{"percent":1}}}}"#,
+            ),
+            (
+                r#"{"usage":{"rolling":{"percent":1},"weekly":null}}"#,
+                r#"{"access":{"meters":{"fiveHour":{"percent":1},"week":null}}}"#,
+            ),
+        ] {
+            assert_eq!(parse_api_usage(api, UPSTREAM_NOW).unwrap().secondary, None);
+            let console = parse_console_go_status(console, UPSTREAM_NOW).unwrap();
+            assert_eq!(console.secondary, None);
+        }
     }
 
     fn ids(handles: Vec<CredentialHandle>) -> Vec<String> {
