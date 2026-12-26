@@ -187,6 +187,12 @@ those results in completion order, fenced by the slot incarnation and attempt
 sequence. If a slot was made due again during a request, that wish survives the
 result, but it does not shorten a wait set by a 429.
 
+The saved-reset desk uses the same running slots. It can start a request even
+when all eight normal places are filled, but those requests count against
+subsequent normal admissions. The desk waits for an existing request before
+asking the same slot again. A decision's patience limits only its own wait;
+the result still reaches the store for the next decision.
+
 Broca and Claustrum forward credential-keyed model-response headers through
 `usage.observe`.
 The module remembers the daemon-attested `principal` on each `route.bind`, keyed

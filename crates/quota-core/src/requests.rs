@@ -1,7 +1,7 @@
 //! Admission, execution and publication of provider readings.
 
 use super::*;
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::FutureExt;
 use refresh::{next_slot_after_unverified_failure, AttemptSequence, Incarnation};
 use std::collections::VecDeque;
 use tokio::sync::Notify;
@@ -31,22 +31,36 @@ struct Shared {
 
 #[derive(Default)]
 struct RequestState {
-    running: HashMap<SlotKey, AttemptSequence>,
+    running: HashMap<SlotKey, (Incarnation, AttemptSequence)>,
     finished: VecDeque<Finished>,
     published: u64,
     last_admitted_provider: Option<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Flight {
-    key: SlotKey,
+    pub(super) key: SlotKey,
+    incarnation: Incarnation,
     sequence: AttemptSequence,
 }
 
 impl Flight {
     fn is_running(&self, state: &RequestState) -> bool {
-        state.running.get(&self.key) == Some(&self.sequence)
+        state.running.get(&self.key) == Some(&(self.incarnation, self.sequence))
     }
+
+    pub(super) fn matches(&self, incarnation: Incarnation, sequence: AttemptSequence) -> bool {
+        self.incarnation == incarnation && self.sequence == sequence
+    }
+
+    pub(super) fn belongs_to(&self, slot: &ProviderSlot) -> bool {
+        self.incarnation == slot.incarnation
+    }
+}
+
+pub(super) struct DeskFlight {
+    pub(super) flight: Flight,
+    pub(super) started_here: bool,
 }
 
 struct Finished {
@@ -73,11 +87,11 @@ pub(super) struct DueCandidate {
     incarnation: Incarnation,
 }
 
-pub(super) struct DueUnit {
-    pub(super) provider_index: usize,
-    pub(super) key: SlotKey,
-    pub(super) prev: ProviderSlot,
-    pub(super) attempt_sequence: AttemptSequence,
+struct DueUnit {
+    provider_index: usize,
+    key: SlotKey,
+    prev: ProviderSlot,
+    attempt_sequence: AttemptSequence,
 }
 
 pub(super) fn select_due_round_robin(
@@ -219,9 +233,12 @@ impl Registry {
     ) -> Flight {
         let flight = Flight {
             key: unit.key.clone(),
+            incarnation: unit.prev.incarnation,
             sequence: unit.attempt_sequence,
         };
-        state.running.insert(flight.key.clone(), flight.sequence);
+        state
+            .running
+            .insert(flight.key.clone(), (flight.incarnation, flight.sequence));
         let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
         let listed_version = self.listed_row(&unit.key).map(|row| row.record_version);
         let shared = Arc::clone(&self.requests.shared);
@@ -277,6 +294,73 @@ impl Registry {
                 ))
             })
             .collect()
+    }
+
+    /// Judge freshness, join or start while publication and admission are
+    /// excluded. A new request cannot slip between deciding and reserving.
+    pub(super) fn desk_request_round(
+        &self,
+        provider_index: usize,
+        mut wants_poll: impl FnMut(&SlotKey, &ProviderSlot, Option<&Flight>, bool) -> bool,
+    ) -> (Vec<DeskFlight>, tokio::sync::futures::Notified<'_>) {
+        let shared = &self.requests.shared;
+        let finished = shared.finished.notified();
+        let mut state = lock(&shared.state);
+        self.publish_finished(&mut state);
+        let latched = lock(&self.latched_vault_ids);
+        let mut store = lock(&self.store);
+        let cancel = &self.requests.shutdown;
+        let provider = &self.providers[provider_index].name;
+        let mut waiting = Vec::new();
+        for (key, slot) in store
+            .snapshot()
+            .into_iter()
+            .filter(|(key, _)| &key.provider == provider)
+        {
+            let running = state
+                .running
+                .get(&key)
+                .map(|&(incarnation, sequence)| Flight {
+                    key: key.clone(),
+                    incarnation,
+                    sequence,
+                });
+            let blocked = cancel.is_cancelled()
+                || key
+                    .handle
+                    .vault_credential_id()
+                    .is_some_and(|id| latched.contains(id))
+                || slot
+                    .rate_limited_until
+                    .is_some_and(|until| until > scheduler_now());
+            if !wants_poll(&key, &slot, running.as_ref(), blocked) || blocked {
+                continue;
+            }
+            if let Some(flight) = running {
+                waiting.push(DeskFlight {
+                    flight,
+                    started_here: false,
+                });
+            } else if let Some((prev, attempt_sequence)) = store.admit(&key, slot.incarnation) {
+                store.record_fetch_attempt(provider);
+                let flight = self.spawn_request(
+                    &mut state,
+                    DueUnit {
+                        provider_index,
+                        key,
+                        prev,
+                        attempt_sequence,
+                    },
+                    cancel,
+                    refresh::FETCH_DEADLINE,
+                );
+                waiting.push(DeskFlight {
+                    flight,
+                    started_here: true,
+                });
+            }
+        }
+        (waiting, finished)
     }
 
     fn publish_finished(&self, state: &mut RequestState) {
@@ -365,32 +449,6 @@ fn can_admit(key: &SlotKey, state: &RequestState, latched: &HashSet<String>) -> 
 }
 
 impl Registry {
-    /// Fetch readings for the saved-reset decision with a separate wait budget.
-    pub(super) async fn run_fetches(
-        &self,
-        due: Vec<DueUnit>,
-        at_once: usize,
-        cancel: &CancellationToken,
-        deadline: Duration,
-    ) {
-        let fetches = stream::iter(due.into_iter().map(|unit| {
-            let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
-            let listed_version = self.listed_row(&unit.key).map(|row| row.record_version);
-            tokio::spawn(fetch(
-                provider,
-                unit,
-                listed_version,
-                deadline,
-                cancel.clone(),
-                self.requests.shutdown.clone(),
-            ))
-        }));
-        let mut fetches = fetches.buffer_unordered(at_once);
-        while let Some(Ok(finished)) = fetches.next().await {
-            self.publish_fetch(finished);
-        }
-    }
-
     fn publish_fetch(&self, finished: Finished) -> bool {
         let Finished {
             unit,
@@ -440,7 +498,7 @@ impl Registry {
             same_sign_in: self.same_sign_in_as_read(&unit.key, &prev, vault.served_version),
         };
         self.saved_resets
-            .note_poll(&unit.key, &prev, &outcome, started, unnamed);
+            .note_poll(&unit.key, &prev, &outcome, started, completed_at, unnamed);
         let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
         // For Copilot: the vault answered, so it may have asked GitHub.
         let vault_answered = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.source.as_deref() == Some("vault"));

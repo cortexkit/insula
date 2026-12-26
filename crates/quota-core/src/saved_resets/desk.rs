@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch, Notify};
+#[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
 use super::decide::{self, Bounds, Choice, Lane, LaneState, Provider, Terms};
@@ -22,8 +23,8 @@ use super::{
 use crate::codex_resets::{ResetCoordinator, Unfinished, SPEND_BOUND_SECS};
 use crate::moment::Moment;
 use crate::provider::CredentialHandle;
-use crate::refresh::{self, Incarnation, ProviderSlot};
-use crate::requests::{DueUnit, FetchOutcome};
+use crate::refresh::{self, AttemptSequence, Incarnation, ProviderSlot};
+use crate::requests::{DeskFlight, FetchOutcome};
 use crate::store::SlotKey;
 use crate::{scheduler_now, Registry, LOG_TAG};
 
@@ -56,8 +57,10 @@ const FIRST_REPEAT_SECS: i64 = 60;
 #[derive(Clone)]
 struct OwnPoll {
     incarnation: Incarnation,
+    sequence: AttemptSequence,
     /// When it started: the answer is at most this old.
     at: Moment,
+    completed_at: Instant,
     account_id: Option<String>,
     person_id: Option<String>,
     record_version: Option<u64>,
@@ -71,6 +74,29 @@ enum PollResult {
     /// There is no sign-in here at all, so no account either.
     NoAccount,
     Failed,
+}
+
+type Polls = HashMap<SlotKey, OwnPoll>;
+
+enum PollAge<'a> {
+    Recent(Duration),
+    AfterUse {
+        at: Instant,
+        before: &'a HashMap<SlotKey, (Incarnation, AttemptSequence)>,
+    },
+}
+
+impl PollAge<'_> {
+    fn accepts(&self, key: &SlotKey, poll: &OwnPoll, now: Moment) -> bool {
+        match self {
+            Self::Recent(max_age) => {
+                !max_age.is_zero() && poll.at.age(now).is_some_and(|age| age <= *max_age)
+            }
+            Self::AfterUse { at, before } => {
+                poll.at.steady >= *at && before.get(key) != Some(&(poll.incarnation, poll.sequence))
+            }
+        }
+    }
 }
 
 /// What is known about the vault record of a poll whose own result doesn't name
@@ -162,6 +188,7 @@ impl Desk {
         prev: &ProviderSlot,
         outcome: &FetchOutcome,
         at: Moment,
+        completed_at: Instant,
         unnamed: Unnamed,
     ) {
         if !PROVIDERS.contains(&key.provider.as_str()) {
@@ -199,7 +226,9 @@ impl Desk {
             observed.map_or((None, None), |seen| (seen.account_id, seen.person_id));
         let poll = OwnPoll {
             incarnation: prev.incarnation,
+            sequence: prev.attempt_sequence,
             at,
+            completed_at,
             account_id,
             person_id,
             record_version,
@@ -615,9 +644,18 @@ impl Registry {
     ) -> Option<(Vec<Seat>, Option<u64>)> {
         loop {
             let inventory = self.work_inventory()?;
-            let patience = POLL_PATIENCE
-                .checked_sub(scheduler_now().saturating_duration_since(started.steady))?;
-            self.poll(provider, FRESH_FOR, patience, |_| true, Some(&inventory))
+            let until = started.steady + POLL_PATIENCE;
+            if scheduler_now() > until {
+                return None;
+            }
+            let polls = self
+                .poll(
+                    provider,
+                    PollAge::Recent(FRESH_FOR),
+                    until,
+                    |_| true,
+                    Some(&inventory),
+                )
                 .await;
             if inventory.generation.is_none_or(|generation| {
                 self.vault_handle_loader
@@ -625,7 +663,8 @@ impl Registry {
                     .and_then(|loader| loader.current_listing_generation())
                     == Some(generation)
             }) {
-                let seats = self.seats_for_inventory(provider, listed, Some(&inventory));
+                let seats =
+                    self.seats_for_inventory(provider, listed, Some(&inventory), Some(&polls));
                 return Some((seats, inventory.generation));
             }
         }
@@ -701,15 +740,32 @@ impl Registry {
             .filter(|seat| seat.key.as_deref() == Some(key.as_str()))
             .filter_map(|seat| seat.account_id.as_deref())
             .collect();
-        {
+        let (at, before) = {
             let mut store = lock(&self.store);
+            let at = scheduler_now();
+            let before = store
+                .snapshot()
+                .into_iter()
+                .filter(|(key, _)| key.provider == provider)
+                .map(|(key, slot)| (key, (slot.incarnation, slot.attempt_sequence)))
+                .collect();
             for account in &accounts {
-                store.mark_account_due(provider, account, scheduler_now());
+                store.mark_account_due(provider, account, at);
             }
-        }
-        self.poll_older_than(provider, Duration::ZERO, refresh::FETCH_DEADLINE, |slot| {
-            slot.account_id().is_some_and(|id| accounts.contains(id))
-        })
+            (at, before)
+        };
+        // An older request can take up to one deadline to leave the slot. The
+        // follow-up then gets its full fetch deadline; nobody awaits the reply here.
+        self.poll(
+            provider,
+            PollAge::AfterUse {
+                at,
+                before: &before,
+            },
+            at + refresh::FETCH_DEADLINE * 2,
+            |slot| slot.account_id().is_some_and(|id| accounts.contains(id)),
+            None,
+        )
         .await;
         self.saved_resets.want_turn();
     }
@@ -718,6 +774,7 @@ impl Registry {
     /// at once, and wait `patience` at most. What isn't there by then stays
     /// unread. A sign-in that has to be renewed is left out, and so is one that
     /// a 429 told to wait.
+    #[cfg(test)]
     async fn poll_older_than(
         &self,
         provider: &str,
@@ -725,77 +782,107 @@ impl Registry {
         patience: Duration,
         wanted: impl Fn(&ProviderSlot) -> bool,
     ) {
-        self.poll(provider, max_age, patience, wanted, None).await;
+        self.poll(
+            provider,
+            PollAge::Recent(max_age),
+            scheduler_now() + patience,
+            wanted,
+            None,
+        )
+        .await;
     }
 
     async fn poll(
         &self,
         provider: &str,
-        max_age: Duration,
-        patience: Duration,
+        age: PollAge<'_>,
+        until: Instant,
         wanted: impl Fn(&ProviderSlot) -> bool,
         inventory: Option<&WorkInventory>,
-    ) {
+    ) -> Polls {
         let Some(provider_index) = self.providers.iter().position(|p| p.name == provider) else {
-            return;
+            return Polls::new();
         };
-        let now = Moment::now();
-        let polls = lock(&self.saved_resets.polls).clone();
-        let latched = lock(&self.latched_vault_ids).clone();
-        let due: Vec<DueUnit> = {
-            let mut store = lock(&self.store);
-            let slots = store.snapshot();
-            slots
-                .into_iter()
-                .filter(|(key, slot)| {
-                    let recent = polls.get(key).is_some_and(|poll| {
-                        poll.incarnation == slot.incarnation
-                            && inventory.is_none_or(|inventory| inventory.accepts(key, poll))
-                            && poll.at.age(now).is_some_and(|age| age <= max_age)
-                            && !max_age.is_zero()
+        let shutdown = self.request_shutdown_token();
+        let mut tracked = HashMap::<SlotKey, DeskFlight>::new();
+        let mut decided = HashMap::<SlotKey, (Incarnation, Option<OwnPoll>)>::new();
+        loop {
+            if shutdown.is_cancelled() {
+                return Polls::new();
+            }
+            let now = Moment::now();
+            let expired = now.steady >= until;
+            let (waiting, change) =
+                self.desk_request_round(provider_index, |key, slot, running, blocked| {
+                    if decided
+                        .get(key)
+                        .is_some_and(|(incarnation, _)| *incarnation == slot.incarnation)
+                    {
+                        return false;
+                    }
+                    let mut done = |poll| {
+                        decided.insert(key.clone(), (slot.incarnation, poll));
+                        false
+                    };
+                    let polls = lock(&self.saved_resets.polls);
+                    let last = polls.get(key).filter(|poll| {
+                        poll.incarnation == slot.incarnation && poll.completed_at <= until
                     });
-                    let needs_sign_in = key
-                        .handle
-                        .vault_credential_id()
-                        .is_some_and(|id| latched.contains(id));
-                    let told_to_wait = slot
-                        .rate_limited_until
-                        .is_some_and(|until| until > now.steady);
-                    key.provider == provider
-                        && !recent
-                        && !needs_sign_in
-                        && !told_to_wait
-                        && wanted(slot)
-                })
-                .filter_map(|(key, slot)| {
-                    let (prev, attempt_sequence) = store.admit(&key, slot.incarnation)?;
-                    store.record_fetch_attempt(provider);
-                    Some(DueUnit {
-                        provider_index,
-                        key,
-                        prev,
-                        attempt_sequence,
-                    })
-                })
-                .collect()
-        };
-        if due.is_empty() {
-            return;
-        }
-        let stop = CancellationToken::new();
-        let all = due.len();
-        let fetches = self.run_fetches(due, all, &stop, refresh::FETCH_DEADLINE);
-        tokio::pin!(fetches);
-        if tokio::time::timeout(patience, &mut fetches).await.is_err() {
-            stop.cancel();
-            fetches.await;
+                    let acceptable =
+                        |poll: &&OwnPoll| inventory.is_none_or(|set| set.accepts(key, poll));
+                    let held = last.filter(acceptable);
+                    if let Some(request) = tracked.get(key) {
+                        if running == Some(&request.flight) {
+                            return if expired || blocked { done(None) } else { true };
+                        }
+                        let result = last
+                            .filter(|poll| request.flight.matches(poll.incarnation, poll.sequence));
+                        if request.started_here
+                            || (matches!(age, PollAge::Recent(_))
+                                && request.flight.belongs_to(slot)
+                                && result
+                                    .is_none_or(|poll| !matches!(poll.result, PollResult::Read(_))))
+                        {
+                            // A joined failure is evidence that the account could
+                            // not be read, not a reason to fetch it a second time.
+                            return done(result.filter(acceptable).cloned());
+                        }
+                    }
+                    if held.is_some_and(|poll| age.accepts(key, poll, now))
+                        || !wanted(slot)
+                        || blocked
+                    {
+                        return done(held.cloned());
+                    }
+                    if expired {
+                        return done(None);
+                    }
+                    true
+                });
+            if waiting.is_empty() {
+                return decided
+                    .into_iter()
+                    .filter_map(|(key, (_, poll))| Some((key, poll?)))
+                    .collect();
+            }
+            for request in waiting {
+                let key = request.flight.key.clone();
+                if !tracked.get(&key).is_some_and(|old| old.started_here) {
+                    tracked.insert(key, request);
+                }
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return Polls::new(),
+                _ = change => {},
+                _ = tokio::time::sleep_until(until.into()) => {},
+            }
         }
     }
 
     /// Every sign-in of `provider` that insula knows. `listed` are the vault ids
     /// that the waiting work may use; without it, all of them.
     fn seats(&self, provider: &str, listed: Option<&BTreeSet<String>>) -> Vec<Seat> {
-        self.seats_for_inventory(provider, listed, None)
+        self.seats_for_inventory(provider, listed, None, None)
     }
 
     fn seats_for_inventory(
@@ -803,6 +890,7 @@ impl Registry {
         provider: &str,
         listed: Option<&BTreeSet<String>>,
         inventory: Option<&WorkInventory>,
+        accepted: Option<&Polls>,
     ) -> Vec<Seat> {
         let (slots, enumerated) = {
             let store = lock(&self.store);
@@ -824,6 +912,14 @@ impl Registry {
                     .get(&key)
                     .filter(|poll| poll.incarnation == slot.incarnation)
                     .filter(|poll| inventory.is_none_or(|inventory| inventory.accepts(&key, poll)))
+                    // A late or superseding poll belongs to the next decision.
+                    .filter(|poll| {
+                        accepted.is_none_or(|accepted| {
+                            accepted
+                                .get(&key)
+                                .is_some_and(|read| read.sequence == poll.sequence)
+                        })
+                    })
                     .cloned();
                 if matches!(
                     poll.as_ref().map(|p| &p.result),
