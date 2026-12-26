@@ -261,6 +261,34 @@ pub enum SlotStatus {
     Degraded,
 }
 
+/// What became of a reply that said 100 for a window that Claude's last poll had
+/// below it. Replies state whole percents, and 100 can stand for 99.1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FullReply {
+    #[default]
+    Unseen,
+    /// Replies don't put the next poll off, so that it comes at the ordinary pace.
+    WaitsForPoll,
+    /// One poll was made for it. There's no second one in the same period: Claude
+    /// answers polls that come too often with a pause.
+    Checked,
+}
+
+impl FullReply {
+    /// After a poll that worked. A figure that went down starts a new period.
+    fn after_poll(self, before: [Option<f64>; 2], polled: [Option<f64>; 2]) -> Self {
+        let went_down = before
+            .into_iter()
+            .zip(polled)
+            .any(|pair| matches!(pair, (Some(before), Some(polled)) if polled < before));
+        match self {
+            _ if went_down => Self::Unseen,
+            Self::WaitsForPoll => Self::Checked,
+            state => state,
+        }
+    }
+}
+
 /// State for one active `(provider, handle)` fetch unit.
 #[derive(Debug, Clone)]
 pub struct ProviderSlot {
@@ -328,6 +356,8 @@ pub struct ProviderSlot {
     /// later is taken in. Until then replies don't put the poll off: one names
     /// its own windows only, not the restored one or the resets that are left.
     pub(crate) reset_used_at: Option<Instant>,
+    /// Whether a reply's full window still has to be checked by a poll.
+    pub(crate) full_reply: FullReply,
     pub status: SlotStatus,
     /// Why the most recent attempt failed, as a stable class name.
     ///
@@ -414,6 +444,7 @@ impl ProviderSlot {
             last_call_observation_at: None,
             window_replied_at: [None; 2],
             reset_used_at: None,
+            full_reply: FullReply::Unseen,
             status: SlotStatus::Pending,
             next_due_at: now,
             rate_limited_until: None,
@@ -471,7 +502,8 @@ impl ProviderSlot {
     ///
     /// A replaced record is read when it's due, however many replies arrive:
     /// they can still come from the credential that it replaced. So is an
-    /// account whose saved reset was used, see `reset_used_at`.
+    /// account whose saved reset was used, see `reset_used_at`, and one that only
+    /// a reply calls full, see [`FullReply`].
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
@@ -484,6 +516,7 @@ impl ProviderSlot {
             && self.last_failure_class.is_none()
             && !self.awaits_replaced_record()
             && self.reset_used_at.is_none()
+            && self.full_reply != FullReply::WaitsForPoll
             && self
                 .last_call_observation_at
                 .is_some_and(|at| now.saturating_duration_since(at) < CALL_OBSERVED_INTERVAL)
@@ -905,6 +938,7 @@ fn next_slot_after_attempt_inner(
             last_call_observation_at: prev.last_call_observation_at,
             window_replied_at: [None; 2],
             reset_used_at: prev.reset_used_at,
+            full_reply: FullReply::Unseen,
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -1004,6 +1038,9 @@ fn next_slot_after_attempt_inner(
                 last_success_at: Some(completed),
                 last_attempt_at: Some(attempt_start),
                 last_poll_completed_at: Some(completed),
+                full_reply: prev
+                    .full_reply
+                    .after_poll(prev.poll_window_used_percent, poll_window_used_percent),
                 poll_window_used_percent,
                 window_replied_at,
                 next_due_at: completed + poll_interval(provider_name),
@@ -1034,6 +1071,9 @@ fn next_slot_after_attempt_inner(
             last_attempt_at: Some(attempt_start),
             last_poll_completed_at: Some(completed),
             last_call_observation_at: prev.last_call_observation_at,
+            full_reply: prev
+                .full_reply
+                .after_poll(prev.poll_window_used_percent, prev.poll_window_used_percent),
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: 0,
@@ -1071,6 +1111,10 @@ fn next_slot_after_attempt_inner(
         };
     }
 
+    let polled = attempt.usage.as_ref().map_or([None; 2], |usage| {
+        [usage.primary.as_ref(), usage.secondary.as_ref()]
+            .map(|window| window.map(|window| window.used_percent))
+    });
     match attempt.usage {
         Ok(usage) => ProviderSlot {
             // A success ends the run, so the next failure starts a new one.
@@ -1081,8 +1125,7 @@ fn next_slot_after_attempt_inner(
             error_class: None,
             last_failure_message: None,
             reported_failure: None,
-            poll_window_used_percent: [usage.primary.as_ref(), usage.secondary.as_ref()]
-                .map(|window| window.map(|window| window.used_percent)),
+            poll_window_used_percent: polled,
             entry: Some(healthy_entry(
                 provider_name,
                 observation.as_ref(),
@@ -1112,6 +1155,12 @@ fn next_slot_after_attempt_inner(
             },
             window_replied_at: [None; 2],
             reset_used_at: prev.reset_used_at,
+            full_reply: if account_changed {
+                FullReply::Unseen
+            } else {
+                prev.full_reply
+                    .after_poll(prev.poll_window_used_percent, polled)
+            },
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -1266,6 +1315,11 @@ fn next_slot_after_attempt_inner(
                     prev.last_call_observation_at
                 },
                 reset_used_at: prev.reset_used_at,
+                full_reply: if account_changed {
+                    FullReply::Unseen
+                } else {
+                    prev.full_reply
+                },
                 status,
                 next_due_at,
                 rate_limited_until: attempt.rate_limited.map(|_| next_due_at),

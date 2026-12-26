@@ -580,7 +580,9 @@ readings keep arriving, a healthy poll waits until one normal poll interval afte
 the newest one, and never past 15 minutes after the last poll. So an entry stays
 within about one interval old whether it was last refreshed by a report or a poll,
 and call silence restores normal cadence within one interval; endpoint
-failure/429 backoff is never shortened. **Codex exception:** live `codex.auto_use_resets` being armed keeps the
+failure/429 backoff is never shortened. A Claude reply that says 100% for a window
+that the last poll had below it doesn't hold the next poll, once per period: replies
+state whole percents, and 100 can stand for 99.1. **Codex exception:** live `codex.auto_use_resets` being armed keeps the
 normal Codex poll cadence, so every sibling is read within 600 seconds. Config
 reloads change this decision without a restart.
 
