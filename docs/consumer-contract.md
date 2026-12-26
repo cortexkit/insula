@@ -1472,6 +1472,13 @@ in exactly two cases:
 - **a credit is about to expire**, within the configured window, whether or not
   the account is at its wall, because an expired credit is lost either way.
 
+A request whose answer never came is sent again under its own id. While its credit
+is still listed, or if the request named none, that happens only when a new use would
+be allowed now (the account is at its wall, or the credit is about to expire) and at
+least ten minutes after every other request: if the first one never arrived, the
+repeat is what uses the credit. Once the credit is gone from the list, the repeat is
+harmless and needs neither.
+
 With [`codex.redeem_on_account_wall_min_reset_secs`](installing.md#configuration)
 above zero, the wall trigger can also apply despite a sibling with room or an
 unknown reading. The walled account must report a saved reset, and the latest
@@ -1559,6 +1566,7 @@ is always what Claude reported.
 `account_wall_policy_live_reload_posts_once_with_a_roomy_sibling`,
 `the_expiry_trigger_still_spends_on_an_account_not_at_its_wall`,
 `redemption_journal_reuses_pending_id_after_restart`,
+`a_repeat_that_could_use_a_credit_needs_what_a_new_use_needs`,
 `an_expiring_weekly_grant_is_used_once_under_its_deterministic_id`,
 `of_two_qualifying_grants_the_one_named_next_is_used_first`,
 `nothing_is_sent_while_the_grant_named_next_does_not_qualify`,
@@ -2954,9 +2962,10 @@ Neither credential names an account, so a key replaces the cookie instead of
 adding a second row, and `account` is always absent. There is no fallback: a
 refused or unusable key, or a deposit the vault cannot serve, is published as
 that failure and the billing page is not read. Several `apikey:sakana` deposits
-on one host are refused together: no row is published, vault health names the
-family, and neither environment credential is used. An unfinished vault
-enumeration is not credential absence.
+on one host are refused together: none is read, one `credential_unusable` entry
+says so ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)),
+vault health names the family, and neither environment credential is used. An
+unfinished vault enumeration is not credential absence.
 
 **Key lane.**
 
@@ -3054,7 +3063,9 @@ of that entry's OAuth bearer; the deposit's id suffix selects a candidate but
 proves nothing. They are fetched in the background at most hourly per account,
 so a cold poll may lack them; a failed fetch leaves them absent or keeps the
 last good answer for the same credential, and never changes windows or
-`errorClass`. A changed or unverifiable owner withholds them. This path is
+`errorClass`. A changed or unverifiable owner withholds them. When an account has
+several sign-ins and the one whose reading is published has no dates, the entry
+carries those of another one, both from the same sign-in. This path is
 fixture-verified only.
 
 **`savedResets`** carries `availableCount` (credits held), `soonestExpiresAt`
@@ -3249,14 +3260,14 @@ be named in `completeProviders`.
 **Several stored keys that can't be told apart are not an empty vault.** Most API
 keys and web sessions don't say whose they are, so with two of one family insula
 reads neither, and no local or environment key steps in. While that lasts, the
-provider is not named in `completeProviders`, health counts it as `degraded`, and
-one entry says why: `credential_unusable`, no `account`, no `credentialRef`, and
-an `error` that asks to keep one of them. **Retain, do not prune** here too.
-Readings of a provider's other families stay beside it. A reading without an
-`account` takes the entry's place, because a provider has at most one unlabelled
-entry. As soon as one key is left, it is read at once. A provider is only affected
-where the refused family would be read: two `cookie:opencode.ai` sessions stop
-`opencode`, but not an `opencodego` that has a key.
+provider is not named in `completeProviders`, and one entry says why:
+`credential_unusable`, no `account`, no `credentialRef`, and an `error` that asks to
+keep one of them. Health counts it as `degraded`, unless a reading of another of its
+families serves beside that entry. **Retain, do not prune** here too. A reading
+without an `account` takes the entry's place, because a provider has at most one
+unlabelled entry. As soon as one key is left, it is read at once. A provider is only
+affected where the refused family would be read: two `cookie:opencode.ai` sessions
+stop `opencode`, but not an `opencodego` that has a key.
 
 **Proven by:** `an_error_before_any_install_preserves_an_existing_vault_slot`,
 `known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`,
@@ -3430,6 +3441,7 @@ These do not count as drops:
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
 - a decrease under one percentage point;
+- less use beyond a limit, where both readings are published as 100;
 - a reading whose `fetchedAt` is earlier than the previous one.
 
 **`observedContinuously: false`** means the readings either side were taken
@@ -3916,7 +3928,9 @@ and the weekly figure stays unchanged until its reset passes (then 0% without
 a known next reset). This memory is per process, not durable. It counts only
 while polls follow each other: an idle answer says that the 5-hour window is idle
 now, not that nothing was used since. After more than 10 minutes without an
-answered poll, for example a sleep, the reading is no longer remembered.
+answered poll, for example a sleep, the reading is no longer remembered. If the
+next answer is idle and no web session supplies the quota, the figures from before
+are withheld, as right after a start.
 
 Without a remembered reading, a deposited dev.meta.ai session can supply the
 quota of the team that holds the login's subscription. With no team configured,
@@ -3932,8 +3946,8 @@ schedule as `codex.auto_use_resets`, and then only that team is read. A web
 reading that serves is remembered like a full one, so later idle answers cost
 no further requests. It is remembered for that choice of team: when
 `muse.team_id` or the login's plan changes, the next idle answer reads the web
-again. If the newly chosen team can't be verified, the figures of the team before
-are withheld too.
+again. An answer that names no plan is no change. If the newly chosen team can't be
+verified, the figures of the team before are withheld too.
 
 The web lane follows CodexBar v0.79.0:
 
@@ -3978,7 +3992,8 @@ rows of their own.
 `team_selection_reloads_on_the_existing_provider`,
 `another_team_is_read_anew_and_only_once`,
 `an_unverified_team_shows_no_figures_of_the_team_before`,
-`a_pause_between_polls_ends_the_remembered_week` (`muse/web_tests.rs`).
+`a_pause_between_polls_ends_the_remembered_week`,
+`after_a_pause_the_figures_from_before_are_withheld` (`muse/web_tests.rs`).
 
 **Anthropic five-hour windows reset at a boundary; they do not slide.** Polling
 one account repeatedly within an active window shows its `resetsAt` constant

@@ -457,6 +457,40 @@ fn serving_order(
         .then_with(|| stable_handle_key(left_key).cmp(&stable_handle_key(right_key)))
 }
 
+/// A sign-in and what is held for it.
+type Lane<'a> = (&'a SlotKey, &'a ProviderSlot);
+
+/// Give a published entry without billing dates those of another of `lanes`, the
+/// sign-ins of the same confirmed account. They are verified for one sign-in, and
+/// the row follows the newest reading, so they would come and go with the polls.
+///
+/// Both come from one sign-in: an end that is stated rules out a renewal, so one
+/// date from each could contradict the other.
+fn fill_subscription_dates(entry: &mut ProviderUsage, lanes: &[Lane<'_>]) {
+    let dates = |info: &model::AccountInfo| {
+        let dates = (
+            info.subscription_renews_at.clone(),
+            info.subscription_ends_at.clone(),
+        );
+        (dates != (None, None)).then_some(dates)
+    };
+    if entry.account_info.as_ref().and_then(dates).is_some() {
+        return;
+    }
+    let lent = lanes
+        .iter()
+        .filter_map(|lane| {
+            let info = lane.1.entry.as_ref()?.account_info.as_ref()?;
+            Some((lane, dates(info)?))
+        })
+        .min_by(|(left, _), (right, _)| serving_order(**left, **right));
+    if let Some((_, (renews, ends))) = lent {
+        let info = entry.account_info.get_or_insert_default();
+        info.subscription_renews_at = renews;
+        info.subscription_ends_at = ends;
+    }
+}
+
 /// Map a CodexBar provider name to its canonical models.dev slug, when one
 /// exists. Returns `None` for providers with no exact models.dev counterpart —
 /// including `kimi`, whose www.kimi.com consumer subscription is distinct from
@@ -1521,7 +1555,7 @@ impl Registry {
             // sign-ins of the same seat (a copy and its original) are.
             let mut candidates: HashMap<(String, Option<String>), (&SlotKey, &ProviderSlot)> =
                 HashMap::new();
-            let mut contenders: HashMap<(String, Option<String>), usize> = HashMap::new();
+            let mut contenders: HashMap<(String, Option<String>), Vec<Lane<'_>>> = HashMap::new();
             // A slot that is skipped is an
             // account this response does not mention, and a consumer cannot tell
             // that from the account having been removed -- so any skip forfeits
@@ -1631,7 +1665,10 @@ impl Registry {
                     self.codex_seat_person(key, account_id)
                 };
                 let seat = (account_id.to_string(), person);
-                *contenders.entry(seat.clone()).or_insert(0) += 1;
+                contenders
+                    .entry(seat.clone())
+                    .or_default()
+                    .push((key, slot));
                 if candidates
                     .get(&seat)
                     .is_none_or(|current| serving_order((key, slot), *current).is_lt())
@@ -1651,7 +1688,7 @@ impl Registry {
             // backwards, or a drop flagged non-continuous, is this line's event
             // seen from the other side.
             for (seat, (key, slot)) in &candidates {
-                if contenders.get(seat).copied().unwrap_or(0) < 2 {
+                if contenders.get(seat).map_or(0, Vec::len) < 2 {
                     continue;
                 }
                 let account_id = codex_resets::seat_key(&seat.0, seat.1.as_deref());
@@ -1689,8 +1726,12 @@ impl Registry {
                 .collect();
             let mut selected: Vec<_> = candidates.into_iter().collect();
             selected.sort_by(|(_, (left, _)), (_, (right, _))| left.handle.sort_cmp(&right.handle));
-            for ((account_id, person_id), (key, slot)) in selected {
+            for (seat, (key, slot)) in selected {
                 if let Some(mut entry) = slot.entry.clone() {
+                    if let Some(lanes) = contenders.get(&seat) {
+                        fill_subscription_dates(&mut entry, lanes);
+                    }
+                    let (account_id, person_id) = seat;
                     entry.account = Some(account_id);
                     entry.person_id = person_id;
                     entry.api_provider = api_provider_for_slot(key);
@@ -1850,6 +1891,13 @@ impl Registry {
             self.credential_source.as_ref(),
             self.vault_handle_loader.as_ref(),
         ) {
+            if slept {
+                // A connection to the vault can die in a sleep without a sign. One
+                // question finds that out and replaces it. Otherwise the first eight
+                // accounts would wait on it together, and none of them could be
+                // read. The answer isn't needed: the watch below reads the list.
+                let _ = source.list_scoped().await;
+            }
             match source.refresh_scoped().await {
                 Some(Ok(snapshot)) => {
                     let installed = loader.install_snapshot(snapshot, turn_start);
@@ -1945,7 +1993,8 @@ impl Registry {
             }
             store.note_refused_deposits(refused_deposits);
             if slept {
-                store.mark_healthy_due(turn_start);
+                let due = turn_start + refresh::AFTER_SLEEP;
+                store.mark_healthy_due(turn_start, due, self.codex_resets_armed());
             }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {

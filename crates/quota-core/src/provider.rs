@@ -250,6 +250,9 @@ pub struct FetchAttempt {
     /// budget. Never published. Readings of two allowances are never compared,
     /// and one never stands in for the other.
     pub(crate) allowance: Option<String>,
+    /// This failed attempt shows that the figures held so far say nothing any
+    /// more, so they go, although the failure is one that passes.
+    pub(crate) withdraws_held: bool,
 }
 
 /// What an upstream said about its rate limit when it answered HTTP 429.
@@ -284,6 +287,7 @@ impl FetchAttempt {
             limit_reading: None,
             sign_in_rejected: false,
             allowance: None,
+            withdraws_held: false,
         }
     }
 
@@ -308,6 +312,7 @@ impl FetchAttempt {
             limit_reading: None,
             sign_in_rejected,
             allowance: None,
+            withdraws_held: false,
         }
     }
 
@@ -382,6 +387,7 @@ impl FetchAttempt {
             limit_reading: None,
             sign_in_rejected,
             allowance: None,
+            withdraws_held: false,
         }
     }
 
@@ -400,6 +406,12 @@ impl FetchAttempt {
     /// Say which allowance of the account this attempt was for.
     pub(crate) fn with_allowance(mut self, allowance: Option<String>) -> Self {
         self.allowance = allowance;
+        self
+    }
+
+    /// Say whether the figures held so far go; see the field.
+    pub(crate) fn withdrawing_held(mut self, withdraws: bool) -> Self {
+        self.withdraws_held = withdraws;
         self
     }
 
@@ -481,6 +493,7 @@ impl FetchAttempt {
                     limit_reading: None,
                     sign_in_rejected: false,
                     allowance: None,
+                    withdraws_held: false,
                 }
             }
             Err(error) => Self::failure(None, None, error),

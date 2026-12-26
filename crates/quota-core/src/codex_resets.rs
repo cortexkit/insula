@@ -144,6 +144,13 @@ impl CreditsSnapshot {
             .map(|credit| credit.expires_at)
     }
 
+    /// Whether a credit was listed without an id or an end. It isn't in
+    /// `available`, so an id that is missing there may be this one.
+    pub(crate) fn has_unnamed(&self) -> bool {
+        self.reported_available_count > self.available.len() as u64
+            || self.available_expiries.len() > self.available.len()
+    }
+
     /// The read-only credit inventory as it goes on the wire.
     ///
     /// Timestamps use the canonical formatter rather than `to_rfc3339`, which
@@ -775,6 +782,8 @@ impl std::error::Error for JournalError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountJournalState {
     pub pending_id: Option<String>,
+    /// The credit that the pending request named, if it named one.
+    pub(crate) pending_credit_id: Option<String>,
     pub spend_bound_allows: bool,
     /// Redemptions by OTHER accounts, pending or resolved, inside
     /// [`CROSS_ACCOUNT_BOUND_SECS`], newest first.
@@ -927,6 +936,7 @@ impl RedemptionJournal {
             }
         }
         let pending_id = pending.map(|record| record.redeem_request_id.clone());
+        let pending_credit_id = pending.and_then(|record| record.codex_credit_id.clone());
         // OUTCOME-BLIND ON PURPOSE. Any resolved redemption starts the cooldown,
         // including `nothing_to_reset` and `no_credit`, which burn no credit at
         // all. That reads like a bug -- why should a no-op block a real spend? --
@@ -969,6 +979,7 @@ impl RedemptionJournal {
         recent_elsewhere.sort_by_key(|redemption| std::cmp::Reverse(redemption.at));
         Ok(AccountJournalState {
             pending_id,
+            pending_credit_id,
             spend_bound_allows,
             recent_elsewhere,
         })
@@ -981,24 +992,44 @@ impl RedemptionJournal {
         account_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Reservation, JournalError> {
-        self.reserve_with_credit(account_id, now, None)
+        self.reserve_with_credit(account_id, now, None, false)
     }
 
+    /// `repeat_may_spend` says that a pending request could still use a credit.
+    /// Then its repeat keeps the same distance from every other request as a new
+    /// one, and on a refusal its record stays as it is.
     fn reserve_with_credit(
         &self,
         account_id: &str,
         now: DateTime<Utc>,
         credit_id: Option<&str>,
+        repeat_may_spend: bool,
     ) -> Result<Reservation, JournalError> {
         let state = self.inspect_account(account_id, now)?;
         if !state.spend_bound_allows {
             return Ok(Reservation::SpendBound);
         }
+        let mut records = self.load()?;
         if let Some(id) = state.pending_id {
+            if repeat_may_spend {
+                let repeated = records.iter().position(|record| {
+                    record.is_for(CODEX_PROVIDER, account_id) && record.redeem_request_id == id
+                });
+                let others = records.iter().enumerate();
+                let others = others.filter(|(index, _)| Some(*index) != repeated);
+                if let Some(last) = inside_provider_floor(others.map(|(_, record)| record), now)? {
+                    return Ok(Reservation::ProviderFloor(last));
+                }
+                // Dated under the same lock, so that a request of another account
+                // that comes next sees it.
+                if let Some(index) = repeated {
+                    records[index].last_attempt_at = Some(now.to_rfc3339());
+                    self.save(&records)?;
+                }
+            }
             return Ok(Reservation::ExistingPending(id));
         }
 
-        let mut records = self.load()?;
         // THE AUTOMATION'S PROVIDER-WIDE FLOOR, checked here because every
         // automatic redemption passes this point before its POST, whatever the
         // trigger policy decided. Manual reservations bypass this floor but
@@ -1007,25 +1038,11 @@ impl RedemptionJournal {
         // reads: a bug shared with the cross-account fence would open both at
         // once, and this exists to hold when that fence does not.
         //
-        // Every account counts, pending or resolved. Checked after the pending
-        // case above on purpose: retrying a pending id is the SAME redemption
-        // (the server is idempotent on it), and refusing it would leave the
-        // record unresolved. Refused before anything is written, so a refusal
-        // leaves no pending record behind.
-        let mut last_redemption: Option<RecentRedemption> = None;
-        for record in records.iter().filter(|record| record.is_codex()) {
-            let at = parse_record_latest_time(record)?;
-            let inside_floor =
-                now.signed_duration_since(at).num_seconds() < PROVIDER_REDEMPTION_FLOOR_SECS;
-            if inside_floor && last_redemption.as_ref().is_none_or(|last| at > last.at) {
-                last_redemption = Some(RecentRedemption {
-                    account_id: record.seat_key(),
-                    at,
-                    resolved: record.status == JournalStatus::Resolved,
-                });
-            }
-        }
-        if let Some(last) = last_redemption {
+        // Every account counts, pending or resolved. The repeat of a pending id
+        // is checked above, because that one leaves out its own record. Refused
+        // before anything is written, so a refusal leaves no pending record
+        // behind.
+        if let Some(last) = inside_provider_floor(records.iter(), now)? {
             return Ok(Reservation::ProviderFloor(last));
         }
 
@@ -1477,6 +1494,28 @@ fn inside_spend_bound(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now.signed_duration_since(at).num_seconds() < SPEND_BOUND_SECS
 }
 
+/// The newest ChatGPT request among `records` that is younger than
+/// [`PROVIDER_REDEMPTION_FLOOR_SECS`].
+fn inside_provider_floor<'a>(
+    records: impl Iterator<Item = &'a RedemptionRecord>,
+    now: DateTime<Utc>,
+) -> Result<Option<RecentRedemption>, JournalError> {
+    let mut last_redemption: Option<RecentRedemption> = None;
+    for record in records.filter(|record| record.is_codex()) {
+        let at = parse_record_latest_time(record)?;
+        let inside_floor =
+            now.signed_duration_since(at).num_seconds() < PROVIDER_REDEMPTION_FLOOR_SECS;
+        if inside_floor && last_redemption.as_ref().is_none_or(|last| at > last.at) {
+            last_redemption = Some(RecentRedemption {
+                account_id: record.seat_key(),
+                at,
+                resolved: record.status == JournalStatus::Resolved,
+            });
+        }
+    }
+    Ok(last_redemption)
+}
+
 /// A pending request for the other form of a workspace may already have landed.
 /// It blocks a POST just like a resolved request, but its id cannot be reused.
 /// An exact pending match is handled separately by each caller so it can retry.
@@ -1839,6 +1878,8 @@ pub struct ResetTickInput {
     pub now: DateTime<Utc>,
     pub earliest_expiry: Option<DateTime<Utc>>,
     pub credit_id: Option<String>,
+    /// All credits that the same poll listed.
+    pub credits: CreditsSnapshot,
     pub auto_use_resets_secs: u64,
     pub account_wall_min_reset_secs: u64,
     /// Strict lift time for a reading with a saved reset, separate from the
@@ -1848,7 +1889,38 @@ pub struct ResetTickInput {
     pub elapsed_since_attempt_start: Duration,
 }
 
+/// What the repeat of a request without an answer could do.
+enum Repeat {
+    /// The credit that it named is gone, so it only fetches the answer.
+    Harmless,
+    /// If the first request never arrived, this one uses a credit that ends then.
+    /// `None` when that end isn't known.
+    MaySpend(Option<DateTime<Utc>>),
+    /// Its credit is listed and ends too soon to be used safely.
+    TooLate,
+}
+
 impl ResetTickInput {
+    /// `credit_id` is the credit that the pending request named. Without one
+    /// OpenAI chooses, as for a new request. A listing that isn't complete
+    /// doesn't prove that a credit is gone.
+    fn repeat_of(&self, credit_id: Option<&str>) -> Repeat {
+        let named = credit_id.and_then(|id| self.credits.available.iter().find(|c| c.id == id));
+        match named {
+            Some(credit) if credit.expires_at <= self.now => Repeat::Harmless,
+            Some(credit) => {
+                let margin = chrono::Duration::seconds(CREDIT_SAFETY_MARGIN_SECS);
+                if credit.expires_at > self.now + margin {
+                    Repeat::MaySpend(Some(credit.expires_at))
+                } else {
+                    Repeat::TooLate
+                }
+            }
+            None if credit_id.is_some() && !self.credits.has_unnamed() => Repeat::Harmless,
+            None => Repeat::MaySpend(self.earliest_expiry),
+        }
+    }
+
     fn should_announce_withholding(&self) -> bool {
         self.armed && self.earliest_expiry.is_some() && self.facts.at_wall_or_full()
     }
@@ -2908,7 +2980,7 @@ impl ResetCoordinator {
             let before_post_cutoff = within_post_cutoff();
             let redeemed_elsewhere =
                 self.unreleased_redemption(&journal_state.recent_elsewhere, coordinator_started);
-            let trigger = evaluate_trigger(&TriggerInput {
+            let conditions = TriggerInput {
                 armed: true,
                 now: input.now,
                 earliest_expiry: input.earliest_expiry,
@@ -2921,17 +2993,35 @@ impl ResetCoordinator {
                 sibling_has_headroom: sibling_may_have_headroom,
                 account_wall_redemption_allowed: account_wall_lift.is_some(),
                 exhaustion_deferred: chosen_instead.is_some() || redeemed_elsewhere.is_some(),
-            });
-            // A pending id represents an already-triggered logical redemption. Retry
-            // that same id even if the current usage no longer triggers, so a crash
-            // after a landed POST can promptly resolve as `already_redeemed` instead
-            // of leaving an unresolved record for a day.
+            };
+            let trigger = evaluate_trigger(&conditions);
+            // A pending id stands for a request whose answer never came. If OpenAI
+            // carried it out, the same id only brings the answer. If it never
+            // arrived, the repeat is what uses the credit, and then it needs what
+            // a new request needs. Once the credit is gone the id can't use it any
+            // more, so it's sent again whatever the usage says now.
+            let repeat = journal_state
+                .pending_id
+                .is_some()
+                .then(|| input.repeat_of(journal_state.pending_credit_id.as_deref()));
+            let repeat_may_spend = matches!(repeat, Some(Repeat::MaySpend(_)));
+            let repeat_allowed = match repeat {
+                Some(Repeat::Harmless) => true,
+                Some(Repeat::MaySpend(ends_at)) => {
+                    evaluate_trigger(&TriggerInput {
+                        pending: false,
+                        earliest_expiry: ends_at,
+                        ..conditions
+                    })
+                    .fire
+                }
+                Some(Repeat::TooLate) | None => false,
+            };
             let pending_retry_interval_elapsed = account_state
                 .last_post_at
                 .is_none_or(|last_post_at| last_post_at.elapsed() >= PENDING_RETRY_INTERVAL);
-            let may_retry_pending = journal_state.pending_id.is_some()
-                && before_post_cutoff
-                && pending_retry_interval_elapsed;
+            let may_retry_pending =
+                repeat_allowed && before_post_cutoff && pending_retry_interval_elapsed;
             let should_reserve = trigger.fire;
 
             let reservation = if should_reserve || may_retry_pending {
@@ -2939,8 +3029,12 @@ impl ResetCoordinator {
                     .journal_io
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.journal
-                    .reserve_with_credit(account_id, Utc::now(), input.credit_id.as_deref())
+                self.journal.reserve_with_credit(
+                    account_id,
+                    Utc::now(),
+                    input.credit_id.as_deref(),
+                    repeat_may_spend,
+                )
             } else {
                 Ok(if journal_state.pending_id.is_some() {
                     Reservation::ExistingPending(journal_state.pending_id.clone().unwrap())
@@ -2978,8 +3072,11 @@ impl ResetCoordinator {
                     started.insert(id.clone(), (why, 0));
                     (Some(id), None)
                 }
+                // Another request may have taken its place since the decision.
                 Reservation::ExistingPending(id)
-                    if may_retry_pending && still_before_post_cutoff =>
+                    if may_retry_pending
+                        && still_before_post_cutoff
+                        && journal_state.pending_id.as_ref() == Some(&id) =>
                 {
                     (Some(id), None)
                 }

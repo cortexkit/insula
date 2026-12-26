@@ -539,6 +539,96 @@ async fn a_pause_between_polls_ends_the_remembered_week() {
     f.withheld().await;
 }
 
+/// An answer that names no plan isn't a change of plan. Another plan is one.
+#[tokio::test]
+async fn an_answer_without_a_plan_keeps_the_teams_week() {
+    let mut f = Fixture::new(None, vec![]).await;
+    assert!(f.fetch().await.usage.is_ok());
+    let read = f.web.paths().len();
+    for (answer, asks_again) in [
+        (
+            r#"{"is_subs_active":true,"user_email":"ada@example.com"}"#,
+            false,
+        ),
+        (
+            r#"{"is_subs_active":true,"user_email":"ada@example.com","subs_tier_name":"Another"}"#,
+            true,
+        ),
+    ] {
+        let mint = Server::new(move |_| (200, answer.into(), String::new())).await;
+        f.provider.url = format!("{}/muse-code/key", mint.base);
+        let usage = f.fetch().await.usage;
+        assert_eq!(usage.is_err(), asks_again, "{answer}");
+        assert_eq!(f.web.paths().len() > read, asks_again, "{answer}");
+    }
+}
+
+/// The test still reaches the provider that the registry polls.
+struct Shared(Arc<MuseProvider>);
+
+#[async_trait]
+impl UsageProvider for Shared {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn handles(
+        &self,
+    ) -> Result<Vec<crate::provider::CredentialHandle>, crate::provider::HandlesError> {
+        self.0.handles()
+    }
+    async fn fetch_handle(
+        &self,
+        handle: &crate::provider::CredentialHandle,
+    ) -> crate::provider::FetchAttempt {
+        self.0.fetch_handle(handle).await
+    }
+}
+
+/// The 5-hour window was full before the pause and is idle now. Without another
+/// source the old figures go, as right after a start.
+#[tokio::test]
+async fn after_a_pause_the_figures_from_before_are_withheld() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = Fixture::new(None, vec![]).await;
+    f.loader
+        .install_rows_for_test(&[("apikey:muse:ada", "apikey")]);
+    let idle = Arc::new(AtomicBool::new(false));
+    let now_idle = Arc::clone(&idle);
+    let full = r#"{"is_subs_active":true,"user_email":"ada@example.com","subs_tier_name":"Muse Code Power Usage","subs_usage":{"window":{"used_percent":100,"window_duration_mins":300,"resets_at":4102441200},"weekly":{"used_percent":40,"resets_at":4102444800}}}"#;
+    let mint = Server::new(move |_| {
+        let is_idle = now_idle.load(Ordering::SeqCst);
+        let body = if is_idle { IDLE } else { full };
+        (200, body.into(), String::new())
+    })
+    .await;
+    f.provider.url = format!("{}/muse-code/key", mint.base);
+    let provider = Arc::new(f.provider);
+    let registry = crate::Registry::new(vec![Box::new(Shared(Arc::clone(&provider)))]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    registry.refresh_tick(&cancel).await;
+    let shown = registry.get_usage(None).await.remove(0).usage.unwrap();
+    assert_eq!(shown.primary.unwrap().used_percent, 100.0);
+
+    idle.store(true, Ordering::SeqCst);
+    for held in provider.last_full.lock().unwrap().values_mut() {
+        held.seen.wall -= chrono::Duration::minutes(11);
+    }
+    for failures in 1..=2 {
+        crate::tests::force_due(&registry, "muse");
+        registry.refresh_tick(&cancel).await;
+        let slot = registry.store.lock().unwrap().snapshot().remove(0).1;
+        assert_eq!(
+            slot.retry_count, failures,
+            "the waits grow as after a start"
+        );
+    }
+    let entry = registry.get_usage(None).await.remove(0);
+    assert!(entry.usage.is_none(), "{entry:?}");
+    assert!(entry.stale.is_none() && entry.fetched_at.is_none());
+    assert_eq!(entry.error_class.as_deref(), Some("upstream_failed"));
+    assert_eq!(entry.account.as_deref(), Some("ada@example.com"));
+}
+
 #[tokio::test]
 async fn idle_or_expired_five_hour_window_has_no_usage_or_reset() {
     for expired in [false, true] {

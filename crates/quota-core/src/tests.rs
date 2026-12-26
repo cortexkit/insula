@@ -36,6 +36,7 @@ mod ended_sign_ins;
 mod percent_range;
 mod refused_deposits;
 mod replaced_records;
+mod two_sign_ins;
 mod waits;
 
 fn handle(id: &str) -> CredentialHandle {
@@ -5789,6 +5790,11 @@ fn reset_tick_input(now: chrono::DateTime<Utc>, facts: UsageFacts) -> ResetTickI
         now,
         earliest_expiry: Some(now + chrono::Duration::minutes(5)),
         credit_id: None,
+        credits: crate::codex_resets::CreditsSnapshot {
+            available: Vec::new(),
+            reported_available_count: 0,
+            available_expiries: Vec::new(),
+        },
         auto_use_resets_secs: 10 * 60,
         account_wall_min_reset_secs: 0,
         account_wall_redemption_lift: None,
@@ -7807,6 +7813,12 @@ async fn restarted_coordinator_reposts_the_same_pending_id_without_a_new_trigger
         Reservation::New(id) => id,
         other => panic!("expected reservation, got {other:?}"),
     };
+    // It named a credit that the tick below no longer lists, so the repeat can't
+    // use one. That's why it needs no trigger.
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal.path()).unwrap()).unwrap();
+    records[0]["codex_credit_id"] = "credit-gone".into();
+    std::fs::write(journal.path(), records.to_string()).unwrap();
     let restarted =
         ResetCoordinator::new(RedemptionJournal::new(journal.path().to_path_buf())).unwrap();
     let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(

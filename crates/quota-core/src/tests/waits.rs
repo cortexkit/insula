@@ -91,11 +91,59 @@ async fn after_a_sleep_each_healthy_account_is_polled_once() {
         assert_eq!(counts(), (1, [1; 4]), "{seconds} s are no sleep");
     }
 
+    // The network needs a moment after the computer woke.
     shift_wall_clock(&registry, chrono::Duration::hours(2));
-    for _ in 0..2 {
+    for (seconds, polls) in [(0, 1), (9, 1), (1, 2), (0, 2), (30, 2)] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
         tick(&registry).await;
-        assert_eq!(counts(), (2, [1; 4]), "only the healthy one, and once");
+        let expected = (polls, [1; 4]);
+        assert_eq!(counts(), expected, "only the healthy one, and once");
     }
+}
+
+/// A vault whose watch reports no change. Only a direct question counts.
+#[derive(Default)]
+struct QuietVault(AtomicUsize);
+
+#[async_trait]
+impl CredentialSource for QuietVault {
+    async fn refresh_scoped(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
+        None
+    }
+
+    async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(scoped_snapshot(1, vec![]))
+    }
+}
+
+/// After a sleep the vault is asked once before any account is read. An account
+/// that is due within the next ten seconds anyway keeps its time.
+#[tokio::test(start_paused = true)]
+async fn after_a_sleep_the_vault_comes_first_and_no_account_waits_longer() {
+    let vault = Arc::new(QuietVault::default());
+    let fetches = Arc::new(Mutex::new(HashMap::new()));
+    let provider = Answering {
+        name: "codex",
+        fetches: Arc::clone(&fetches),
+        answer: Box::new(worked),
+    };
+    let registry = scoped_registry(vec![Box::new(provider)], Arc::default(), vault.clone());
+    let seen = || {
+        let polls = fetches.lock().unwrap()["codex"];
+        (vault.0.load(Ordering::SeqCst), polls)
+    };
+    tick(&registry).await;
+    tokio::time::advance(Duration::from_secs(55)).await;
+    tick(&registry).await;
+    assert_eq!(seen(), (0, 1));
+
+    shift_wall_clock(&registry, chrono::Duration::hours(2));
+    tick(&registry).await;
+    assert_eq!(seen(), (1, 1));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tick(&registry).await;
+    assert_eq!(seen(), (1, 2));
 }
 
 const CREDENTIAL: &str = "oauth:claude:synthetic";

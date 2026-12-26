@@ -155,8 +155,10 @@ due immediately; a row in `needs_reauth` is not fetched at all.
 
 These times count on a clock that can stand still while the computer sleeps. So
 each turn compares both clocks with the turn before. When the wall clock moved at
-least 60 s further, every slot without a failure becomes due once. Slots that wait
-after a failure and the 15-minute balances keep their times.
+least 60 s further, every slot without a failure becomes due once, 10 s later at
+the latest, because the network needs a moment after waking. That turn also asks the
+vault for its list, which replaces a connection that died in the sleep. Slots that
+wait after a failure and the 15-minute balances keep their times.
 
 A vault-backed slot in non-transient backoff polls credential status once per
 minute, even with an open watch and a reported 401. The vault may refresh a
