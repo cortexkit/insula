@@ -764,6 +764,26 @@ fn dirs_home() -> Option<PathBuf> {
     crate::env::home_dir()
 }
 
+fn read_local_config(home: &std::path::Path) -> Result<Option<String>, FetchError> {
+    use crate::local_file::{self, ReadError};
+    let unavailable = |reason| {
+        FetchError::LocalSourceUnavailable(format!("cannot read codex config.toml: {reason}"))
+    };
+    let path = home.join("config.toml");
+    match local_file::read(&path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| unavailable(error.to_string())),
+        Err(ReadError::Missing(error)) => match std::fs::symlink_metadata(path) {
+            Err(probe) if probe.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(probe) => Err(unavailable(probe.to_string())),
+            Ok(_) => Err(unavailable(error.to_string())),
+        },
+        Err(ReadError::Io(error)) => Err(unavailable(error.to_string())),
+        Err(ReadError::Refused(reason)) => Err(unavailable(reason.to_owned())),
+    }
+}
+
 /// Resolve the API base, honoring a `chatgpt_base_url` override in config.toml.
 fn resolve_base_url(config_toml: Option<&str>) -> String {
     let base = config_toml
@@ -1281,7 +1301,8 @@ impl CodexProvider {
             })?;
             let data = crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
                 .map_err(refused)?;
-            let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
+            let config_toml =
+                read_local_config(&home).map_err(|_| SavedResetError::LocalSourceUnavailable)?;
             (
                 ServedCodexContext::local(parse_credentials(&data).map_err(refused)?),
                 resolve_base_url(config_toml.as_deref()),
@@ -1743,7 +1764,7 @@ impl UsageProvider for CodexProvider {
                     let auth_path = home.join("auth.json");
                     let data = crate::env::read_credential_file(&auth_path, "codex auth.json")?;
                     let credentials = parse_credentials(&data)?;
-                    let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
+                    let config_toml = read_local_config(&home)?;
                     Ok::<_, FetchError>((ServedCodexContext::local(credentials), config_toml))
                 })
                 .await;
@@ -2058,6 +2079,90 @@ mod tests {
                 "consume should not be called".to_string(),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_local_config_stops_both_the_poll_and_the_reset() {
+        let home = crate::tests::ResetTempDir::with_prefix("ck-codex-local", "unreadable-config");
+        std::fs::write(
+            home.path().join("auth.json"),
+            r#"{"tokens":{"access_token":"synthetic-bearer","account_id":"synthetic-account"}}"#,
+        )
+        .unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let proxy =
+            reqwest::Proxy::all(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let routed = Arc::new(AtomicUsize::new(0));
+        let received = routed.clone();
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                received.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let transport = Arc::new(CountingResetTransport {
+            gets: AtomicUsize::new(0),
+            posts: AtomicUsize::new(0),
+            fail_get: false,
+        });
+        let journal = Arc::new(
+            ResetCoordinator::new(RedemptionJournal::new(home.path().join("redemptions.json")))
+                .unwrap(),
+        );
+        let mut provider = CodexProvider::new_for_test(
+            CodexConfig::default(),
+            None,
+            transport.clone(),
+            journal,
+            VaultHandleLoader::default(),
+            home.path().to_path_buf(),
+        );
+        provider.http = crate::http::client_builder().proxy(proxy).build().unwrap();
+        let handle = CredentialHandle::implicit();
+        assert_eq!(
+            provider
+                .resolve_reset_request(&handle, "synthetic-account", None)
+                .await
+                .unwrap()
+                .base_url,
+            DEFAULT_BASE,
+        );
+
+        std::fs::create_dir(home.path().join("config.toml")).unwrap();
+        let reading = provider.fetch_handle(&handle).await;
+        let result = provider
+            .use_saved_reset(
+                &handle,
+                "synthetic-account",
+                None,
+                "synthetic-request",
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(matches!(
+            reading.usage,
+            Err(FetchError::LocalSourceUnavailable(_))
+        ));
+        assert_eq!(
+            result.result,
+            Err(crate::codex_resets::SavedResetError::LocalSourceUnavailable)
+        );
+        assert!(!result.consume_attempted);
+        assert_eq!(routed.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_local_config_link_is_not_an_absent_config() {
+        let home = crate::tests::ResetTempDir::with_prefix("ck-codex-local", "dangling-config");
+        std::os::unix::fs::symlink("missing.toml", home.path().join("config.toml")).unwrap();
+        assert!(matches!(
+            read_local_config(home.path()),
+            Err(FetchError::LocalSourceUnavailable(_))
+        ));
     }
 
     /// The workspace credit limit travels the provider's real fetch path into

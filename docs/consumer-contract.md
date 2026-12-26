@@ -353,7 +353,9 @@ automatic rules, **not** the account bound or journal. Its reservation still
 counts toward the automatic rules. The chosen credential lane is re-resolved and its current Codex
 identity checked before spending, so a rotated credential cannot spend for a stale
 row. Vault-backed Codex requests use OpenAI's default endpoint; the Codex CLI's
-`chatgpt_base_url` applies only to its local login. After a provider attempt, all
+`chatgpt_base_url` applies only to its local login. An absent `config.toml` uses
+the default endpoint. An unreadable one stops both polling and redemption for the
+local login before any request is sent. After a provider attempt, all
 lanes for that account are made due for refresh;
 the normal refresher publishes the new row and `usage.watch` invalidation. The
 operation reply does not wait for that refreshed reading.
@@ -409,6 +411,7 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
 | `provider_refused` | the provider refused the redemption, for ChatGPT with any 4xx status including 429, or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
 | `provider_unavailable` | timeout, transport failure, 5xx, for Claude 429, or unavailable journal/credential/organization; also while the account can't be read, while it isn't known yet whose every sign-in of the provider is (after insula has started, or while the vault doesn't answer), when the sign-in that was asked was just replaced and another one has the account, or when a request without `person_id` was first sent for one person of a workspace that is one row now. Retry the same id |
+| `local_source_unavailable` | The selected local Codex login's `config.toml` could not be read. No request was sent. After restoring access, retry the same id |
 
 An unsuccessful provider attempt leaves the record pending rather than guessing
 whether a credit was spent. For example:

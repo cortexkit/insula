@@ -368,6 +368,10 @@ async fn saved_reset_request_id_validation_and_all_wire_mappings() {
             SavedResetError::ProviderUnavailable("timeout".into()),
             "provider_unavailable",
         ),
+        (
+            SavedResetError::LocalSourceUnavailable,
+            "local_source_unavailable",
+        ),
     ] {
         *result.lock().unwrap() = Err(error);
         let frame = call(&mut wire, 1, reset_params()).await;

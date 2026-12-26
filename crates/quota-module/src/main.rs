@@ -2015,6 +2015,10 @@ fn saved_reset_error_body(
             "provider_unavailable",
             "saved reset is temporarily unavailable; retry the same request_id".to_string(),
         ),
+        LocalSourceUnavailable => (
+            "local_source_unavailable",
+            "could not read local Codex config.toml; no request was sent".to_string(),
+        ),
         InvalidRequest(message) => ("invalid_request", message.clone()),
     };
     // Structured details ride in subc's own `ErrorBody.detail` field, so any
