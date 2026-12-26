@@ -283,4 +283,3 @@ direct caller may be refused; a refusal does not mean the vault has no credentia
 | `python3 scripts/module_id_callers.py` | callers of this module's id across sibling repositories, before a rename |
 | `python3 scripts/witness-transient.py 1` | makes one provider fail transiently against a loopback endpoint, so stale-serving can be observed |
 | `python3 scripts/prod_body.py <files>` | prints a Rust file with its test module removed, for source sweeps |
-| `python3 scripts/public-flip-verifier.py` | scans every blob and commit message in history for credential and identity patterns |
