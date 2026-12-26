@@ -235,7 +235,8 @@ Rules that follow from how those lanes read identity:
   verified against that login;
 - a `cookie:kimi.com` deposit only adds subscription extras to
   `kimi-for-coding`; usage comes from the API key. It can supply the monthly
-  total that Kimi may leave out of the API key's reply.
+  total that Kimi may leave out of the API key's reply. Keep one, or give it the
+  same suffix as the key it belongs to.
 
 When a captured session expires, the entry degrades with
 `credential_rejected` and the provider is listed in the `cookieLoginsStale`

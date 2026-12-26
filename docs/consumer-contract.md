@@ -1271,8 +1271,9 @@ unchanged and do not carry `modelScope`.
   only an API key, Kimi can leave the monthly total out of its reply while it
   refuses calls because that limit is reached, so the five-hour and weekly
   windows can show room that is not usable. A `cookie:kimi.com` deposit can
-  supply the total; when that optional request fails, the total is missing again
-  and the entry carries no error. A month whose stated end has passed is not
+  supply the total; when that optional request fails, or several deposits leave
+  open which one belongs to the key, the total is missing again and the entry
+  carries no error. A month whose stated end has passed is not
   published either, from any of the three replies that can state one, so a full
   month that is over never reads as a stop. If it was the only window, the entry
   is `no_quota_reported`.
@@ -3746,7 +3747,11 @@ match. Capture tools take the URL from this table:
   `sessionKey` cookie scoped to `/api` so it covers both URLs.
 - **kimi.com**: not a lane. `kimi-for-coding` reads usage with its API key and
   uses the session's `kimi-auth` cookie only for two optional subscription
-  extras.
+  extras. It uses the only session stored, or, of several, the one with the
+  key's own suffix (`cookie:kimi.com:work` for `apikey:kimi-for-coding:work`).
+  Otherwise the extras are left out. Neither credential says whose membership it
+  is, so a key and a single session of two different memberships can't be told
+  apart: the extras are then those of the other membership.
 - **muse**: enrichment only, never another handle or row. Deposit `llama_dev_sess`
   scoped to `/api` as `cookie:dev.meta.ai` or `cookie:dev.meta.ai:<account>`.
   Insula reads no browser. See the Muse idle-window rules below.
