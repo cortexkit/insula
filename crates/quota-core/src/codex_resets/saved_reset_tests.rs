@@ -440,6 +440,20 @@ async fn the_older_setting_does_not_repeat_a_press_that_was_refused() {
     }
 }
 
+/// The same for a request of insula's own, also through the Codex CLI's sign-in:
+/// its credit is gone from the list, and a repeat could only be refused again.
+#[tokio::test]
+async fn an_automatic_request_that_was_refused_is_not_repeated() {
+    let (_temp, journal) = journal();
+    let refusing = Server::new(400, "no such credit").await;
+    for _ in 0..2 {
+        // One coordinator would wait a minute before it sends anything again.
+        let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+        automatic_credit_tick(&coordinator, &refusing, "credit-a").await;
+    }
+    assert_eq!(refusing.count(), 1);
+}
+
 #[tokio::test]
 async fn codex_reset_credit_id_is_omitted_when_empty() {
     let server = Server::new(200, r#"{"code":"reset"}"#).await;
