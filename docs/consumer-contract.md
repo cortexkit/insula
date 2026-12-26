@@ -3345,7 +3345,9 @@ A successful enumeration that finds no credentials names the provider with no
 entries; that is the only way a provider is cleared outright.
 
 A provider **not** named is **unknown, never empty**. Its entries are as usable
-as any other. A cold start names nobody.
+as any other. A cold start names nobody. A provider that can read from the vault
+cannot claim completeness until the vault answers a listing with permission to
+enumerate credentials. Local readings may still be shown.
 
 - **The survivor set is every labelled entry, including degraded ones.**
   Usability decides which windows you store, never which accounts you keep.

@@ -943,6 +943,12 @@ pub fn cookie_family_for(provider: &str) -> Option<&'static str> {
         .map(|(prefix, _)| *prefix)
 }
 
+pub(crate) fn reads_from_vault(provider: &str) -> bool {
+    CREDENTIAL_FAMILIES
+        .iter()
+        .any(|(_, name)| *name == provider)
+}
+
 fn provider_kind(name: &str) -> Option<ProviderKind> {
     match name {
         "codex" => Some(ProviderKind::Codex),

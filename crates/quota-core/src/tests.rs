@@ -11960,6 +11960,37 @@ fn vault_or_local_registry(source: Arc<ScriptedScopedSource>) -> Registry {
     scoped_registry(vec![provider], loader, source)
 }
 
+#[tokio::test]
+async fn local_rows_do_not_certify_an_unanswered_vaults_inventory() {
+    let source = Arc::new(ScriptedScopedSource::new(vec![
+        Err(VaultGetError::Unavailable),
+        Err(VaultGetError::Locked),
+        Ok(scoped_snapshot(1, vec![])),
+    ]));
+    let loader = Arc::new(VaultHandleLoader::default());
+    loader.await_first_answer();
+    let registry = scoped_registry(
+        vec![Box::new(
+            crate::claude_console::ClaudeConsoleProvider::new_with_handle_loader(
+                Some(source.clone()),
+                loader.clone(),
+            ),
+        )],
+        loader,
+        source,
+    );
+    for _ in 0..2 {
+        tick(&registry).await;
+        let snapshot = registry.usage_snapshot(Some("claude-console")).await;
+        assert!(snapshot.entries.is_empty());
+        assert!(snapshot.complete_providers.is_empty());
+    }
+    tick(&registry).await;
+    let snapshot = registry.usage_snapshot(Some("claude-console")).await;
+    assert!(snapshot.entries.is_empty());
+    assert_eq!(snapshot.complete_providers, ["claude-console"]);
+}
+
 /// A cold start whose first enumeration fails must publish nothing for a
 /// vault-aware provider rather than its local fallback.
 ///

@@ -1485,6 +1485,9 @@ impl Registry {
     /// than no claim at all: it authorises a consumer to delete accounts the
     /// array does not support.
     pub async fn usage_snapshot(&self, provider_filter: Option<&str>) -> UsageSnapshot {
+        let vault_unanswered = self.vault_handle_loader.as_ref().is_some_and(|loader| {
+            loader.handle_state() != vault_handles::VaultHandleState::Answered
+        });
         let (mut snapshot, enumerated_ok, refused_deposits, number) = {
             let store = self
                 .store
@@ -1568,7 +1571,8 @@ impl Registry {
             // slots, which may name accounts that no longer exist and cannot
             // name any that were added, so it is silent about the account set
             // rather than confirming it.
-            let enumeration_succeeded = enumerated_ok[index];
+            let enumeration_succeeded = enumerated_ok[index]
+                && !(vault_unanswered && vault_handles::reads_from_vault(name));
             let refused = refused_deposits
                 .get(name)
                 .map(|refused| refused_deposits_entry(name, refused));
