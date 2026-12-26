@@ -2336,8 +2336,8 @@ impl Registry {
             else {
                 continue;
             };
-            // As its readings name it, or the ended sign-in would show as an
-            // account of its own.
+            // Spelled as the readings name the account, or the ended sign-in would
+            // show as an account of its own.
             let account = listed_account_id(&key.provider, row);
             let listed = provider::AccountObservation {
                 account_id: account.clone(),

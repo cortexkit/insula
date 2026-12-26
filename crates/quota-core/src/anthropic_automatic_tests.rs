@@ -112,8 +112,8 @@ async fn a_use_names_the_grant_that_ends_first_under_its_own_id() {
     assert!(!reply.to_string().contains("grant-first"));
 }
 
-/// Claude rounds up, so its whole 100 alone can stand for 99.1. Both reasons that
-/// need a full week wait for the exact figure.
+/// Claude rounds up, so its whole 100 alone can stand for 99.1. Neither waiting
+/// work nor a reset that ends within two days uses one on that.
 #[tokio::test]
 async fn a_rounded_100_is_not_the_limit() {
     for (precise, used) in [

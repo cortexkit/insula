@@ -371,7 +371,7 @@ fn user_file_check(file: PathBuf) -> UserFileCheck {
 }
 
 /// Look at the person's settings file every [`CONFIG_RELOAD_INTERVAL`] until
-/// `cancel`, so that health and the published choice say in time that automatic
+/// `cancel`, so that health and `savedResetUse` say in time that automatic
 /// resets are off. Each use looks at the file itself, too.
 fn spawn_user_file_check(
     live: LiveQuotaConfig,

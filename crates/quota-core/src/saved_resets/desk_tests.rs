@@ -1427,8 +1427,8 @@ async fn a_reset_that_ends_soon_is_used_whether_others_have_room_or_not() {
     }
 }
 
-/// Of two that end at the same moment, the account that would wait longer gets
-/// its reset first, in whichever order the accounts are listed.
+/// Of two resets that end at the same moment, the one goes first whose account's
+/// limit comes back later, in whichever order the accounts are listed.
 #[tokio::test(start_paused = true)]
 async fn of_resets_that_end_together_the_longest_wait_goes_first() {
     for provider in PROVIDERS {
