@@ -547,9 +547,9 @@ pub struct RedemptionRecord {
     /// Needed only while a Claude POST may have landed without a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_grant_id: Option<ClaudeGrantId>,
-    /// Claude decided against the latest attempt, or OpenAI against one by hand,
-    /// so it spent nothing. A new attempt clears this, because its reply can be
-    /// lost again.
+    /// The provider decided against the latest attempt, so it spent nothing. A new
+    /// attempt clears this, because its reply can be lost again. (An automatic use
+    /// by the shared rule that OpenAI refused is put aside at once instead.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     claude_declined: bool,
     /// Later presses that resumed this request instead of starting a spend.
@@ -933,7 +933,7 @@ impl RedemptionJournal {
         if prune_records(&mut records, now)? > 0 {
             self.save(&records)?;
         }
-        // A press that OpenAI refused used nothing, so it has no answer to fetch.
+        // A request that OpenAI refused used nothing, so it has no answer to fetch.
         // Repeating it would ask for the same credit for ever.
         let own = |record: &&RedemptionRecord| record.is_for(CODEX_PROVIDER, account_id);
         let pending = records.iter().filter(own).find(|r| r.undecided());
@@ -965,7 +965,7 @@ impl RedemptionJournal {
         // long. The cost of the tidy version is unbounded.
         let mut spend_bound_allows =
             recent_spend_bound_at(&records, CODEX_PROVIDER, account_id, now)?.is_none();
-        // The refused press holds the account like an answered request.
+        // The refused request holds the account like an answered one.
         for refused in records.iter().filter(own).filter(|r| r.claude_declined) {
             spend_bound_allows &= !inside_spend_bound(parse_record_latest_time(refused)?, now);
         }
@@ -1061,7 +1061,7 @@ impl RedemptionJournal {
             return Ok(Reservation::ProviderFloor(last));
         }
 
-        // Without a pending id, only a refused press can be left here. It's over,
+        // Without a pending id, only a refused request can be left here. It's over,
         // or a later press would take it up beside the new request.
         for record in &mut records {
             if record.is_for(CODEX_PROVIDER, account_id) && record.status == JournalStatus::Pending
@@ -1750,7 +1750,8 @@ pub trait ResetTransport: Send + Sync {
         credit_id: Option<&str>,
     ) -> Result<Vec<u8>, FetchError>;
 
-    /// Manual replies distinguish a provider refusal from a retryable 5xx.
+    /// Keeps the status of a refusal for every sign-in, so that a refusal, which
+    /// used nothing, can be told from a failure that may have used the reset.
     async fn consume_manual(
         &self,
         request: &ResetRequest,
@@ -3327,9 +3328,10 @@ impl ResetCoordinator {
 
         let response = tokio::time::timeout(
             consume_timeout,
-            transport.consume(request, &request_id, credit_id.as_deref()),
+            transport.consume_manual(request, &request_id, credit_id.as_deref()),
         )
         .await;
+        let mut declined = false;
         let outcome = match response {
             Ok(Ok(body)) => match normalize_consume_response(&body) {
                 Ok(outcome) => Some(outcome),
@@ -3345,6 +3347,7 @@ impl ResetCoordinator {
                 eprintln!(
                     "{LOG_TAG} warning: codex reset POST failed account_id={account_id} redeem_request_id={request_id}: {error}"
                 );
+                declined = matches!(SendError::from_failure(&error), SendError::Declined { .. });
                 None
             }
             Err(_) => {
@@ -3364,7 +3367,7 @@ impl ResetCoordinator {
                     (Some(*why), *attempts)
                 })
                 .unwrap_or_default();
-            if outcome.is_some() {
+            if outcome.is_some() || declined {
                 started.remove(&request_id);
             }
             // To a first request, `already_redeemed` says that something else
@@ -3376,6 +3379,19 @@ impl ResetCoordinator {
         };
         let mut journal_ok = true;
         let mut pending = true;
+        if declined {
+            // It used nothing, so there is no answer to fetch with a repeat.
+            let _journal_guard = self
+                .journal_io
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(error) = self
+                .journal
+                .mark_declined(CODEX_PROVIDER, account_id, &request_id)
+            {
+                eprintln!("{LOG_TAG} codex reset journal: refusal not recorded account_id={account_id}: {error}");
+            }
+        }
         if let Some(outcome) = outcome {
             {
                 let _account_guard = account

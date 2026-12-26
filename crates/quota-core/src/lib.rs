@@ -1309,7 +1309,18 @@ impl Registry {
         let seat_person = if provider == codex::PROVIDER_NAME {
             match self.codex_workspace_people(account) {
                 vault_handles::CodexWorkspacePeople::NotKnown if person.is_some() => {
-                    return Err(self.missing_account(provider));
+                    // The caller named nobody, so the person is the journal's: the
+                    // workspace was split when this request was first sent. Its
+                    // account is still here, and it may have been carried out.
+                    let account_is_here =
+                        person_id.is_none() && self.holds_account(provider, account);
+                    return Err(if account_is_here {
+                        SavedResetError::ProviderUnavailable(
+                            "the request was for one person of the workspace".into(),
+                        )
+                    } else {
+                        self.missing_account(provider)
+                    });
                 }
                 vault_handles::CodexWorkspacePeople::NotKnown => None,
                 vault_handles::CodexWorkspacePeople::Known(people) => match person {
@@ -1353,14 +1364,30 @@ impl Registry {
             .fetcher
             .use_saved_reset(&key.handle, &id, seat_person.as_deref(), request_id, kind)
             .await;
-        if result.consume_attempted {
-            self.store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .mark_account_due(provider, &id, scheduler_now());
-            self.saved_resets.want_turn();
+        // The sign-in that was asked is gone or somebody else's since its last poll.
+        let replaced = matches!(result.result, Err(SavedResetError::UnknownAccount));
+        if !(result.consume_attempted || replaced) {
+            return result.result;
         }
-        result.result
+        let held_by_another = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            store.mark_account_due(provider, &id, scheduler_now());
+            store.snapshot().iter().any(|(other, slot)| {
+                other != &key
+                    && other.provider == provider
+                    && slot.account_id() == Some(id.as_str())
+                    && self.codex_seat_person(other, &id) == seat_person
+            })
+        };
+        self.saved_resets.want_turn();
+        match replaced {
+            false => result.result,
+            // After that poll, a repeat finds the other sign-in.
+            true if held_by_another => Err(SavedResetError::ProviderUnavailable(
+                "the sign-in was replaced".into(),
+            )),
+            true => Err(self.missing_account(provider)),
+        }
     }
 
     /// Whether `provider` has more than one account, counted like its entries:
@@ -2304,8 +2331,14 @@ impl Registry {
         let Some(account) = listed_account_id(&key.provider, &row) else {
             return false;
         };
+        let person = self.codex_seat_person(key, &account);
+        // Several people can share a ChatGPT workspace. While the vault doesn't name
+        // them all, a renewed token can't be told from another person's sign-in.
+        if key.provider == codex::PROVIDER_NAME && person.is_none() {
+            return false;
+        }
         prev.account_id() == Some(account.as_str())
-            && read.and_then(|read| read.person_id.clone()) == self.codex_seat_person(key, &account)
+            && read.and_then(|read| read.person_id.clone()) == person
     }
 
     /// Publish the failure of each sign-in that the vault lists as ended.
@@ -2540,11 +2573,14 @@ impl Registry {
         // keeps serving: that would name the success still on the wire rather
         // than the failure that stalled it.
         if refresh::enters_stale_transient(prev, &next) {
+            let account = next
+                .account_id()
+                .map(|account| self.published_account(&key.provider, account));
             store.record_stale_episode(
                 &key.provider,
                 next.error_class,
                 next.last_failure_message.as_deref(),
-                next.account_id(),
+                account.as_deref(),
             );
         }
         // Whether this reading saw the account's used percent go DOWN. The

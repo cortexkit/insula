@@ -10,7 +10,8 @@ use quota_core::saved_resets::SavedResetUse;
 use serde::Serialize;
 use serde_json::{json, Value};
 use subc_config::{
-    ApplyKind, FieldChange, Layer, LayerValue, RecordedValue, Refusal, Schema, ValidationContext,
+    ApplyKind, FieldChange, Layer, LayerValue, RecordedValue, Refusal, RefusalRule, Schema,
+    ValidationContext,
 };
 use subc_protocol::{
     config::{
@@ -23,7 +24,7 @@ use subc_protocol::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{control_flags, parse_quota_config, send, ModuleError};
+use crate::{control_flags, parse_quota_config, send, ModuleError, DEFAULT_MODULE_ID};
 
 const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
 /// The pause before a call without an answer is made again. It doubles with each
@@ -129,6 +130,42 @@ pub(super) fn schema_document() -> Value {
 fn schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
     SCHEMA.get_or_init(|| Schema::new(schema_document()).expect("quota settings schema is valid"))
+}
+
+/// Why the daemon refuses a person's settings. It then goes on with the ones that
+/// it approved before.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RefusedSetting {
+    /// This setting has a value that isn't allowed. Empty for the whole file.
+    Value(String),
+    /// Something in this section isn't a setting. Empty for the top level. What it's
+    /// called isn't said: a word that doesn't belong there can be a secret.
+    Unknown(String),
+}
+
+/// What the daemon would refuse in the person's own settings `document`. It checks
+/// them in the same way, against the schema that this module declares.
+pub(super) fn refused_setting(document: Value) -> Option<RefusedSetting> {
+    let layer = LayerValue::new(Layer::User, document);
+    let context = ValidationContext::new(DEFAULT_MODULE_ID, None);
+    let refusal = schema().review_tuple(&[layer], &context).err()?;
+    // Validation goes down only through declared settings, so every part of the
+    // path but an unknown last one is a name from the schema.
+    let unknown = refusal.rule.as_deref() == Some(&RefusalRule::Undeclared);
+    let path = if unknown {
+        refusal
+            .path
+            .rsplit_once('/')
+            .map_or("", |(section, _)| section)
+    } else {
+        refusal.path.as_str()
+    };
+    let place = path.trim_start_matches('/').replace('/', ".");
+    Some(if unknown {
+        RefusedSetting::Unknown(place)
+    } else {
+        RefusedSetting::Value(place)
+    })
 }
 
 struct Invalid {

@@ -537,8 +537,9 @@ impl QoderProvider {
             FetchError::Upstream("the HTTP client could not be built".to_string())
         })?;
         usage_request(url, cookie, ORGANIZATION_TIMEOUT)
-            .send(http)
+            .send_provider_status_first(http, PROVIDER_NAME)
             .await
+            .map(|response| response.body)
     }
 
     /// The body of the member quota request.
@@ -567,8 +568,7 @@ impl QoderProvider {
     }
 
     /// The credits of the member's organization, or `None` where Qoder answered
-    /// without usable ones. An error means that a request failed, so that nobody
-    /// knows whether there are any.
+    /// without usable ones. An error means that a request failed; see [`may_pass`].
     async fn organization_credits(
         &self,
         cookie: &str,
@@ -594,6 +594,15 @@ impl QoderProvider {
             date_pool(&mut pool, &plan);
         }
         Ok(Some(pool))
+    }
+}
+
+/// Whether a failed request for the organization's credits may work the next time.
+/// Any other status is Qoder's answer: this member has no such credits.
+fn may_pass(error: &FetchError) -> bool {
+    match error {
+        FetchError::ProviderStatus(status, _) => *status == 429 || *status >= 500,
+        _ => true,
     }
 }
 
@@ -706,7 +715,7 @@ impl UsageProvider for QoderProvider {
                     // The empty allowance would show as used up, although the
                     // organization may have credits. As a failure of the service it
                     // leaves the last reading in place, marked as stale.
-                    Err(error) if shows_full(&usage) => {
+                    Err(error) if shows_full(&usage) && may_pass(&error) => {
                         return Err(FetchError::Upstream(format!(
                             "qoder: the organization's credits couldn't be read: {error}"
                         )));
@@ -1259,8 +1268,7 @@ mod tests {
         let member = EMPTY_MEMBER.replace(", \"usage_percentage\": 0", "");
         for (organization, shared, elapsed) in [
             ((503, "{}"), (200, SHARED), None),
-            ((401, "{}"), (200, SHARED), None),
-            ((302, ORGANIZATION), (200, SHARED), None),
+            ((429, "{}"), (200, SHARED), None),
             ((200, ENTERPRISE), (503, "{}"), None),
             ((200, ORGANIZATION), (200, SHARED), Some(&[16_001][..])),
         ] {
@@ -1278,6 +1286,35 @@ mod tests {
             let error = attempt.usage.expect_err(&case);
             assert_eq!(error.error_class(), "upstream_failed", "{case}");
             assert_eq!(attempt.pools, None, "{case}");
+        }
+    }
+
+    /// A person without a company is refused. That's an answer, so the empty
+    /// allowance shows, or the account could never be read.
+    #[tokio::test]
+    async fn an_empty_allowance_shows_when_the_organization_request_is_refused() {
+        let member = EMPTY_MEMBER.replace(", \"usage_percentage\": 0", "");
+        for (organization, shared) in [
+            ((403, "{}"), (200, SHARED)),
+            ((404, "{}"), (200, SHARED)),
+            ((401, "{}"), (200, SHARED)),
+            ((302, ORGANIZATION), (200, SHARED)),
+            ((200, ENTERPRISE), (403, "{}")),
+        ] {
+            let (attempt, _) = mock_routes(
+                &[
+                    (MEMBER_REQUEST, 200, &member),
+                    (ORGANIZATION_REQUEST, organization.0, organization.1),
+                    (SHARED_REQUEST, shared.0, shared.1),
+                    (PLAN_REQUEST, 200, PLAN),
+                ],
+                None,
+            )
+            .await;
+            let case = format!("{organization:?} {shared:?}");
+            assert_eq!(attempt.pools, None, "{case}");
+            let window = attempt.usage.expect(&case).primary.expect(&case);
+            assert_eq!(window.used_percent, 100.0, "{case}");
         }
     }
 

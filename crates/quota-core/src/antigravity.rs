@@ -4013,9 +4013,10 @@ mod tests {
         }
     }
 
-    /// A record of returned quota is joined to its row by the account's name.
+    /// A record of returned quota is joined to its row by the account's name, and
+    /// health names the account that went stale last in the same way.
     #[tokio::test]
-    async fn a_quota_drop_names_the_account_as_its_row_does() {
+    async fn a_quota_drop_and_a_stale_reading_name_the_account_as_its_row_does() {
         let account = |minutes, mostly_used: bool| {
             let checked_at = (Utc::now() - chrono::Duration::minutes(minutes)).timestamp_millis();
             let mut account =
@@ -4048,6 +4049,14 @@ mod tests {
             assert_eq!(drop.account.as_deref(), Some("PAID@example.test"));
         }
         assert_eq!(published(&registry).await, ["PAID@example.test"]);
+
+        // A reading that is older than the held one leaves that one as stale.
+        roster["accounts"] = serde_json::json!([account(9, false)]);
+        std::fs::write(&sidebar, roster.to_string()).unwrap();
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+        let episode = registry.health().last_stale_episode.unwrap();
+        assert_eq!(episode.account.as_deref(), Some("PAID@example.test"));
     }
 
     #[test]

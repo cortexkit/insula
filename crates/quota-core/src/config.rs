@@ -263,9 +263,9 @@ pub struct LiveConfigStatus {
     pub loaded_at: Option<DateTime<Utc>>,
     /// Why the latest view, file or field could not be used.
     pub last_error: Option<String>,
-    /// Automatic resets would be on, and only a person's settings file that
-    /// can't be read holds them back.
-    pub held_back_by_user_file: bool,
+    /// What is wrong with the person's settings file, if automatic resets would be
+    /// on and only that holds them back.
+    pub held_back_by_user_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,8 +274,8 @@ pub enum ConfigSource {
     Daemon,
 }
 
-/// Whether the person's own settings file can be read, or why not. A missing
-/// file can.
+/// Whether the person's own settings file can be used, or why not. A missing file
+/// is in order.
 pub type UserFileCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// What the live handle stores: the settings as delivered, and what the last
@@ -326,7 +326,7 @@ impl LiveQuotaConfig {
                     source,
                     loaded_at: None,
                     last_error: None,
-                    held_back_by_user_file: false,
+                    held_back_by_user_file: None,
                 },
                 user_file_error: None,
             })),
@@ -338,7 +338,7 @@ impl LiveQuotaConfig {
     ///
     /// The daemon goes on delivering the last approved settings when somebody
     /// breaks the file by hand. That edit may have been meant to switch the
-    /// resets off, so nothing is used until the file can be read again.
+    /// resets off, so nothing is used until the file is right again.
     pub fn with_user_file(mut self, check: UserFileCheck) -> Self {
         self.user_file = Some(check);
         self.check_user_file();
@@ -359,7 +359,7 @@ impl LiveQuotaConfig {
             Some(error) => eprintln!(
                 "{LOG_TAG} warning: {error}; no saved reset is used by itself until it's fixed"
             ),
-            None => eprintln!("{LOG_TAG} the settings file can be read again"),
+            None => eprintln!("{LOG_TAG} the settings file can be used again"),
         }
         held.user_file_error = error;
     }
@@ -461,7 +461,7 @@ impl LiveQuotaConfig {
             let of = |config: &QuotaConfig| {
                 config.codex.uses_resets_by_itself() || config.claude.uses_resets_by_itself()
             };
-            status.held_back_by_user_file = of(&status.config);
+            status.held_back_by_user_file = of(&status.config).then(|| error.clone());
             switch_resets_off(&mut status.config);
             status.last_error = Some(match status.last_error {
                 Some(delivered) => format!("{delivered}; {error}"),
@@ -1183,7 +1183,7 @@ mod tests {
                 status.last_error.as_deref(),
                 Some("the settings file is broken")
             );
-            assert_eq!(status.held_back_by_user_file, on, "{choice}");
+            assert_eq!(status.held_back_by_user_file.is_some(), on, "{choice}");
 
             broken.store(false, Ordering::SeqCst);
             live.check_user_file();

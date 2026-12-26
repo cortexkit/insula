@@ -325,9 +325,10 @@ of outcome, including a retry of another pending id. A fresh id is also refused
 while a pending reservation is inside the bound. If the pending reservation is
 older, the fresh press resumes it under its original provider id rather than
 starting another spend. A resumed request sends the reset that the original one
-named. Both ids then replay the same stored outcome and time. After an HTTP refusal,
-which used nothing, a fresh press starts its own request for the credit that ends
-first by then.
+named. Both request ids then replay the same stored outcome and time. After a refusal with an
+HTTP 4xx status, which used nothing, a fresh press past the 30 minutes starts its own
+request for the credit that ends first by then. 408, 409 and 425 are the exception:
+they can also answer a request that is being carried out, so the next press resumes it.
 A retry does not become a new intent when the bound expires.
 
 **Stop offering the repeat after 24 hours.** The journal keeps a person's
@@ -406,8 +407,8 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `unknown_account` | every sign-in of that provider is known and none is this account's, or `person_id` names no current seat of it. The request can be dropped |
 | `person_required` | the Codex account has rows for two or more people and the request has no `person_id` |
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
-| `provider_refused` | the provider refused the redemption or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
-| `provider_unavailable` | timeout, transport failure, 429, 5xx, or unavailable journal/credential/organization; also while the account can't be read, or while it isn't known yet whose every sign-in of the provider is (after a start, or while the vault doesn't answer). Retry the same id |
+| `provider_refused` | the provider refused the redemption, for ChatGPT with any 4xx status including 429, or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
+| `provider_unavailable` | timeout, transport failure, 5xx, for Claude 429, or unavailable journal/credential/organization; also while the account can't be read, while it isn't known yet whose every sign-in of the provider is (after insula has started, or while the vault doesn't answer), when the sign-in that was asked was just replaced and another one has the account, or when a request without `person_id` was first sent for one person of a workspace that is one row now. Retry the same id |
 
 An unsuccessful provider attempt leaves the record pending rather than guessing
 whether a credit was spent. For example:
@@ -461,7 +462,7 @@ doesn't allow that.
 
 | `reason` | Meaning |
 |---|---|
-| `switched_off` | the setting isn't `when_work_stops`, or the settings or their file can't be read |
+| `switched_off` | the setting isn't `when_work_stops`, or the settings or their file can't be used |
 | `account_has_room` | an account of the provider isn't at its limit, or Claude states only a rounded 100% for it |
 | `reading_unknown` | an account couldn't be read, so it may have room |
 | `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
@@ -816,7 +817,9 @@ scheduler's deadline, and one for which the vault didn't hand out the sign-in be
 it was busy, silent, locked or away. A vault slot then keeps its prior window, and its
 account if it has one, if the vault's last good listing shows the same sign-in: its
 record has no newer version than the one the slot last observed, or it still names the
-same account (and, for a split Codex workspace, the same person). An older version is
+same account and, for Codex, the same person. A Codex workspace whose people the vault
+doesn't all name is never the same under a newer version: that could be another
+person's sign-in. An older version is
 normal, because the vault doesn't list again when it refreshes a token, and a newer one
 can come from such a refresh. While the vault can't be listed, the listing before that
 counts. The slot serves that window with `stale.class: "upstream_failed"`, and the
@@ -1347,8 +1350,9 @@ unchanged and do not carry `modelScope`.
 - **`doubao`** Ark key lane: `primary` comes from the `x-ratelimit-*-requests`
   response headers of a tiny model request, on HTTP 200 and 429. That request can
   use up quota or cost money, so its answer is used for 15 minutes, a missing or
-  unreadable quota included. `fetchedAt` stays the time of the request. A restart or
-  another key asks anew. It needs a readable limit above
+  unreadable quota included. A used-up quota is used no longer than until the reset
+  that Ark states, but at least for a minute. `fetchedAt` stays the time of the
+  request. A restart or another key asks anew. It needs a readable limit above
   zero and a readable remaining count; a 429 with a limit and no readable
   remaining count is 100% used. Anything less is `decode_failed`, never an
   invented 0% or 100%. An HTTP 200 with 0 requests left is not believed on its
@@ -1620,7 +1624,8 @@ Without AI Model Routing such an account can stay like that until OpenAI refuses
 request. For Claude it's a window at 100%: the five hours, the week, or a model's
 week that the waiting work counts against. Only Claude's exact figure counts for that.
 Claude rounds its whole percent up, so a whole 100 without the exact figure can stand
-for 99.1, and the account counts as one with room.
+for 99.1, and the account counts as one with room. That holds also when another of its
+windows is at an exact 100%: nobody knows then which limits a reset would have to end.
 
 **Which reset fits.** It must bring back every limit that is reached. For ChatGPT a
 credit fits when the week is reached, and never for the five hours alone. For
@@ -2931,9 +2936,10 @@ means the date was not stated.
 An unavailable or unreadable organization balance or a failed optional request
 leaves `spend` absent without affecting the member reading or the cookie's
 status. **One exception:** if the zero-cap window would read 100% used and the
-request for the organization's credits failed or was skipped, nobody knows whether
-there are any. The poll then fails as `upstream_failed`, and the last reading stays,
-marked as stale. Verified against
+request for the organization's credits got no answer, a 429 or a 5xx, or was skipped,
+nobody knows whether there are any. The poll then fails as `upstream_failed`, and the
+last reading stays, marked as stale. Any other status, such as 403 or 404 for a person
+without an organization, means that there are none. Verified against
 [CodexBar v0.88.0's organization balance fixtures](https://github.com/steipete/CodexBar/blob/v0.88.0/TestsPlugin/QoderTeamsOrgBalanceTests.swift)
 and local mock servers, not a live account.
 
@@ -3618,7 +3624,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. With managed settings insula also looks at the person's own file, every five seconds and just before each automatic use. While that file exists and isn't a readable, regular file with valid JSONC, automatic resets are off, `lastError` says so, and so does the health `detail` if they would be on otherwise. The daemon still delivers the last approved settings then. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
+| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. With managed settings insula also looks at the person's own file, every five seconds and just before each automatic use. While that file exists and the daemon couldn't use it, automatic resets are off: it isn't a readable, regular file, isn't valid JSONC, has a key twice in one place, or has a setting or a value that insula's schema doesn't allow. Then `lastError` names what is wrong, and so does the health `detail` if they would be on otherwise. The daemon still delivers the last approved settings. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |

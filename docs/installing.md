@@ -123,8 +123,9 @@ files exist, it leaves them alone and uses only the new location going forward.
 Settings apply without a restart. Automatic saved resets are off until a usable
 config applies, and off again when managed settings are refused; the other settings
 keep their last good values. They are also off while the user file itself can't be
-read, isn't valid JSONC or has a key twice in one place: a broken edit may have been
-meant to switch them off.
+read, isn't valid JSONC, has a key twice in one place, or has a setting or a value that
+insula doesn't know: such an edit may have been meant to switch them off, and the
+daemon refuses it. `ck doctor` says what is wrong.
 On an older daemon, insula reads the user file every five seconds.
 A missing file applies defaults, and a file that cannot be read or parsed
 disarms automatic resets while keeping other last good values. `health.check`
