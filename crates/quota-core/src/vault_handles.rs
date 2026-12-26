@@ -378,7 +378,7 @@ pub const NOT_GRANTED: &str = "principal is not granted";
 pub const VAULT_LOCKED: &str = "the vault is locked";
 
 /// How long a vault may go without an answer after a start before health says so.
-/// Both start together after a restart of the computer.
+/// After a restart of the computer the vault and this module start together.
 const FIRST_ANSWER_PATIENCE: Duration = Duration::from_secs(60);
 
 /// How long a loader that has no answer yet keeps waiting when the vault gives
