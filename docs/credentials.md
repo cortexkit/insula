@@ -273,11 +273,13 @@ group, so name the group:
 ck auth put --id apikey:meshy --payload-file <file> --category llm-provider
 ```
 
-The vault puts a Soniox key into the group for voice and media only. insula needs
-`llm-provider` as well:
+The vault puts a Soniox key into the group for voice and media, which insula may not
+read. Don't add `llm-provider`: programs that run models would take the key for one of
+theirs. Allow this one key for insula instead:
 
 ```sh
-ck auth put --id apikey:soniox --payload-file <file> --category llm-provider --category media-provider
+ck auth grant --principal reserved:insula --selector-kind exact --selector apikey:soniox --operation read
+ck auth grant --principal reserved:insula --selector-kind exact --selector apikey:soniox --operation list
 ```
 
 For a key that is already stored, run `ck auth set-category <id> --add llm-provider`.
@@ -416,9 +418,16 @@ your login environment on to systemd.
 
 - **Better: store the key in the vault,** if the first table above has an id for it.
   It counts at once, without a restart.
-- **Otherwise, put the variable into insula's entry** in
-  `~/.config/cortexkit/subc.jsonc` (on Windows, `%APPDATA%\cortexkit\subc.jsonc`),
-  as `"env": { "ZENMUX_MANAGEMENT_API_KEY": "<key>" }`. Then apply it:
+- **A key that insula reads only from a variable** has to be in the environment that the
+  service starts with. Don't write keys into a settings file.
+  - macOS: `launchctl setenv <NAME> <value>`, until the next restart of the computer.
+  - Linux: `systemctl --user set-environment <NAME>=<value>`, until you log out.
+  - Windows: a variable of your account, which stays.
+
+  Then run `ck stack restart`. On Windows, restart the computer instead.
+- **A variable that isn't secret,** such as a region or an address, can stand in insula's
+  entry in `~/.config/cortexkit/subc.jsonc` (on Windows,
+  `%APPDATA%\cortexkit\subc.jsonc`), under `"env"`. Then apply it:
 
   ```sh
   ck module rescan
@@ -428,10 +437,9 @@ your login environment on to systemd.
   While settings protection is on, `ck module rescan` is refused, and the change
   waits for your approval instead. The restart of insula is needed either way.
 
-To get rid of a variable, remove it from the entry and run the same two commands. If
-it isn't in the entry, the system gives it to the service, for example as a variable
-of your Windows account. Remove it there and restart the computer: `ck module restart
-insula` alone keeps the service's old environment.
+To get rid of a variable, remove it where you set it (`launchctl unsetenv`,
+`systemctl --user unset-environment`, your Windows account or the entry) and repeat the
+same step. `ck module restart insula` alone keeps the service's old environment.
 
 ## Checking that an account is served
 
