@@ -121,8 +121,8 @@ to the new file and renames the old file to `ck-quota.jsonc.migrated`. If both
 files exist, it leaves them alone and uses only the new location going forward.
 
 Settings apply without a restart. Automatic saved resets are off until a usable
-config applies; a refused managed view returns the module to defaults with
-resets off. On an older daemon, insula reads the user file every five seconds.
+config applies, and off again when managed settings are refused; the other settings
+keep their last good values. On an older daemon, insula reads the user file every five seconds.
 A missing file applies defaults, and a file that cannot be read or parsed
 disarms automatic resets while keeping other last good values. `health.check`
 reports the effective policy, source, last successful apply, and any current

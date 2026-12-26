@@ -294,16 +294,15 @@ impl LiveQuotaConfig {
     }
 
     /// Replace the managed settings and status together. A refused view is not
-    /// authority to spend; serve defaults until another usable view arrives.
+    /// authority to spend, so it switches automatic resets off until a usable one
+    /// arrives. The other settings keep their last good values.
     pub fn apply_managed(&self, result: Result<QuotaConfig, String>) {
         match result {
             Ok(config) => {
                 self.apply(config, Utc::now(), None);
             }
             Err(reason) => {
-                let mut status = self.write();
-                status.config = QuotaConfig::default();
-                status.last_error = Some(reason);
+                self.record_error(&reason);
             }
         }
     }
@@ -412,7 +411,8 @@ impl LiveQuotaConfig {
         std::mem::replace(&mut status.config, config)
     }
 
-    /// An unreadable file cannot authorize spending. Keep unrelated settings.
+    /// Settings that can't be read or fetched cannot authorize spending. Keep
+    /// unrelated settings.
     /// Returns the Claude policy this turned off.
     fn record_error(&self, reason: &str) -> ClaudeConfig {
         let mut status = self.write();
@@ -1046,15 +1046,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_managed_view_resets_all_providers_to_defaults() {
+    fn a_failed_managed_view_switches_resets_off_and_keeps_the_other_settings() {
         let live = LiveQuotaConfig::daemon_managed();
         let good = parse(
-            r#"{"codex":{"auto_use_resets":3600},"muse":{"team_id":"team"},"litellm":{"base_url":"https://proxy.example"}}"#,
+            r#"{"codex":{"auto_use_resets":3600},"claude":{"saved_resets":"before_expiry"},
+                "muse":{"team_id":"team"},"litellm":{"base_url":"https://proxy.example"}}"#,
         );
         live.apply_managed(Ok(good.clone()));
         assert_eq!(live.current(), good);
 
         live.apply_managed(Err("test refusal".into()));
-        assert_eq!(live.current(), QuotaConfig::default());
+        let kept = live.current();
+        assert_eq!((kept.muse, kept.litellm), (good.muse, good.litellm));
+        assert_eq!(kept.codex, CodexConfig::default());
+        assert_eq!(kept.claude, ClaudeConfig::default());
+        assert_eq!(live.status().last_error.as_deref(), Some("test refusal"));
     }
 }
