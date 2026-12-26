@@ -800,13 +800,14 @@ publishes a degraded entry carrying a timeout error.
 
 A fetch that exceeds the scheduler's deadline returns no credential
 observation. A vault slot keeps its prior window, and its account if it has one,
-if the current authoritative vault listing shows the same record version the slot
-last observed. It serves that window with `stale.class: "upstream_failed"` and
+if the current authoritative vault listing shows no newer record version than the
+one the slot last observed. (An older one is normal: the vault doesn't list again
+when it refreshes a token.) It serves that window with `stale.class: "upstream_failed"` and
 the timeout does not by itself remove the provider from `completeProviders`.
-Without a matching observed and listed version, or if the listing was only
-retained after an enumeration failure, a previously attributed slot withholds
+If the listing shows a newer version, if one of the two versions is unknown, or if
+the listing was only retained after an enumeration failure, a previously attributed slot withholds
 its old account and window and publishes an unlabelled error instead. A slot
-without an account keeps its window unless the listing shows another version.
+without an account keeps its window unless the listing shows a newer version.
 Local handles cannot use the vault version check.
 
 A non-transient failure is retried after a fixed 300 s

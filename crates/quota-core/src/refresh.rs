@@ -713,7 +713,7 @@ pub fn next_slot_after_attempt(
 /// Fail closed when a fetch ends without a credential observation and the
 /// scheduler cannot verify that the credential is unchanged. A timeout on a
 /// vault handle can use the ordinary transient path instead when the current
-/// authoritative listing confirms the previously observed record version.
+/// authoritative listing shows no newer version than the one observed.
 pub fn next_slot_after_unverified_failure(
     prev: &ProviderSlot,
     provider_name: &str,

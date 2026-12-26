@@ -10825,9 +10825,20 @@ fn assert_timeout_withholds_label(after: &crate::UsageSnapshot) {
 
 #[tokio::test(start_paused = true)]
 async fn vault_timeout_with_matching_listed_version_keeps_label_and_completeness() {
+    assert_timeout_keeps_label(1).await;
+}
+
+/// The vault refreshed the token, and the slot read the new version. The vault
+/// doesn't list again for that, so the listing still shows the version before.
+#[tokio::test(start_paused = true)]
+async fn vault_timeout_after_a_token_refresh_keeps_label_and_completeness() {
+    assert_timeout_keeps_label(2).await;
+}
+
+async fn assert_timeout_keeps_label(observed_version: u64) {
     let after = timeout_after_listing(
         CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
-        Some(1),
+        Some(observed_version),
         Ok(timeout_test_listing(1)),
     )
     .await;

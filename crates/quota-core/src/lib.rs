@@ -2023,8 +2023,8 @@ impl Registry {
         if due.is_empty() {
             return;
         }
-        // A matching record version in a successful listing is evidence that
-        // the vault handle still points at the same account.
+        // A listing that shows no newer record version than the one last read is
+        // evidence that the vault handle still points at the same account.
         let listed_versions = if authoritative_vault_install {
             listed_rows
                 .iter()
@@ -2203,10 +2203,12 @@ impl Registry {
                         .vault_credential_id()
                         .and_then(|id| listed_versions.get(id))
                         .copied();
-                    // Without both versions, only a reading that names no account
-                    // can stay: it claims nobody's identity.
+                    // A lower listed version only means that the vault refreshed the
+                    // token since: a refresh doesn't make it list again. Without
+                    // both versions, only a reading that names no account can stay:
+                    // it claims nobody's identity.
                     let unchanged = match (observed, listed) {
-                        (Some(observed), Some(listed)) => observed == listed,
+                        (Some(observed), Some(listed)) => observed >= listed,
                         _ => prev.account_id().is_none(),
                     };
                     if unchanged {
