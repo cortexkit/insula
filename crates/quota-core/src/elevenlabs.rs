@@ -21,13 +21,11 @@
 //! a fixed window length, so `windowMinutes` is omitted and the consumer paces
 //! on utilization alone.
 //!
-//! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
-//! `ELEVENLABS_API_KEY` was available to fetch a real window. The endpoint, the
-//! `xi-api-key` header, and the `character_count/character_limit/
-//! next_character_count_reset_unix` response shape are ported from CodexBar's
-//! working parser (`Providers/ElevenLabs/ElevenLabsUsageFetcher.swift:24-33,
-//! 192-238`); the test payload mirrors that shape. The shared HTTP transport it
-//! rides (`http.rs`) is itself live-proven via codex + anthropic.
+//! VERIFICATION: the vault lane, the `xi-api-key` header and the response shape are
+//! live-verified (a real key served its character allowance and reset on
+//! 26 December 2026). The refusals are fixture-verified only. The shape was ported
+//! from CodexBar's parser (`Providers/ElevenLabs/ElevenLabsUsageFetcher.swift:24-33,
+//! 192-238`).
 //!
 //! That Swift file exists up to CodexBar v0.63.0 and NO LONGER EXISTS from
 //! v0.64.0: upstream moved this provider into a bundled plugin,

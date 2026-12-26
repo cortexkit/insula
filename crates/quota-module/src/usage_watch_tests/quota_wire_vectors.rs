@@ -614,8 +614,9 @@ provider readings. No keys or account details from a live vault are used.
 - `usage-get-unnamed-sign-in.json`: an unresolved Claude sign-in still prevents
   the named account from being shown or claimed complete.
 - `usage-watch-key-change.json` and `bus-change.json`: the `server` line changes
-  without changing its sibling. The bus notice includes `credential` in its
-  headers and event-key identity while both accountless rows are present.
+  without changing its sibling. The bus notice has the headers and the event key
+  that a provider with one key has; its body names the key. The two rows share
+  one `seq`.
 
 Show one line per entry. Use `(provider, account)` for verified accounts (and
 `personId` for a seat) or `(provider, credentialRef)` for a stored key without
@@ -726,8 +727,8 @@ async fn generated_v6_files() -> Vec<(String, Vec<u8>)> {
                     account_id: None,
                     person_id: None,
                     same_key: match *id {
-                        BARE_KEY | COPIED_KEY => Some("shared-fixture-key".into()),
-                        SERVER_KEY => Some("server-only-fixture-key".into()),
+                        BARE_KEY | COPIED_KEY => Some("9f2c41d07be85a36c1d4e0f7382b6a95".into()),
+                        SERVER_KEY => Some("3b80e5a1f6974c2d8e0a5d61c7f4b392".into()),
                         _ => None,
                     },
                 })

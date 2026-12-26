@@ -1383,7 +1383,8 @@ percentage is lower. This lane does not publish a non-text window or wallet pool
   once; 403s are `credential_rejected` and not reported. 429 and 5xx are
   `upstream_failed` and keep the last reading served. Verified with
   [CodexBar v0.88.3](https://github.com/steipete/CodexBar/blob/v0.88.3/TestsPlugin/ElevenLabsPluginTests.swift)
-  subscription and refusal fixtures and loopback stubs, not a live account. Tests:
+  subscription and refusal fixtures and loopback stubs; the allowance and its reset
+  also with a real key, the refusals not. Tests:
   `a_vault_key_wins_over_the_environment_key`,
   `the_environment_key_works_when_the_vault_has_none`,
   `an_own_environment_address_and_key_belong_together_and_never_touch_vault_keys`,
@@ -3139,8 +3140,8 @@ and local mock servers, not a live account.
 | `accountInfo` | optional `email`, `orgName`, `planType`, and for Claude `subscriptionRenewsAt` / `subscriptionEndsAt`; descriptive only |
 | `source` | the lane that produced the reading ([8.2](#82-source-says-how-a-reading-was-obtained)) |
 | `credentialRef` | the vault record id the reading was fetched with (`apikey:opencode-go`, `oauth:anthropic:<label>`); absent for every non-vault lane |
-| `label` | the user-supplied suffix of `credentialRef`, after the whole family; absent when there is no suffix |
-| `sameKey` | the vault's opaque cross-computer equality marker for the stored key; absent when unavailable |
+| `label` | the user-supplied suffix of `credentialRef`, after the whole family; absent when there is no suffix; at most 512 bytes |
+| `sameKey` | the vault's opaque cross-computer equality marker for the stored key, 32 hex characters (treat anything else as absent); absent when unavailable |
 | `savedResets` | banked quota-reset credits held by this account |
 
 **One line per entry.** Key a verified account by `(provider, account)` and its
@@ -4167,12 +4168,11 @@ a JetStream `PublishReceipt` in its own drain task. A notice contains:
   `account` is the same value as in the body. For Antigravity it is an email
   address, so hide it wherever you hide identifying details.
 
-`credential` (the row's `credentialRef`) appears in **both** the identity object
-and the headers only for an accountless row when that provider has at least two
-accountless entries. With just one accountless entry the identity and header
-shape is unchanged. On a transition between these shapes the bus sends the
-survivors again and discards queued samples of their old shape; it does not send
-extra `usage.watch` notices for unchanged survivors.
+Entries without an `account` have the same headers and message id as ever, also when
+a provider has several of them (one per stored key). They share one `seq`, so a
+message id never repeats and one key's samples can skip numbers. Only the body says
+which key it is, with `credentialRef`: a reader that keeps the newest sample per entry
+uses `(provider, credentialRef)` as its key when `account` is absent.
 
 Fetch the body on insula's management route:
 
@@ -4199,8 +4199,7 @@ The body can identify someone just as `usage.get` can: `account` can be an email
 address, and `credentialRef` can end in a label that was chosen when the credential
 was stored. It is there because an entry without `account` needs it to tell two keys
 of one provider apart ([8.1](#81-fields-on-the-account-not-the-window)). Hide both
-wherever you hide identifying details, including the conditional `credential`
-header and `label`. The body has no organization display name and no token.
+wherever you hide identifying details, and `label` with them. The body has no organization display name and no token.
 
 Bodies live only in process memory: the newest 16 per entry key, with
 a global cap of 1024 bodies. `event_not_found` means unknown, evicted, or from

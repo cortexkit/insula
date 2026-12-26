@@ -28,8 +28,9 @@ pub const EVENTS_GET: &str = "events_get";
 const QUEUE_CAP: usize = 256;
 const BODY_CAP: usize = 1024;
 const PER_ACCOUNT_CAP: usize = 16;
-/// A seat has its own sequence. Accountless entries of a provider share one,
-/// so two entries can't reuse an event id when each is the only one present.
+/// A seat has its own sequence. Accountless entries of a provider share one: an
+/// event id and its headers don't name the credential, because released readers
+/// refuse a member they don't know. The body names it as `credentialRef`.
 type SequenceKey = (String, Option<String>, Option<String>);
 /// (provider, account, person, credential): use the record id only without an account.
 type Key = (String, Option<String>, Option<String>, Option<String>);
@@ -50,7 +51,6 @@ struct Pending {
     newest: u64,
     queue: VecDeque<Sample>,
     current: BTreeMap<Key, Value>,
-    several_accountless: BTreeSet<String>,
     seen: HashMap<Key, Value>,
     complete: BTreeSet<String>,
     reset_use: BTreeMap<&'static str, SavedResetUse>,
@@ -154,23 +154,8 @@ impl QuotaSamples {
         }
         pending.complete = complete;
         pending.reset_use = reset_use;
-        let mut one_accountless = BTreeSet::new();
-        let mut several_accountless = BTreeSet::new();
-        for (provider, account, _, _) in current.keys() {
-            if account.is_none() && !one_accountless.insert(provider) {
-                several_accountless.insert(provider.clone());
-            }
-        }
-        let changed_shape: BTreeSet<_> = pending
-            .several_accountless
-            .symmetric_difference(&several_accountless)
-            .cloned()
-            .collect();
-        let shape_changed = |key: &Key| key.1.is_none() && changed_shape.contains(&key.0);
         let queued = pending.queue.len();
-        pending
-            .queue
-            .retain(|s| current.contains_key(&s.key) && !shape_changed(&s.key));
+        pending.queue.retain(|s| current.contains_key(&s.key));
         self.dropped
             .fetch_add((queued - pending.queue.len()) as u64, Ordering::Relaxed);
         // A removal invalidates a reader's snapshot, but there is no reading
@@ -185,23 +170,17 @@ impl QuotaSamples {
             present
         });
         pending.current = current;
-        pending.several_accountless = several_accountless;
         let changed = pending
             .current
             .iter()
-            .filter_map(|(key, entry)| {
-                let reading_changed = pending.seen.get(key) != Some(entry);
-                (reading_changed || shape_changed(key))
-                    .then(|| (key.clone(), entry.clone(), reading_changed))
-            })
+            .filter(|(key, entry)| pending.seen.get(*key) != Some(*entry))
+            .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>();
-        for (key, entry, reading_changed) in changed {
-            if reading_changed {
-                metadata_changes.remove(&key.0);
-                self.watches
-                    .changed(&key.0, key.1.as_deref(), key.2.as_deref(), key.3.as_deref());
-                pending.seen.insert(key.clone(), entry.clone());
-            }
+        for (key, entry) in changed {
+            metadata_changes.remove(&key.0);
+            self.watches
+                .changed(&key.0, key.1.as_deref(), key.2.as_deref(), key.3.as_deref());
+            pending.seen.insert(key.clone(), entry.clone());
             self.enqueue(&mut pending, key, entry);
         }
         for provider in metadata_changes {
@@ -231,13 +210,6 @@ impl QuotaSamples {
         if let Some(person) = &key.2 {
             identity.insert("person", json!(person));
         }
-        let credential = key
-            .3
-            .as_deref()
-            .filter(|_| pending.several_accountless.contains(&key.0));
-        if let Some(credential) = credential {
-            identity.insert("credential", json!(credential));
-        }
         // These keys are ASCII, values are strings or exact unsigned integers.
         // The sorted map is their JCS spelling, without float rounding
         // that would collapse adjacent process sequences above 2^53.
@@ -260,9 +232,6 @@ impl QuotaSamples {
         }
         if let Some(person) = &key.2 {
             headers.insert("person".into(), person.clone());
-        }
-        if let Some(credential) = credential {
-            headers.insert("credential".into(), credential.to_owned());
         }
         let sample = Sample {
             key,
@@ -767,7 +736,7 @@ mod tests {
         let value = json!({
             "provider":"deepseek", "apiProvider":"deepseek", "credentialRef":id,
             "source":"vault", "fetchedAt":"2026-01-15T12:00:00.000000000+00:00",
-            "sameKey":if id == SERVER { "server-only-fixture-key" } else { "shared-fixture-key" },
+            "sameKey":if id == SERVER { "3b80e5a1f6974c2d8e0a5d61c7f4b392" } else { "9f2c41d07be85a36c1d4e0f7382b6a95" },
             "usage":{"primary":{"usedPercent":percent,"windowMinutes":60,"windowKind":"hourly","resetsAt":"2026-01-15T13:00:00Z"}},
         });
         let mut row: ProviderUsage = serde_json::from_value(value).unwrap();
@@ -789,18 +758,14 @@ mod tests {
         samples.watches.try_next().unwrap();
     }
 
-    fn assert_stored_key_identity(sample: &Sample, id: &str, seq: u64, several: bool) {
-        let mut identity = json!({"provider":"deepseek", "epoch":VECTOR_EPOCH, "seq":seq});
-        let mut headers = Headers::from([
+    fn assert_stored_key_identity(sample: &Sample, id: &str, seq: u64) {
+        let identity = json!({"provider":"deepseek", "epoch":VECTOR_EPOCH, "seq":seq});
+        let headers = Headers::from([
             ("provider".into(), "deepseek".into()),
             ("epoch".into(), VECTOR_EPOCH.into()),
             ("kind".into(), "quota_sampled".into()),
             ("seq".into(), seq.to_string()),
         ]);
-        if several {
-            identity["credential"] = json!(id);
-            headers.insert("credential".into(), id.into());
-        }
         assert_eq!(sample.headers, headers);
         assert_eq!(
             sample.id,
@@ -809,42 +774,40 @@ mod tests {
         assert_eq!(sample.body["credentialRef"], id);
     }
 
+    /// Released readers compute the event id from provider, epoch and sequence
+    /// and refuse unknown headers, so a second stored key must change neither.
     #[tokio::test]
-    async fn stored_key_bus_identity_preserves_legacy_bytes_through_one_two_and_one() {
+    async fn stored_keys_share_one_sequence_and_keep_the_released_headers() {
         let samples = QuotaSamples::new(VECTOR_EPOCH.into());
         let bare = stored_key(BARE, 10.0);
         let server = stored_key(SERVER, 70.0);
         samples.observe(taken(vec![bare.clone()])).await;
-        {
-            let pending = samples.pending.lock().unwrap();
-            assert_stored_key_identity(pending.queue.front().unwrap(), BARE, 1, false);
-        }
+        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 1);
         watch_samples(&samples);
+
+        // A second key is one new sample. The first key's reading didn't change.
         samples
             .observe(taken(vec![bare.clone(), server.clone()]))
             .await;
-        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 2, true);
-        assert_stored_key_identity(&samples.pending.lock().unwrap().queue[0], SERVER, 3, true);
-        let added = samples.watches.try_next().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&added.body).unwrap()["credentialRef"],
-            SERVER
-        );
-        assert!(samples.watches.try_next().is_none());
+        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 2);
+        assert!(samples.pop().is_none());
+        assert_eq!(watched_credential(&samples), SERVER);
 
+        // Its removal publishes nothing, but it is a change of the list.
         samples.observe(taken(vec![bare])).await;
-        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 4, false);
         assert!(samples.pop().is_none());
-        let removed = samples.watches.try_next().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&removed.body).unwrap()["credentialRef"],
-            SERVER
-        );
-        assert!(samples.watches.try_next().is_none());
+        assert_eq!(watched_credential(&samples), SERVER);
 
+        // Alone now, it still can't reuse a number of the other key.
         samples.observe(taken(vec![server])).await;
-        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 5, false);
+        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 3);
         assert!(samples.pop().is_none());
+    }
+
+    fn watched_credential(samples: &QuotaSamples) -> Value {
+        let notice = samples.watches.try_next().unwrap();
+        assert!(samples.watches.try_next().is_none());
+        serde_json::from_slice::<Value>(&notice.body).unwrap()["credentialRef"].clone()
     }
 
     #[tokio::test]
@@ -854,13 +817,14 @@ mod tests {
         samples
             .observe(taken(vec![bare.clone(), stored_key(SERVER, 70.0)]))
             .await;
-        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 1, true);
-        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 2, true);
-        samples
-            .observe(taken(vec![bare, stored_key(SERVER, 75.0)]))
-            .await;
+        assert_stored_key_identity(&samples.pop().unwrap(), BARE, 1);
+        assert_stored_key_identity(&samples.pop().unwrap(), SERVER, 2);
+        // A new figure always comes with a new time; readers keep one per instant.
+        let mut changed = stored_key(SERVER, 75.0);
+        changed.fetched_at = Some("2026-01-15T12:01:00.000000000+00:00".into());
+        samples.observe(taken(vec![bare, changed])).await;
         let sample = samples.pop().unwrap();
-        assert_stored_key_identity(&sample, SERVER, 3, true);
+        assert_stored_key_identity(&sample, SERVER, 3);
         assert!(samples.pop().is_none());
         let bytes = serde_json::to_vec(&json!({"event_key":sample.id, "digest":sample.digest.to_string(), "headers":sample.headers, "body":sample.body})).unwrap();
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
