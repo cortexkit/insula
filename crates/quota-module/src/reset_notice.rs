@@ -3,13 +3,13 @@
 //! whatever becomes of a notice changes nothing about the use.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_bus_trait::ContentDigest;
 use quota_core::saved_resets::{AutomaticUse, Why};
-use quota_core::LOG_TAG;
+use quota_core::{Registry, LOG_TAG};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use crate::ids::NOTICES_MODULE_ID;
@@ -25,8 +25,9 @@ const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LABEL_CHARS: usize = 60;
 
 /// The notice for one use. Its key comes from the request id, so repeating a
-/// use never makes a second notice.
-pub fn notice(used: &AutomaticUse) -> Value {
+/// use never makes a second notice. With `one_of_several` accounts it also says
+/// so when the used one has no label to show.
+pub fn notice(used: &AutomaticUse, one_of_several: bool) -> Value {
     let provider = match used.provider.as_str() {
         quota_core::codex::PROVIDER_NAME => "ChatGPT",
         _ => "Claude",
@@ -35,6 +36,7 @@ pub fn notice(used: &AutomaticUse) -> Value {
         .credential_ref
         .as_deref()
         .and_then(label)
+        .or_else(|| one_of_several.then(|| "the sign-in without a label".to_string()))
         .map(|label| format!(" ({label})"))
         .unwrap_or_default();
     let why = match used.why {
@@ -77,8 +79,8 @@ impl Post for PostRoute {
 }
 
 /// Post one notice, and log one line if that wasn't possible.
-async fn deliver(route: &impl Post, used: &AutomaticUse) {
-    let params = notice(used);
+async fn deliver(route: &impl Post, used: &AutomaticUse, one_of_several: bool) {
+    let params = notice(used, one_of_several);
     let tries = async {
         let mut pause = FIRST_PAUSE;
         loop {
@@ -104,15 +106,17 @@ async fn deliver(route: &impl Post, used: &AutomaticUse) {
 pub fn spawn(
     connection_file: PathBuf,
     claims: Option<ClaimMinter>,
-    mut uses: UnboundedReceiver<AutomaticUse>,
+    registry: Arc<Registry>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let mut uses = registry.automatic_saved_reset_uses();
     tokio::spawn(async move {
         // Its connection is opened with the first notice.
         let route = PostRoute::new(NOTICES_MODULE_ID, connection_file, claims);
         let all = async {
             while let Some(used) = uses.recv().await {
-                deliver(&route, &used).await;
+                let one_of_several = registry.has_several_accounts(&used.provider);
+                deliver(&route, &used, one_of_several).await;
             }
         };
         tokio::select! {
@@ -154,7 +158,7 @@ mod tests {
         // computed outside this crate.
         let key = |provider| format!("saved-reset:{provider}.f07165b64216ae9a");
         assert_eq!(
-            notice(&work),
+            notice(&work, true),
             json!({
                 "title": "A saved reset was used for Claude (second)",
                 "body": "All accounts were at their limit. 1 left.",
@@ -164,7 +168,7 @@ mod tests {
         );
         let expiring = used("codex", Some("chatgpt:openai"), Why::BeforeExpiry, Some(0));
         assert_eq!(
-            notice(&expiring),
+            notice(&expiring, false),
             json!({
                 "title": "A saved reset was used for ChatGPT",
                 "body": "It would have expired soon. None left.",
@@ -173,7 +177,10 @@ mod tests {
             })
         );
         let older = used("codex", None, Why::AccountAtLimit, None);
-        assert_eq!(notice(&older)["body"], "The account was at its limit.");
+        assert_eq!(
+            notice(&older, false)["body"],
+            "The account was at its limit."
+        );
     }
 
     #[test]
@@ -186,11 +193,11 @@ mod tests {
         );
         let mut repeated = first.clone();
         repeated.remaining = None;
-        assert_eq!(notice(&first)["key"], notice(&repeated)["key"]);
+        assert_eq!(notice(&first, false)["key"], notice(&repeated, true)["key"]);
         let mut other = first.clone();
         other.request_id = "another-request".into();
-        assert_ne!(notice(&first)["key"], notice(&other)["key"]);
-        let key = notice(&first)["key"].as_str().unwrap().to_owned();
+        assert_ne!(notice(&first, false)["key"], notice(&other, false)["key"]);
+        let key = notice(&first, false)["key"].as_str().unwrap().to_owned();
         assert!(key.len() <= 128);
         assert!(key
             .chars()
@@ -203,15 +210,23 @@ mod tests {
             "oauth:anthropic:somebody@example.com",
             "oauth:anthropic:two\nlines",
             "oauth:anthropic:",
+            // The first sign-in of a provider.
+            "oauth:anthropic",
         ] {
-            let notice = notice(&used("claude", Some(id), Why::WorkWouldStop, None));
+            let used = used("claude", Some(id), Why::WorkWouldStop, None);
             assert_eq!(
-                notice["title"], "A saved reset was used for Claude",
+                notice(&used, false)["title"],
+                "A saved reset was used for Claude",
+                "{id:?}"
+            );
+            assert_eq!(
+                notice(&used, true)["title"],
+                "A saved reset was used for Claude (the sign-in without a label)",
                 "{id:?}"
             );
         }
         let long = format!("oauth:anthropic:{}", "x".repeat(500));
-        let notice = notice(&used("claude", Some(&long), Why::WorkWouldStop, None));
+        let notice = notice(&used("claude", Some(&long), Why::WorkWouldStop, None), true);
         assert!(notice["title"].as_str().unwrap().chars().count() <= 120);
     }
 
@@ -238,7 +253,7 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let used = used("claude", None, Why::WorkWouldStop, None);
-        deliver(&route, &used).await;
+        deliver(&route, &used, false).await;
         let posted = route.posted.into_inner().unwrap();
         assert!(posted.windows(2).all(|two| two[0] == two[1]));
         (posted.len(), started.elapsed())

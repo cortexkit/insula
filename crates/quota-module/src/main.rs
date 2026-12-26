@@ -476,7 +476,7 @@ async fn run(
     let notices = reset_notice::spawn(
         config.connection_file_path.clone(),
         claims.clone(),
-        registry.automatic_saved_reset_uses(),
+        Arc::clone(&registry),
         refresher_cancel.clone(),
     );
     let refresher = {

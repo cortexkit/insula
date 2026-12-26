@@ -1328,6 +1328,25 @@ impl Registry {
         result.result
     }
 
+    /// Whether `provider` has more than one account, counted like its entries:
+    /// two sign-ins of one account are one, and one that couldn't say whose it is
+    /// may be another.
+    pub fn has_several_accounts(&self, provider: &str) -> bool {
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let accounts: HashSet<_> = store
+            .snapshot()
+            .into_iter()
+            .filter(|(key, slot)| {
+                key.provider == provider && slot.error_class != Some("credential_absent")
+            })
+            .map(|(key, slot)| match slot.account_id() {
+                Some(account) => (account.to_string(), self.codex_seat_person(&key, account)),
+                None => (key.handle.stable_id().to_string(), None),
+            })
+            .collect();
+        accounts.len() > 1
+    }
+
     /// Whether the vault lists `account` for `provider`, or a sign-in was read
     /// as its, whatever became of it since.
     fn holds_account(&self, provider: &str, account: &str) -> bool {

@@ -1276,3 +1276,23 @@ async fn nothing_changes_until_the_vault_sends_a_person() {
     let bytes = std::fs::read_to_string(journal.path()).unwrap();
     assert!(!bytes.contains("person"), "{bytes}");
 }
+
+/// The notice about a used reset names the account only when there are several.
+#[tokio::test]
+async fn several_accounts_are_counted_like_the_rows() {
+    let two_seats = vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ];
+    let one_seat_twice = vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(COPY, Some(FIRST), "active"),
+    ];
+    for (rows, several) in [(two_seats, true), (one_seat_twice, false)] {
+        let registry = seat_registry(SeatProvider::new(listed(rows)));
+        let (shown, _) = published(&registry).await;
+        assert_eq!(registry.has_several_accounts("codex"), several, "{shown:?}");
+        assert_eq!(shown.len() > 1, several);
+        assert!(!registry.has_several_accounts("claude"));
+    }
+}
