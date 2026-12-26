@@ -1004,6 +1004,13 @@ fn next_slot_after_attempt_inner(
                 window_replied_at,
                 next_due_at: completed + poll_interval(provider_name),
                 unread_vault_count: 0,
+                // The poll worked, so an earlier poll's failure is over. A reply
+                // leaves these as they are, so they can still be set here.
+                error_class: None,
+                last_failure_message: None,
+                last_failure_class: None,
+                rate_limited_until: None,
+                retry_count: 0,
                 ..prev.clone()
             };
         }
@@ -1728,6 +1735,46 @@ mod tests {
         assert_eq!(usage.tertiary.unwrap().used_percent, 45.0);
         let extra = usage.extra_rate_windows.unwrap().remove(0);
         assert_eq!(extra.window.unwrap().used_percent, 45.0);
+    }
+
+    /// A reply shows an account as serving again but leaves the failure of the
+    /// poll before it. The next poll that works ends that failure, also when
+    /// another reply overtakes it. Otherwise replies would never again put a poll
+    /// off, and a later failure would wait as if this one had gone on.
+    #[test]
+    fn a_poll_overtaken_by_a_reply_ends_an_earlier_failure() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let read = |at| {
+            let observed = Some(AccountObservation::new(Some("A".into()), Some(1)));
+            FetchAttempt::success(observed, "vault", Usage::default()).with_value_observed_at(at)
+        };
+        let polled_at = Utc::now() - chrono::Duration::seconds(60);
+        let cold = ProviderSlot::due_now(start, incarnation());
+        let healthy = next_slot_after_attempt(&cold, "codex", read(polled_at), start, start);
+        let error = FetchError::Upstream("no connection".into());
+        let failure = FetchAttempt::failure(healthy.observation.clone(), None, error);
+        let mut held = next_slot_after_attempt(&healthy, "codex", failure, start, start);
+        // What an accepted reply changes, here while the next poll runs.
+        held.status = SlotStatus::Fresh;
+        held.failing_since = None;
+        held.failing_since_wall = None;
+        held.last_success_wall = Some(polled_at + chrono::Duration::seconds(50));
+        held.last_call_observation_at = Some(end);
+        assert_eq!(held.last_failure_class, Some(FetchClass::Transient));
+
+        let poll = read(polled_at + chrono::Duration::seconds(49));
+        let mut next = next_slot_after_attempt(&held, "codex", poll, start, end);
+        assert_eq!(next.last_success_wall, held.last_success_wall);
+        assert_eq!(next.last_failure_class, None);
+        assert_eq!((next.error_class, next.retry_count), (None, 0));
+        let last_reply = end + Duration::from_secs(30);
+        next.last_call_observation_at = Some(last_reply);
+        assert_eq!(
+            next.poll_due_at("codex", last_reply, false),
+            last_reply + BASE_INTERVAL,
+            "replies put the poll off again"
+        );
     }
 
     /// The discard path names its reason, because no error will.
