@@ -6144,7 +6144,7 @@ impl CredentialSource for SameAccountVaultSource {
     }
 }
 
-fn write_owner_only_test_file(path: &std::path::Path, body: &[u8]) {
+pub(crate) fn write_owner_only_test_file(path: &std::path::Path, body: &[u8]) {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
