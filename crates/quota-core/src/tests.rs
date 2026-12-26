@@ -575,6 +575,101 @@ fn the_production_boundary_removes_test_modules() {
     }
 }
 
+/// The published form of every provider message in `production` that is written
+/// out where its error is built.
+fn provider_messages(production: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    for site in production.split("FetchError::").skip(1) {
+        let Some((variant, rest)) = site.split_once('(') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("format!(").unwrap_or(rest).trim_start();
+        let Some(literal) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let mut text = String::new();
+        let mut chars = literal.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    // A line that goes on in the next one.
+                    Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
+                    Some(escaped) => text.push(escaped),
+                    None => break,
+                },
+                c => text.push(c),
+            }
+        }
+        let error = match variant {
+            "NoSession" => FetchError::NoSession(text),
+            "CredentialUnusable" => FetchError::CredentialUnusable(text),
+            "NoQuotaReported" => FetchError::NoQuotaReported(text),
+            "LocalSourceUnavailable" => FetchError::LocalSourceUnavailable(text),
+            "Unauthorized" => FetchError::Unauthorized(text),
+            "Upstream" => FetchError::Upstream(text),
+            _ => continue,
+        };
+        messages.push(error.to_string());
+    }
+    messages
+}
+
+/// Whether a published message asks a person to do something.
+fn asks_for_a_step(message: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "Add ", "Ask ", "Give ", "Keep ", "Remove ", "Run ", "Set ", "Sign ", "Store ", "Use ",
+    ];
+    const PHRASES: &[&str] = &[
+        "sign in",
+        "run `",
+        "logout`",
+        "ask the ",
+        "must ",
+        "capture ",
+        "check the ",
+    ];
+    let (_, text) = message.split_once(": ").unwrap_or_default();
+    OPENERS.iter().any(|opener| text.starts_with(opener))
+        || PHRASES
+            .iter()
+            .any(|phrase| text.to_lowercase().contains(phrase))
+}
+
+/// `ck quota` cuts a message after 120 characters. A step that is cut off can't
+/// be followed, so every message that asks for one stays under that with room.
+#[test]
+fn every_message_that_asks_for_a_step_is_short_enough_to_be_read_whole() {
+    let planted = "Err(FetchError::Unauthorized(format!(\n    \"expired; \\\n     sign in\"\n)))";
+    let read = provider_messages(planted);
+    assert_eq!(read, ["unauthorized: expired; sign in"]);
+    assert!(asks_for_a_step(&read[0]));
+
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut asking, mut filled_in, mut too_long) = (0, HashSet::new(), Vec::new());
+    for path in production_sources_under(&src) {
+        let source = std::fs::read_to_string(&path).expect("a readable source file");
+        for message in provider_messages(&production_body(&source)) {
+            if !asks_for_a_step(&message) {
+                continue;
+            }
+            asking += 1;
+            if message.contains('{') {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                filled_in.insert(name);
+            } else if message.chars().count() > 100 {
+                too_long.push(message);
+            }
+        }
+    }
+    assert!(too_long.is_empty(), "{too_long:#?}");
+    assert!(asking > 20, "only {asking} messages were found");
+    // Their own tests measure these with real values.
+    let measured = ["doubao.rs", "vault_handles.rs", "vercel_budget.rs"];
+    assert_eq!(filled_in, HashSet::from(measured.map(str::to_string)));
+}
+
 /// Every production stderr tag must come from the shared crate constant.
 ///
 /// Supervised modules write to one shared log, so a literal prefix in a new

@@ -40,8 +40,8 @@ fn private_ip(ip: IpAddr) -> bool {
 fn base_url(raw: Option<&str>) -> Result<Url, FetchError> {
     let invalid = || {
         FetchError::CredentialUnusable(
-        "set litellm.base_url to HTTPS, or HTTP on localhost, a private/link-local address or a .local host; credentials, query and fragment are not allowed".into(),
-    )
+            "Set litellm.base_url to a plain https:// address, or http:// on your network.".into(),
+        )
     };
     let mut url = Url::parse(raw.unwrap_or_default().trim()).map_err(|_| invalid())?;
     let host = url.host_str().ok_or_else(invalid)?.trim_end_matches('.');

@@ -148,7 +148,7 @@ pub(crate) struct RefusedDeposits {
 
 impl RefusedDeposits {
     /// What to tell the person. Record ids can carry a person's name, so none is
-    /// in it; the health warning lists them.
+    /// in it; `ck auth list` and the health warning show them.
     pub(crate) fn error(&self) -> FetchError {
         let deposits = if self.family.starts_with("cookie:") {
             "web sign-ins"
@@ -156,8 +156,7 @@ impl RefusedDeposits {
             "keys"
         };
         FetchError::CredentialUnusable(format!(
-            "{} {deposits} are stored for this provider, and it can't say whose is whose. \
-             Keep one of them in the vault.",
+            "Keep one of the {} {deposits}: `ck auth list`, `ck auth logout --id <id>`",
             self.count
         ))
     }
@@ -1781,5 +1780,15 @@ mod tests {
         loader.await_first_answer();
         assert_eq!(loader.handle_state(), VaultHandleState::Answered);
         assert_eq!(loader.anthropic_handles().unwrap().len(), 1);
+    }
+
+    /// The way out has to be read whole; `ck quota` cuts long messages.
+    #[test]
+    fn a_conflict_names_the_way_out_in_a_short_message() {
+        for family in ["apikey:deepseek", "cookie:ollama.com"] {
+            let error = RefusedDeposits { family, count: 12 }.error().to_string();
+            assert!(error.contains("`ck auth logout --id <id>`"), "{error}");
+            assert!(error.chars().count() <= 100, "{error}");
+        }
     }
 }

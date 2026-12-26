@@ -294,8 +294,8 @@ async fn old_console_sessions_ask_for_a_new_sign_in_without_being_read() {
         assert!(entry.usage.is_none());
         assert_eq!(entry.api_provider, None);
         let error = entry.error.unwrap();
-        assert!(error.contains("moved to mimo.mi.com"), "{error}");
-        assert!(error.contains("sign in at mimo.mi.com"), "{error}");
+        assert!(error.contains("old console is closed"), "{error}");
+        assert!(error.contains("as cookie:mimo.mi.com"), "{error}");
     }
 }
 

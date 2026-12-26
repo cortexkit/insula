@@ -410,14 +410,14 @@ fn configured_credentials(
             };
             return Ok(Credentials::SigningPair(pair, api_key));
         }
-        (Some(_), None) => Some(("secret access key", SECRET_ACCESS_KEY_ENV)),
-        (None, Some(_)) => Some(("access key id", ACCESS_KEY_ID_ENV)),
+        (Some(_), None) => Some(SECRET_ACCESS_KEY_ENV),
+        (None, Some(_)) => Some(ACCESS_KEY_ID_ENV),
         (None, None) => None,
     };
     if let Some(api_key) = api_key {
         return Ok(Credentials::ArkKey(api_key));
     }
-    // Both messages name the variables rather than describing them. This
+    // Both messages name variables rather than describing them. This
     // provider accepts two different credential schemes under many names, so
     // "no complete credentials found" leaves a reader with nothing to act on
     // and no way to learn which spelling this build reads.
@@ -425,8 +425,11 @@ fn configured_credentials(
     // Interpolated from the constants, so a name added or removed cannot leave
     // the message describing a set that no longer exists.
     Err(match missing_half {
-        Some((half, names)) => FetchError::CredentialUnusable(format!(
-            "the Volcengine signing pair has no {half}: set one of {names:?}"
+        // One name of several is enough to act on, and the list is too long to
+        // be shown whole.
+        Some(names) => FetchError::CredentialUnusable(format!(
+            "Set {} as well. Only half of the key pair is there.",
+            names[0]
         )),
         None => FetchError::NoSession(format!(
             "no Doubao credentials: set one of {API_KEY_ENV:?}, or a \
@@ -1353,8 +1356,9 @@ mod tests {
                 let error = read(&[name]).err().unwrap();
                 assert_eq!(error.error_class(), "credential_unusable", "{name}");
                 let message = error.to_string();
-                assert!(message.contains(&format!("{missing:?}")), "{message}");
+                assert!(message.contains(missing[0]), "{message}");
                 assert!(!message.contains(VALUE), "{message}");
+                assert!(message.chars().count() <= 100, "{message}");
 
                 // An Ark key works alone, whatever stands beside it.
                 assert!(matches!(

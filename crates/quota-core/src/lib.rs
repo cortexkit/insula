@@ -2292,6 +2292,7 @@ impl Registry {
             let mut refused = FetchAttempt::unverified_vault_failure(
                 credential_source::VaultGetError::AuthRequired,
             );
+            refused.name_ended_web_sign_in(&key.handle);
             // Publishing the same verdict every turn would count as another
             // failure each time. Any other failure isn't this verdict.
             let verdict = refused
@@ -2387,6 +2388,9 @@ impl Registry {
                 (&mut outcome, vault.served_version)
             {
                 refresh::note_record_version(attempt, &prev, version);
+            }
+            if let FetchOutcome::Attempt(attempt) = &mut outcome {
+                attempt.name_ended_web_sign_in(&unit.key.handle);
             }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);

@@ -2718,7 +2718,7 @@ impl AntigravityProvider {
                         // Unauthorized publishes credential_rejected without claiming
                         // an HTTP 401, so this semantic refusal is not reported to the vault.
                         return Err(FetchError::Unauthorized(
-                            "Google rejected this login's OAuth client for the account's tier; sign in again to restore quota access".to_string(),
+                            "Google rejects this login's OAuth client for the account's plan; sign in again".to_string(),
                         ));
                     }
                     note_code_assist_shape(&code_assist);

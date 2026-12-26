@@ -7,6 +7,7 @@ const ID: &str = "oauth:anthropic";
 
 /// Claude with one sign-in, which fails every fetch with `error`.
 struct FailingSignIn {
+    id: &'static str,
     error: fn() -> FetchError,
     fetches: Arc<AtomicUsize>,
 }
@@ -18,7 +19,7 @@ impl UsageProvider for FailingSignIn {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
-        Ok(vec![CredentialHandle::scoped(ID, "oauth")])
+        Ok(vec![CredentialHandle::scoped(self.id, "oauth")])
     }
 
     async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
@@ -57,6 +58,7 @@ async fn an_ended_sign_in_replaces_an_earlier_failure() {
     for (error, class) in failures {
         let fetches = Arc::new(AtomicUsize::new(0));
         let provider = FailingSignIn {
+            id: ID,
             error,
             fetches: Arc::clone(&fetches),
         };
@@ -111,6 +113,7 @@ async fn an_ended_sign_in_replaces_an_earlier_failure() {
 #[tokio::test]
 async fn an_ended_sign_in_without_a_listed_account_is_shown_once_without_a_label() {
     let provider = FailingSignIn {
+        id: ID,
         error: || FetchError::ProviderStatus(401, String::new()),
         fetches: Arc::new(AtomicUsize::new(0)),
     };
@@ -185,4 +188,32 @@ async fn an_ended_antigravity_sign_in_is_named_like_its_readings() {
         Some("credential_unusable")
     );
     assert_eq!(entries[0].account.as_deref(), Some("paid@example.test"));
+}
+
+/// `ck auth login` renews an account's sign-in, but not a web session. Both when
+/// the listing says that it has ended and when the vault refuses the read.
+#[tokio::test]
+async fn an_ended_sign_in_names_the_step_that_renews_it() {
+    const WEB: &str = "cookie:claude.ai:synthetic";
+    for (id, step) in [(ID, "`ck auth login`"), (WEB, "`ck auth put`")] {
+        let provider = FailingSignIn {
+            id,
+            error: || FetchError::Decode("not fetched".into()),
+            fetches: Arc::new(AtomicUsize::new(0)),
+        };
+        let row = scoped_row(id, "oauth", 1, "needs_reauth");
+        let source = ScriptedScopedSource::new(vec![Ok(scoped_snapshot(1, vec![row]))]);
+        let registry = scoped_registry(
+            vec![Box::new(provider)],
+            Arc::new(VaultHandleLoader::default()),
+            Arc::new(source),
+        );
+        tick(&registry).await;
+        let listed = registry.get_usage(None).await[0].error.clone().unwrap();
+
+        let mut refused = FetchAttempt::unverified_vault_failure(VaultGetError::AuthRequired);
+        refused.name_ended_web_sign_in(&CredentialHandle::scoped(id, "oauth"));
+        assert_eq!(refused.usage.unwrap_err().to_string(), listed);
+        assert!(listed.contains(step), "{listed}");
+    }
 }

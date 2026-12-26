@@ -101,7 +101,7 @@ fn checked_team(team: &str) -> Result<String, FetchError> {
 fn credential_from_payload(payload: &str) -> Result<BudgetCredential, FetchError> {
     let unusable = |what: &str| {
         FetchError::CredentialUnusable(format!(
-            "the apikey:vercel-budget deposit must be JSON {{\"token\", \"team_id\"}}: {what}"
+            "Store apikey:vercel-budget as JSON with token and team_id: {what}"
         ))
     };
     let value: Value =
@@ -1108,6 +1108,7 @@ mod tests {
             let error = attempt.usage.as_ref().unwrap_err();
             assert_eq!(error.error_class(), "credential_unusable", "{payload}");
             assert!(!error.to_string().contains("fixture-token"), "{payload}");
+            assert!(error.to_string().chars().count() <= 100, "{error}");
             assert!(
                 log.lock().unwrap().is_empty(),
                 "{payload} reached the network"

@@ -81,7 +81,7 @@ async fn a_second_stored_key_is_a_conflict_and_not_an_empty_vault() {
     assert_eq!((&entry.account, &entry.credential_ref), (&None, &None));
     assert!(entry.usage.is_none());
     let error = entry.error.as_deref().unwrap();
-    assert!(error.contains("2 keys are stored"), "{error}");
+    assert!(error.contains("2 keys"), "{error}");
     assert!(!error.contains("apikey:"), "{error}");
     let health = registry.health();
     assert_eq!(health.degraded, [PROVIDER]);

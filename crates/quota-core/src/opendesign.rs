@@ -182,8 +182,7 @@ fn check_status(status: u16) -> Result<(), FetchError> {
         )),
         // Signing in again cannot grant billing permission to the same login.
         403 => Err(FetchError::CredentialUnusable(
-            "OpenDesign login lacks billing access; ask the workspace owner for billing access"
-                .into(),
+            "OpenDesign login lacks billing access; ask the workspace owner for it".into(),
         )),
         _ => Err(FetchError::Upstream(format!(
             "OpenDesign request failed (HTTP {status}); try again later"
@@ -251,7 +250,7 @@ impl UsageProvider for OpenDesignProvider {
             let (jar, source) = self.vault.jar_for(handle).await?;
             if !jar.has_cookie_named(|name| name == SESSION_COOKIE) {
                 return Err(FetchError::NoSession(format!(
-                    "no OpenDesign {SESSION_COOKIE} session cookie {}; sign in before capturing ({})",
+                    "no OpenDesign {SESSION_COOKIE} session cookie {} ({})",
                     crate::cookie_vault::DEPOSIT_PHRASE,
                     jar.session_absence_detail()
                 )));
