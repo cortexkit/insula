@@ -10947,6 +10947,10 @@ async fn assert_timeout_keeps_label(observed_version: u64) {
         Ok(timeout_test_listing(1)),
     )
     .await;
+    assert_timeout_keeps_label_in(&after);
+}
+
+fn assert_timeout_keeps_label_in(after: &crate::UsageSnapshot) {
     let entry = &after.entries[0];
     assert_eq!(entry.account.as_deref(), Some("test-account"));
     assert!(entry.usage.is_some());
@@ -10958,7 +10962,7 @@ async fn assert_timeout_keeps_label(observed_version: u64) {
             .and_then(|stale| stale.class.as_deref()),
         Some("upstream_failed")
     );
-    assert_eq!(complete_set(&after), vec!["claude"]);
+    assert_eq!(complete_set(after), vec!["claude"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -10993,14 +10997,14 @@ async fn timeout_without_vault_version_evidence_withholds_label() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn vault_timeout_with_retained_listing_withholds_label() {
+async fn vault_timeout_while_the_listing_fails_goes_by_the_last_good_one() {
     let after = timeout_after_listing(
         CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
         Some(1),
         Err(VaultGetError::Transient),
     )
     .await;
-    assert_timeout_withholds_label(&after);
+    assert_timeout_keeps_label_in(&after);
 }
 
 fn defer_provider_slots(registry: &Registry, provider: &str, delay: Duration) {
@@ -12737,7 +12741,7 @@ impl Drop for CodexVaultAndLocalLogin {
 }
 
 #[tokio::test]
-async fn two_codex_vault_readings_fail_closed_to_the_healthy_local_login() {
+async fn without_the_vault_the_local_login_serves_its_account_and_the_other_stays_as_stale() {
     let fixture = CodexVaultAndLocalLogin::with_vault_accounts(
         "codex-two-vault-lanes-disconnected",
         "acct-a",
@@ -12771,12 +12775,15 @@ async fn two_codex_vault_readings_fail_closed_to_the_healthy_local_login() {
     tick(&fixture.registry).await;
     let unavailable = fixture.registry.get_usage(Some("codex")).await;
     assert_eq!(used(&unavailable, "acct-a"), Some(21.0));
-    assert!(!unavailable
-        .iter()
-        .any(|row| row.account.as_deref() == Some("acct-b")));
-    assert!(unavailable
-        .iter()
-        .any(|row| row.account.is_none() && row.error.is_some()));
+    assert_eq!(used(&unavailable, "acct-b"), Some(62.0));
+    let stale = |account| {
+        let row = unavailable
+            .iter()
+            .find(|row| row.account.as_deref() == Some(account));
+        row.is_some_and(|row| row.stale.is_some())
+    };
+    assert!(stale("acct-b") && !stale("acct-a"), "{unavailable:?}");
+    assert_eq!(unavailable.len(), 2, "{unavailable:?}");
 }
 
 /// A host that keeps every codex account in the vault and has no local login

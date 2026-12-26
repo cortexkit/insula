@@ -586,6 +586,18 @@ impl VaultHandleLoader {
             .clone()
     }
 
+    /// This record as the last good listing has it.
+    pub(crate) fn listed_row(&self, credential_id: &str) -> Option<ScopedRowState> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rows = &state.snapshot.as_ref()?.rows;
+        rows.iter()
+            .find(|row| row.credential_id == credential_id)
+            .cloned()
+    }
+
     pub fn retained_snapshot_age(&self, now: Instant) -> Option<Duration> {
         self.state
             .lock()

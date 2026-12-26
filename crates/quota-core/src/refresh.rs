@@ -822,8 +822,8 @@ pub fn next_slot_after_attempt(
 
 /// Fail closed when a fetch ends without a credential observation and the
 /// scheduler cannot verify that the credential is unchanged. A timeout on a
-/// vault handle can use the ordinary transient path instead when the current
-/// authoritative listing shows no newer version than the one observed.
+/// vault handle can use the ordinary transient path instead when the vault's
+/// last good listing shows the same sign-in.
 pub fn next_slot_after_unverified_failure(
     prev: &ProviderSlot,
     provider_name: &str,
@@ -2352,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_get_transient_failure_fails_closed_instead_of_stale_serving() {
+    fn a_vault_failure_that_no_listing_vouches_for_keeps_no_account() {
         let t0 = Instant::now();
         let cold = ProviderSlot::due_now(t0, incarnation());
         let good = next_slot_after_attempt(

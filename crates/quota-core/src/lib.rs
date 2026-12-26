@@ -360,6 +360,19 @@ fn credential_ref(key: &SlotKey) -> Option<String> {
         .then(|| key.handle.stable_id().to_string())
 }
 
+/// The account that the vault's listing names for `row`, spelled as the readings
+/// of `provider` name it.
+fn listed_account_id(provider: &str, row: &credential_source::ScopedRowState) -> Option<String> {
+    let account = row.account_id.as_deref()?.trim();
+    if account.is_empty() {
+        None
+    } else if provider == antigravity::PROVIDER_NAME {
+        antigravity::account_key(account)
+    } else {
+        Some(account.to_string())
+    }
+}
+
 /// The entry of a provider whose stored deposits can't be told apart. It names
 /// no account and no record, because it stands for all of them.
 fn refused_deposits_entry(
@@ -2261,24 +2274,38 @@ impl Registry {
         if due.is_empty() {
             return;
         }
-        // A listing that shows no newer record version than the one last read is
-        // evidence that the vault handle still points at the same account.
-        let listed_versions = if authoritative_vault_install {
-            listed_rows
-                .iter()
-                .map(|(id, row)| (id.to_string(), row.record_version))
-                .collect()
-        } else {
-            HashMap::new()
+        self.run_fetches(due, refresh::CONCURRENCY_CAP, cancel, fetch_deadline)
+            .await;
+    }
+
+    /// Whether the vault's last good listing says that the record behind `key` is
+    /// still the sign-in that `prev` was read with, so that its reading may stay
+    /// although this fetch couldn't confirm the account.
+    ///
+    /// A newer version alone doesn't say that somebody else signed in: every
+    /// renewed token brings one. So the listed account and person decide then. An
+    /// older version is normal, because the vault doesn't list again for a renewed
+    /// token. A reading that names no account claims nobody's identity, so it
+    /// stays unless both versions are known and the listed one is newer.
+    fn listing_shows_the_same_sign_in(&self, key: &SlotKey, prev: &ProviderSlot) -> bool {
+        let row = key.handle.vault_credential_id().and_then(|id| {
+            let loader = self.vault_handle_loader.as_ref()?;
+            loader.listed_row(id)
+        });
+        let Some(row) = row else {
+            return prev.account_id().is_none();
         };
-        self.run_fetches(
-            due,
-            refresh::CONCURRENCY_CAP,
-            &listed_versions,
-            cancel,
-            fetch_deadline,
-        )
-        .await;
+        let read = prev.observation.as_ref();
+        match read.and_then(|read| read.record_version) {
+            Some(version) if version >= row.record_version => return true,
+            None if prev.account_id().is_none() => return true,
+            _ => {}
+        }
+        let Some(account) = listed_account_id(&key.provider, &row) else {
+            return false;
+        };
+        prev.account_id() == Some(account.as_str())
+            && read.and_then(|read| read.person_id.clone()) == self.codex_seat_person(key, &account)
     }
 
     /// Publish the failure of each sign-in that the vault lists as ended.
@@ -2309,20 +2336,9 @@ impl Registry {
             else {
                 continue;
             };
-            let account = row
-                .account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|account| !account.is_empty())
-                .and_then(|account| {
-                    // As its readings name it, or the ended sign-in would show
-                    // as an account of its own.
-                    if key.provider == antigravity::PROVIDER_NAME {
-                        antigravity::account_key(account)
-                    } else {
-                        Some(account.to_string())
-                    }
-                });
+            // As its readings name it, or the ended sign-in would show as an
+            // account of its own.
+            let account = listed_account_id(&key.provider, row);
             let listed = provider::AccountObservation {
                 account_id: account.clone(),
                 person_id: account
@@ -2364,13 +2380,11 @@ impl Registry {
     }
 
     /// Fetch the admitted units, at most `at_once` together, and publish each
-    /// reading as it arrives. `listed_versions` are the record versions of a
-    /// vault listing that can be trusted, by credential id.
+    /// reading as it arrives.
     async fn run_fetches(
         &self,
         due: Vec<DueUnit>,
         at_once: usize,
-        listed_versions: &HashMap<String, u64>,
         cancel: &CancellationToken,
         fetch_deadline: Duration,
     ) {
@@ -2430,8 +2444,16 @@ impl Registry {
             {
                 refresh::note_record_version(attempt, &prev, version);
             }
+            let mut kept_without_vault = false;
             if let FetchOutcome::Attempt(attempt) = &mut outcome {
                 attempt.name_ended_web_sign_in(&unit.key.handle);
+                kept_without_vault = vault.withheld
+                    && attempt.usage.is_err()
+                    && prev.account_id().is_some()
+                    && self.listing_shows_the_same_sign_in(&unit.key, &prev);
+                if kept_without_vault {
+                    attempt.credential_resolution = provider::CredentialResolution::Verified;
+                }
             }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);
@@ -2449,22 +2471,7 @@ impl Registry {
                         "fetch exceeded {}ms deadline",
                         fetch_deadline.as_millis()
                     ));
-                    let observed = prev.observation.as_ref().and_then(|o| o.record_version);
-                    let listed = unit
-                        .key
-                        .handle
-                        .vault_credential_id()
-                        .and_then(|id| listed_versions.get(id))
-                        .copied();
-                    // A lower listed version only means that the vault refreshed the
-                    // token since: a refresh doesn't make it list again. Without
-                    // both versions, only a reading that names no account can stay:
-                    // it claims nobody's identity.
-                    let unchanged = match (observed, listed) {
-                        (Some(observed), Some(listed)) => observed >= listed,
-                        _ => prev.account_id().is_none(),
-                    };
-                    if unchanged {
+                    if self.listing_shows_the_same_sign_in(&unit.key, &prev) {
                         next_slot_after_attempt(
                             &prev,
                             &unit.key.provider,
@@ -2495,6 +2502,11 @@ impl Registry {
                 ),
                 FetchOutcome::Cancelled => continue,
             };
+            if kept_without_vault {
+                // The provider wasn't asked, so its pace after repeated failures
+                // doesn't apply: a vault that is back is noticed within a minute.
+                next.next_due_at = completed_at + refresh::BASE_INTERVAL;
+            }
             if vault.unread && !read {
                 refresh::retry_unread_vault(&prev, &mut next, completed_at);
             }

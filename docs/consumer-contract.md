@@ -809,17 +809,20 @@ A transient failure on a slot that has **never** succeeded has nothing to
 serve, so it degrades like any other: a provider whose first fetch times out
 publishes a degraded entry carrying a timeout error.
 
-A fetch that exceeds the scheduler's deadline returns no credential
-observation. A vault slot keeps its prior window, and its account if it has one,
-if the current authoritative vault listing shows no newer record version than the
-one the slot last observed. (An older one is normal: the vault doesn't list again
-when it refreshes a token.) It serves that window with `stale.class: "upstream_failed"` and
-the timeout does not by itself remove the provider from `completeProviders`.
-If the listing shows a newer version, if one of the two versions is unknown, or if
-the listing was only retained after an enumeration failure, a previously attributed slot withholds
+Two kinds of failure don't confirm whose sign-in it was: a fetch that exceeds the
+scheduler's deadline, and one for which the vault didn't hand out the sign-in because
+it was busy, silent, locked or away. A vault slot then keeps its prior window, and its
+account if it has one, if the vault's last good listing shows the same sign-in: its
+record has no newer version than the one the slot last observed, or it still names the
+same account (and, for a split Codex workspace, the same person). An older version is
+normal, because the vault doesn't list again when it refreshes a token, and a newer one
+can come from such a refresh. While the vault can't be listed, the listing before that
+counts. The slot serves that window with `stale.class: "upstream_failed"`, and the
+failure does not by itself remove the provider from `completeProviders`.
+Otherwise a previously attributed slot withholds
 its old account and window and publishes an unlabelled error instead. A slot
-without an account keeps its window unless the listing shows a newer version.
-Local handles cannot use the vault version check.
+without an account keeps its window; at a deadline only if the listing shows no newer
+version. Local handles cannot use the vault's listing.
 
 A non-transient failure is retried after a fixed 300 s
 (`NON_TRANSIENT_BACKOFF`), except that a missing local sign-in
@@ -840,8 +843,9 @@ credential isn't such a case.
 `a_deadline_overrun_is_attributed_to_the_upstream_and_stays_transient`,
 `vault_timeout_with_matching_listed_version_keeps_label_and_completeness`,
 `vault_timeout_with_newer_listed_version_withholds_label`,
+`an_account_stays_as_stale_while_the_vault_withholds_its_sign_in`,
 `timeout_without_vault_version_evidence_withholds_label`,
-`vault_timeout_with_retained_listing_withholds_label`.
+`vault_timeout_while_the_listing_fails_goes_by_the_last_good_one`.
 
 <a id="not-every-degraded-entry-is-a-problem"></a>
 

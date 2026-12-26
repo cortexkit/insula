@@ -2054,9 +2054,9 @@ impl AnthropicProvider {
         {
             Ok(credential) => credential,
             Err(error) => {
-                // Name the failure class: the F1 fence collapses any get error into
-                // "unverified", so without this the cause (dead handle vs transient
-                // vs fail-closed timeout) is invisible when a lane goes dark.
+                // Name the failure class: the attempt only says that the account
+                // wasn't confirmed, so without this nobody sees the cause when a
+                // reading goes stale or disappears.
                 eprintln!(
                     "{LOG_TAG} warning: anthropic vault credential.get failed ({handle_id}): {error:?}"
                 );

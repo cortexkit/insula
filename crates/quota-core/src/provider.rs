@@ -367,10 +367,10 @@ impl FetchAttempt {
                 FetchError::Decode("credential vault rejected the request".to_string())
             }
             // The credential module is not registered on the daemon. For a
-            // per-credential fetch that is retried like an outage: a vault that
-            // disappears mid-life (restarted, briefly removed from the config)
-            // must leave the lane stale-serving its last window and asking
-            // again, not degrade a credential nothing is wrong with.
+            // per-credential fetch that is retried like an outage: while a vault
+            // is away (restarted, briefly removed from the config), the scheduler
+            // keeps the last reading as stale if the last good listing shows the
+            // same sign-in.
             VaultGetError::Unavailable => FetchError::Upstream(
                 "credential vault is not registered on this daemon".to_string(),
             ),

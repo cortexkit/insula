@@ -639,20 +639,9 @@ impl Registry {
         if due.is_empty() {
             return;
         }
-        let listed_versions = self
-            .vault_handle_loader
-            .as_ref()
-            .filter(|loader| loader.enumeration_failure().is_none())
-            .and_then(|loader| loader.snapshot())
-            .map(|listing| {
-                let rows = listing.rows.iter();
-                rows.map(|row| (row.credential_id.clone(), row.record_version))
-                    .collect()
-            })
-            .unwrap_or_default();
         let stop = CancellationToken::new();
         let all = due.len();
-        let fetches = self.run_fetches(due, all, &listed_versions, &stop, refresh::FETCH_DEADLINE);
+        let fetches = self.run_fetches(due, all, &stop, refresh::FETCH_DEADLINE);
         tokio::pin!(fetches);
         if tokio::time::timeout(patience, &mut fetches).await.is_err() {
             stop.cancel();
