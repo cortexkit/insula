@@ -3373,7 +3373,10 @@ These do not count as drops:
 
 - a decrease across an account change (two accounts are not one series);
 - a lower figure in a slot that now holds another allowance, shown by another
-  `modelScope` (a `doubao` slot when a Coding Plan starts or ends);
+  `modelScope` (a `doubao` slot when a Coding Plan starts or ends) or by a
+  `windowMinutes` of another kind (a week in place of a month, for `cursor`; months
+  of different length are one kind). `factory` shows neither, so a Standard pool
+  that starts or ends beside a Core pool can still count as a drop;
 - a decrease on a window that states a continuous `drip` or a stepped `step`
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
@@ -3402,6 +3405,7 @@ because two identity-less credentials cannot be shown to be one account.
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
 `a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
 `a_plan_that_starts_or_ends_is_not_a_quota_drop`,
+`a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
 `the_fold_window_folds_siblings_and_spares_a_later_reset`,
 `the_refresher_attributes_a_drop_to_the_account_it_observed`.
