@@ -476,7 +476,8 @@ fn an_unread_vault_does_not_start_the_fifteen_minutes_of_a_balance_again() {
 async fn a_missing_local_sign_in_is_looked_for_every_minute() {
     let absent = || FetchError::NoSession("nobody signed in".into());
     let broken = || FetchError::CredentialUnusable("no token in it".into());
-    let cases: [(&'static str, fn() -> FetchError, u64); 3] = [
+    type Case = (&'static str, fn() -> FetchError, u64);
+    let cases: [Case; 3] = [
         ("codex", absent, 60),
         ("grok", broken, 300),
         ("jetbrains", absent, 300),

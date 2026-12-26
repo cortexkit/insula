@@ -1387,14 +1387,14 @@ mod tests {
             serde_json::to_value(usage).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        // Preserve the legacy rounding and overage behavior when no pools exist.
+        // Use beyond the limit is a full window, also without pools.
         assert_eq!(
             normalize_usage(br#"{"usage":{"limit":3,"used":4}}"#)
                 .unwrap()
                 .primary
                 .unwrap()
                 .used_percent,
-            133.33
+            100.0
         );
     }
 

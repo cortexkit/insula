@@ -47,7 +47,8 @@ fn listing(
 
 #[tokio::test]
 async fn an_ended_sign_in_replaces_an_earlier_failure() {
-    let failures: [(fn() -> FetchError, &str); 2] = [
+    type Failure = (fn() -> FetchError, &'static str);
+    let failures: [Failure; 2] = [
         (
             || FetchError::ProviderStatus(401, String::new()),
             "credential_rejected",

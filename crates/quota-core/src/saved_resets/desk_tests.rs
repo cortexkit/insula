@@ -1471,8 +1471,13 @@ async fn a_removed_sign_ins_poll_is_forgotten_but_not_after_a_failed_listing() {
     tokio::time::sleep(Duration::from_secs(400)).await;
     assert_eq!(polled(), [A, B]);
 
+    // A turn removes vault sign-ins only by a vault's own listing, and there is no
+    // vault here. So hand the store what such a listing says.
     lock(&fixture.stand.accounts).retain(|(id, _)| *id == A);
     listing_fails.store(false, Ordering::SeqCst);
+    let listed = [CredentialHandle::scoped(A, "oauth")];
+    let listing = crate::store::AuthoritativeHandles::new([("claude", listed.as_slice())]);
+    lock(&fixture.registry.store).reconcile_batch(&listing, crate::scheduler_now());
     tokio::time::sleep(Duration::from_secs(400)).await;
     assert_eq!(polled(), [A]);
     cancel.cancel();

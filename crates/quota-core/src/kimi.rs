@@ -245,10 +245,9 @@ fn detail_used_percent(detail: &KimiUsageDetail) -> Option<f64> {
     }
     let used = if let Some(u) = detail.used.as_deref().and_then(parse_i64) {
         u
-    } else if let Some(rem) = detail.remaining.as_deref().and_then(parse_i64) {
-        limit - rem.clamp(0, limit)
     } else {
-        return None;
+        let rem = detail.remaining.as_deref().and_then(parse_i64)?;
+        limit - rem.clamp(0, limit)
     };
     let used_clamped = used.clamp(0, limit);
     Some((used_clamped as f64 / limit as f64) * 100.0)
