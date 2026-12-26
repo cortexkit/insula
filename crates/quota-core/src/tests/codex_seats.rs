@@ -266,6 +266,10 @@ async fn seats_that_end_after_a_reading_keep_their_people() {
         for entry in entries {
             assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
             assert!(entry.usage.is_none());
+            assert!(
+                entry.fetched_at.is_some(),
+                "the listing names the same seat"
+            );
         }
     }
 }

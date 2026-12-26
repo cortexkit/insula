@@ -931,12 +931,15 @@ replaced, or one the vault has latched. One failure can pass through both
 degraded rows: a vault credential going bad is first refused by the provider
 (`credential_rejected` beside a frozen `fetchedAt`), and once the vault
 reaches its own verdict this module stops calling the provider
-(`credential_unusable`, no `fetchedAt`). So a class change on one account is not
-necessarily a state change, and a disappearing `fetchedAt` does not mean the
-account never worked; it means nothing here may be attributed to the current
-credential.
+(`credential_unusable`). `fetchedAt` stays there as long as the vault's listing
+names the same account, and disappears where it names none or another one. So a
+class change on one account is not necessarily a state change: recognise the
+vault's verdict by `errorClass`, not by `fetchedAt`. And a disappearing `fetchedAt`
+does not mean the account never worked; it means nothing here may be attributed to
+the current credential.
 
 **Proven by:** `a_vault_latch_on_an_identity_less_credential_publishes_a_verdict`,
+`seats_that_end_after_a_reading_keep_their_people`,
 `entries_for_a_never_successful_slot_have_no_fetched_at`,
 `transient_failure_after_degradation_stays_degraded`.
 
