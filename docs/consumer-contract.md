@@ -3369,6 +3369,8 @@ a goodwill grant, a plan change and an upstream correction look the same.
 These do not count as drops:
 
 - a decrease across an account change (two accounts are not one series);
+- a lower figure in a slot that now holds another allowance, shown by another
+  `modelScope` (a `doubao` slot when a Coding Plan starts or ends);
 - a decrease on a window that states a continuous `drip` or a stepped `step`
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
@@ -3396,6 +3398,7 @@ because two identity-less credentials cannot be shown to be one account.
 `a_suspend_shaped_clock_disagreement_is_not_observed_continuously`,
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
 `a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
+`a_plan_that_starts_or_ends_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
 `the_fold_window_folds_siblings_and_spares_a_later_reset`,
 `the_refresher_attributes_a_drop_to_the_account_it_observed`.

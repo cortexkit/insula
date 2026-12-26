@@ -1633,6 +1633,40 @@ mod tests {
         }
     }
 
+    /// A plan that starts or ends changes which plan the slots hold. That is not
+    /// quota coming back. A decrease of the same plan still is.
+    #[test]
+    fn a_plan_that_starts_or_ends_is_not_a_quota_drop() {
+        use crate::quota_drop::{detect, DropObservation};
+        use crate::refresh::{Incarnation, ProviderSlot};
+
+        let plans = |coding: bool, agent_weekly_used: &str| {
+            let coding = normalize_coding_plan(CODING.as_bytes())
+                .unwrap()
+                .filter(|_| coding);
+            let agent = AGENT.replace("8750", agent_weekly_used);
+            combine_plans(coding, normalize_agent_plan(agent.as_bytes()).unwrap()).unwrap()
+        };
+        let drops = |before: Usage, after: Usage| {
+            let now = std::time::Instant::now();
+            let mut slot = ProviderSlot::due_now(now, Incarnation::from_counter(1));
+            slot.entry = Some(ProviderUsage::healthy(PROVIDER_NAME, None, "api", before));
+            slot.last_success_at = Some(now);
+            let base = Duration::from_secs(60);
+            matches!(
+                detect(&slot, &after, Some(Utc::now()), false, now, base),
+                DropObservation::Drop(_)
+            )
+        };
+
+        // The Agent Plan's week is at 80% throughout, the Coding Plan's at 25%.
+        assert!(!drops(plans(false, "28000"), plans(true, "28000")));
+        assert!(!drops(plans(true, "28000"), plans(false, "28000")));
+        for coding in [false, true] {
+            assert!(drops(plans(coding, "28000"), plans(coding, "8750")));
+        }
+    }
+
     #[test]
     fn an_agent_quota_that_is_absent_or_not_positive_is_no_window() {
         for quota in [r#""Quota":0,"#, r#""Quota":-1,"#, r#""Quota":null,"#, ""] {
