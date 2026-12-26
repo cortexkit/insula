@@ -226,22 +226,9 @@ impl Registry {
                     if let Some(update) =
                         matching_window(&windows, held, index, &observation.provider)
                     {
-                        let new_period = guard_window(
-                            held,
-                            update,
-                            incoming,
-                            prev.poll_window_used_percent[index],
-                        )?;
-                        if new_period {
-                            next.poll_window_used_percent[index] = None;
-                        }
-                        if new_period || !only_rounded(held.used_percent, update.used_percent) {
-                            held.used_percent = update.used_percent;
-                        }
-                        // A reply that states no reset keeps the held reset time.
-                        if update.resets_at.is_some() {
-                            held.resets_at = update.resets_at.clone();
-                        }
+                        let poll_used_percent = &mut next.poll_window_used_percent[index];
+                        take_reply(held, update, incoming, poll_used_percent)?;
+                        next.window_replied_at[index] = Some(incoming);
                         matched = true;
                     }
                 }
@@ -277,24 +264,111 @@ impl Registry {
     }
 }
 
+/// Update `held` with what a reply says about it. `poll_used_percent` is the
+/// poll's figure for this window; a new period retires it.
+fn take_reply(
+    held: &mut crate::model::RateWindow,
+    update: &crate::model::RateWindow,
+    incoming: DateTime<Utc>,
+    poll_used_percent: &mut Option<f64>,
+) -> Result<(), &'static str> {
+    let new_period = guard_window(held, update, incoming, *poll_used_percent)?;
+    if new_period {
+        *poll_used_percent = None;
+    }
+    if new_period || !only_rounded(held.used_percent, update.used_percent) {
+        held.used_percent = update.used_percent;
+    }
+    // A reply that states no reset keeps the held reset time.
+    if update.resets_at.is_some() {
+        held.resets_at = update.resets_at.clone();
+    }
+    Ok(())
+}
+
+/// The two windows' figures from a poll, and when a reply last named each.
+type WindowNotes = ([Option<f64>; 2], [Option<DateTime<Utc>>; 2]);
+
+/// Bring a poll that a reply overtook up to date. `held` has the windows as the
+/// replies left them, and `replied_at` says when one last named each of them.
+///
+/// A reply can name one window only. The other one in `held` is from an earlier
+/// poll, so only what was named after `polled_at` counts, and it's checked like
+/// a reply that comes after this poll.
+pub(crate) fn lay_newer_replies_over(
+    polled: &mut crate::model::Usage,
+    polled_at: Option<DateTime<Utc>>,
+    held: &crate::model::Usage,
+    replied_at: [Option<DateTime<Utc>>; 2],
+    provider: &str,
+) -> WindowNotes {
+    let mut poll_used_percent = [None; 2];
+    let mut named_at = [None; 2];
+    let replies = [held.primary.as_ref(), held.secondary.as_ref()];
+    for (index, window) in [&mut polled.primary, &mut polled.secondary]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(window) = window.as_mut() else {
+            continue;
+        };
+        poll_used_percent[index] = Some(window.used_percent);
+        let newer =
+            replies
+                .into_iter()
+                .zip(replied_at)
+                .enumerate()
+                .find_map(|(slot, (reply, at))| {
+                    let (reply, at) = (reply?, at?);
+                    let newer = Some(at) > polled_at
+                        && same_window((slot, reply), (index, &*window), provider);
+                    newer.then_some((reply, at))
+                });
+        let Some((reply, at)) = newer else {
+            continue;
+        };
+        let mut update = reply.clone();
+        // The held reset can be the earlier poll's. Seconds apart it's the same
+        // reset, and then the guard would take the difference for a period.
+        if let (Some(polled), Some(replied)) = (reset_time(window), reset_time(reply)) {
+            if (replied - polled).num_seconds().abs() < 60 {
+                update.resets_at = None;
+            }
+        }
+        if take_reply(window, &update, at, &mut poll_used_percent[index]).is_ok() {
+            named_at[index] = Some(at);
+        }
+    }
+    (poll_used_percent, named_at)
+}
+
 /// Match Codex periods by duration: primary and secondary can swap between
 /// the poll and a reply. Claude's two named periods retain their fixed slots.
+fn same_window(
+    left: (usize, &crate::model::RateWindow),
+    right: (usize, &crate::model::RateWindow),
+    provider: &str,
+) -> bool {
+    if provider == "codex" {
+        left.1.window_minutes.is_some() && left.1.window_minutes == right.1.window_minutes
+    } else {
+        left.0 == right.0
+    }
+}
+
 fn matching_window<'a>(
     windows: &'a crate::model::Usage,
     held: &crate::model::RateWindow,
     index: usize,
     provider: &str,
 ) -> Option<&'a crate::model::RateWindow> {
-    if provider == "codex" {
-        [windows.primary.as_ref(), windows.secondary.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|update| {
-                held.window_minutes.is_some() && update.window_minutes == held.window_minutes
-            })
-    } else {
-        [windows.primary.as_ref(), windows.secondary.as_ref()][index]
-    }
+    [windows.primary.as_ref(), windows.secondary.as_ref()]
+        .into_iter()
+        .enumerate()
+        .find_map(|(slot, update)| {
+            let update = update?;
+            same_window((slot, update), (index, held), provider).then_some(update)
+        })
 }
 
 /// Whether a reply's whole percent only repeats the poll's exact one.
@@ -307,6 +381,11 @@ fn only_rounded(held: f64, update: f64) -> bool {
     held.fract() != 0.0 && update.fract() == 0.0 && update < 100.0 && (update - held).abs() < 1.0
 }
 
+fn reset_time(window: &crate::model::RateWindow) -> Option<DateTime<Utc>> {
+    let stated = DateTime::parse_from_rfc3339(window.resets_at.as_deref()?).ok()?;
+    Some(stated.with_timezone(&Utc))
+}
+
 /// Check the reading, returning whether it establishes a different reset period.
 fn guard_window(
     held: &crate::model::RateWindow,
@@ -314,12 +393,7 @@ fn guard_window(
     incoming: DateTime<Utc>,
     poll_used_percent: Option<f64>,
 ) -> Result<bool, &'static str> {
-    let parse = |s: &Option<String>| {
-        s.as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
-    match (parse(&held.resets_at), parse(&update.resets_at)) {
+    match (reset_time(held), reset_time(update)) {
         (Some(old), Some(new)) if new < old => return Err("window_regressed"),
         (Some(old), Some(new)) if new.timestamp() - old.timestamp() >= 60 && incoming >= old => {
             return Ok(true);
@@ -563,6 +637,18 @@ mod tests {
         let after = registry.get_usage(None).await;
         let usage = after[0].usage.as_ref().unwrap();
         assert_eq!(usage.primary.as_ref().unwrap().used_percent, 20.4);
+        let named = DateTime::from_timestamp_millis(STAMP);
+        assert_eq!(
+            registry
+                .store
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .window_replied_at,
+            [named; 2],
+            "the reply named this window, although its figure stayed"
+        );
         assert_eq!(
             after[0].fetched_at,
             Some(crate::rfc3339_canonical(

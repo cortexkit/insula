@@ -539,3 +539,156 @@ async fn a_reply_only_period_has_no_rounding_allowance_until_polled() {
     );
     assert_eq!(published_weekly(&registry).await, 11.0);
 }
+
+/// Answers each poll with the next of `readings`, a five-hour and a weekly
+/// percent, and holds the answer while `answers` is locked.
+struct SlowPoll {
+    readings: std::sync::Mutex<Vec<Value>>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    answers: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[async_trait::async_trait]
+impl UsageProvider for SlowPoll {
+    fn name(&self) -> &str {
+        "codex"
+    }
+    fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
+        Ok(vec![CredentialHandle::scoped(CREDENTIAL, "oauth")])
+    }
+    async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
+        let usage = self.readings.lock().unwrap().remove(0);
+        let nth = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i64;
+        drop(self.answers.lock().await);
+        let entry: ProviderUsage = serde_json::from_value(json!({
+            "provider":"codex","account":"synthetic-account","source":"oauth","usage":usage
+        }))
+        .unwrap();
+        FetchAttempt::from_provider_usage(Ok(entry))
+            .with_value_observed_at(DateTime::from_timestamp_millis(AT + nth * 1000).unwrap())
+    }
+}
+
+const FIVE_HOURS: i64 = 300;
+const WEEK: i64 = 10080;
+
+fn polled(minutes: i64, percent: f64) -> Value {
+    let resets_at = if minutes == WEEK {
+        "2026-09-30T04:00:00Z"
+    } else {
+        "2026-09-26T06:00:00Z"
+    };
+    json!({"usedPercent":percent,"windowMinutes":minutes,"resetsAt":resets_at})
+}
+
+/// The slot, the length and the percent of each window in a reply.
+type Named = &'static [(&'static str, i64, u32)];
+
+fn reply(at: i64, windows: Named) -> Value {
+    let mut row = json!({"provider":"codex","credentialId":CREDENTIAL,"observedAtMs":at,
+        "headers":{}});
+    for (slot, minutes, percent) in windows {
+        row["headers"][format!("x-codex-{slot}-used-percent")] = json!(percent.to_string());
+        row["headers"][format!("x-codex-{slot}-window-minutes")] = json!(minutes.to_string());
+    }
+    row
+}
+
+/// A poll has read 45% and 95% but isn't finished when a newer reply comes. The
+/// reply wins for the windows that it names. The other one is the poll's, and
+/// later replies are measured against the poll.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_overtakes_a_poll_wins_only_for_the_windows_it_names() {
+    use std::sync::atomic::Ordering;
+    let cases: [(Named, f64, f64); 4] = [
+        (&[("primary", FIVE_HOURS, 60)], 60.0, 95.0),
+        (&[("primary", WEEK, 97)], 45.0, 97.0),
+        (&[("secondary", WEEK, 97)], 45.0, 97.0),
+        (
+            &[("primary", WEEK, 97), ("secondary", FIVE_HOURS, 60)],
+            60.0,
+            97.0,
+        ),
+    ];
+    for (named, five_hours, week) in cases {
+        for swapped in [false, true] {
+            let (first, second) = (polled(FIVE_HOURS, 45.0), polled(WEEK, 95.0));
+            let (first, second) = if swapped {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let (asked, answers) = (std::sync::Arc::default(), std::sync::Arc::default());
+            let registry = Registry::new(vec![Box::new(SlowPoll {
+                readings: std::sync::Mutex::new(vec![
+                    json!({"primary":polled(FIVE_HOURS, 40.0),"secondary":polled(WEEK, 40.0)}),
+                    json!({"primary":first,"secondary":second}),
+                ]),
+                asked: std::sync::Arc::clone(&asked),
+                answers: std::sync::Arc::clone(&answers),
+            })]);
+            let cancel = CancellationToken::new();
+            registry.refresh_tick(&cancel).await;
+            tokio::time::advance(std::time::Duration::from_secs(61)).await;
+            let held = answers.lock().await;
+            let meanwhile = async {
+                while asked.load(Ordering::SeqCst) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                let row = reply(AT + 2000, named);
+                let result = registry.observe_calls(ObservationWriter::Broca, vec![row]);
+                assert_eq!(result.accepted, 1, "{named:?}");
+                drop(held);
+            };
+            tokio::join!(registry.refresh_tick(&cancel), meanwhile);
+
+            let entry = registry.get_usage(None).await.remove(0);
+            assert!(entry.stale.is_none());
+            assert_eq!(
+                entry.fetched_at,
+                DateTime::from_timestamp_millis(AT + 2000).map(crate::rfc3339_canonical)
+            );
+            let usage = entry.usage.unwrap();
+            for (minutes, percent) in [(FIVE_HOURS, five_hours), (WEEK, week)] {
+                let window = [&usage.primary, &usage.secondary]
+                    .into_iter()
+                    .flatten()
+                    .find(|window| window.window_minutes == Some(minutes))
+                    .unwrap();
+                assert_eq!(window.used_percent, percent, "{named:?} {minutes}");
+            }
+            ignored(
+                &registry,
+                ObservationWriter::Broca,
+                reply(AT + 3000, &[("primary", WEEK, 50)]),
+                "window_regressed",
+            );
+        }
+    }
+}
+
+/// The poll has seen the next period, and the reply still speaks of the last
+/// one. Its figure doesn't belong to the poll's reset.
+#[test]
+fn a_newer_reply_about_an_ended_period_leaves_the_polls_window() {
+    let at = |seconds| DateTime::from_timestamp(AT / 1000 + seconds, 0);
+    let usage = |percent: f64, resets_at: &str| -> crate::model::Usage {
+        serde_json::from_value(json!({"primary":
+            {"usedPercent":percent,"windowMinutes":FIVE_HOURS,"resetsAt":resets_at}}))
+        .unwrap()
+    };
+    for (poll_reset, percent, baseline) in [
+        ("2026-09-26T11:00:00Z", 1.0, 1.0),
+        // The same reset a second later isn't another period.
+        ("2026-09-26T06:00:01Z", 41.0, 1.0),
+    ] {
+        let mut polled = usage(1.0, poll_reset);
+        let held = usage(41.0, "2026-09-26T06:00:00Z");
+        let replied_at = [at(2), None];
+        let (floor, _) = lay_newer_replies_over(&mut polled, at(1), &held, replied_at, "codex");
+        let window = polled.primary.unwrap();
+        assert_eq!(window.used_percent, percent, "{poll_reset}");
+        assert_eq!(window.resets_at.as_deref(), Some(poll_reset));
+        assert_eq!(floor, [Some(baseline), None]);
+    }
+}
