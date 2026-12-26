@@ -569,10 +569,12 @@ fn emails_match(expected: Option<&str>, local: Option<&str>) -> bool {
     expected.eq_ignore_ascii_case(local)
 }
 
-/// The published account id. Every lane names the account by its address, in the
-/// spelling that lane has, so an address is put in lower case: two spellings of
-/// one address would be published as two accounts with one allowance each. An id
-/// that isn't an address stays as it is.
+/// The id by which this module tells accounts apart. Each lane has the address in
+/// its own spelling, so an address is put in lower case: two spellings of one
+/// address would be published as two accounts with one allowance each. An id that
+/// isn't an address stays as it is.
+///
+/// It isn't always the published id, see `Registry::published_account`.
 pub(crate) fn account_key(id: &str) -> Option<String> {
     let id = id.trim();
     if id.is_empty() {
@@ -3169,6 +3171,9 @@ impl UsageProvider for AntigravityProvider {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::credential_source::{ScopedRowState, ScopedSnapshot};
 
     /// A Workspace login's summary, as Google sent it on 19 Dec 2026: both
     /// groups present, no buckets, the charge stated only in prose.
@@ -3888,64 +3893,161 @@ mod tests {
         assert_eq!(mock.quota_requests.load(Ordering::Relaxed), 0);
     }
 
-    /// The sidebar and the vault can spell one address differently. Its allowance
-    /// is published once, and each lane still shows its own spelling.
-    #[tokio::test]
-    async fn one_address_in_two_spellings_is_one_account() {
-        let checked_at = (Utc::now() - chrono::Duration::minutes(5)).timestamp_millis();
-        let account = |email| super::plugin_lane_tests::sidebar_account_json(email, checked_at);
-        let (mut provider, _home) = super::plugin_lane_tests::sidebar_fixture(
-            "two-spellings",
-            serde_json::json!([account("Paid@Example.Test"), account("other@example.test")]),
-        );
-        let loader = Arc::new(crate::vault_handles::VaultHandleLoader::default());
-        loader.install_rows_for_test(&[("antigravity:google:paid", "oauth")]);
-        provider.handle_loader = loader;
-        provider.credential_source = Some(Arc::new(PreflightVaultSource {
-            project: None,
-            email: Some("PAID@example.test".to_string()),
-            reports: Arc::new(AtomicUsize::new(0)),
-        }));
+    /// A vault that lists `rows` and serves each of them.
+    struct ListingVault(Arc<Mutex<Vec<ScopedRowState>>>);
 
-        for (handle, spelling) in [
-            (
-                CredentialHandle::Named("plugin:Paid@Example.Test".into()),
-                "Paid@Example.Test",
-            ),
-            (
-                CredentialHandle::scoped("antigravity:google:paid", "oauth"),
-                "PAID@example.test",
-            ),
-        ] {
-            let attempt = provider.fetch_handle(&handle).await;
-            assert_eq!(
-                attempt.observed.unwrap().account_id.as_deref(),
-                Some("paid@example.test")
-            );
-            assert_eq!(
-                attempt.account_info.unwrap().email.as_deref(),
-                Some(spelling)
-            );
+    #[async_trait]
+    impl CredentialSource for ListingVault {
+        async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
+            Ok(ScopedSnapshot {
+                grants: 1,
+                rows: self.0.lock().unwrap().clone(),
+            })
         }
 
-        let registry = crate::Registry::new(vec![Box::new(provider)]);
+        async fn get_scoped(
+            &self,
+            id: &str,
+            _: u64,
+        ) -> Result<crate::credential_source::VaultCredential, VaultGetError> {
+            let rows = self.0.lock().unwrap();
+            let row = rows.iter().find(|row| row.credential_id == id);
+            let row = row.ok_or(VaultGetError::NotFound)?;
+            Ok(crate::credential_source::VaultCredential {
+                person_id: None,
+                payload: b"mock-token".to_vec(),
+                expires_at_ms: None,
+                record_version: row.record_version,
+                account_id: row.account_id.clone(),
+                email: row.account_id.clone(),
+                org_name: None,
+                project_id: None,
+            })
+        }
+    }
+
+    /// Active Antigravity records with these ids and addresses.
+    fn listed_as(records: &[(&str, &str)]) -> Vec<ScopedRowState> {
+        records
+            .iter()
+            .map(|(id, address)| ScopedRowState {
+                credential_id: format!("antigravity:google:{id}"),
+                credential_type: "oauth".to_string(),
+                record_version: 1,
+                state: "active".to_string(),
+                account_id: Some((*address).to_string()),
+                person_id: None,
+            })
+            .collect()
+    }
+
+    /// A registry with `provider` and a vault that lists `rows`.
+    fn beside_vault(
+        mut provider: AntigravityProvider,
+        rows: &Arc<Mutex<Vec<ScopedRowState>>>,
+    ) -> crate::Registry {
+        let vault: Arc<dyn CredentialSource> = Arc::new(ListingVault(Arc::clone(rows)));
+        let loader = Arc::new(crate::vault_handles::VaultHandleLoader::default());
+        provider.handle_loader = Arc::clone(&loader);
+        provider.credential_source = Some(Arc::clone(&vault));
+        let mut registry = crate::Registry::new(vec![Box::new(provider)]);
+        registry.attach_vault_handle_loader(loader);
+        registry.attach_credential_source(vault);
         registry
-            .refresh_tick(&tokio_util::sync::CancellationToken::new())
-            .await;
-        let mut accounts: Vec<_> = registry
-            .get_usage(None)
-            .await
-            .into_iter()
-            .map(|entry| entry.account)
-            .collect();
+    }
+
+    /// The names of the published accounts, sorted.
+    async fn published(registry: &crate::Registry) -> Vec<String> {
+        let entries = registry.get_usage(None).await;
+        let mut accounts: Vec<_> = entries.into_iter().filter_map(|e| e.account).collect();
         accounts.sort();
-        assert_eq!(
-            accounts,
-            [
-                Some("other@example.test".to_string()),
-                Some("paid@example.test".to_string())
-            ]
+        accounts
+    }
+
+    /// The sidebar and the vault can spell one address differently. Its allowance
+    /// is published once, under the vault's name for it, and stays one entry
+    /// through every change of the listing, before any lane is read again.
+    #[tokio::test]
+    async fn one_address_in_several_spellings_is_one_account_named_by_the_vault() {
+        let checked_at = (Utc::now() - chrono::Duration::minutes(5)).timestamp_millis();
+        let account = |email| super::plugin_lane_tests::sidebar_account_json(email, checked_at);
+        let (provider, _home) = super::plugin_lane_tests::sidebar_fixture(
+            "two-spellings",
+            serde_json::json!([account("Paid@Example.Test"), account("Other@example.test")]),
         );
+        let rows = Arc::new(Mutex::new(listed_as(&[("b", "PAID@example.test")])));
+        let registry = beside_vault(provider, &rows);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        registry.refresh_tick(&cancel).await;
+        // An address that only the sidebar has goes out in lower case.
+        assert_eq!(
+            published(&registry).await,
+            ["PAID@example.test", "other@example.test"]
+        );
+        // The email beside the name stays as the lane has it.
+        let entries = registry.get_usage(None).await;
+        let other = entries
+            .iter()
+            .find(|entry| entry.account.as_deref() == Some("other@example.test"));
+        let info = other.unwrap().account_info.as_ref().unwrap();
+        assert_eq!(info.email.as_deref(), Some("Other@example.test"));
+
+        type Change<'a> = (&'a [(&'a str, &'a str)], &'a str);
+        let changes: [Change; 3] = [
+            // Two records of one address: the id that sorts first decides, not the
+            // order of the listing.
+            (
+                &[("b", "PAID@example.test"), ("a", "paid@Example.test")],
+                "paid@Example.test",
+            ),
+            (&[("b", "PAID@example.test")], "PAID@example.test"),
+            // Out of the vault, the sidebar's lane is left.
+            (&[], "paid@example.test"),
+        ];
+        for (records, name) in changes {
+            *rows.lock().unwrap() = listed_as(records);
+            registry.refresh_tick(&cancel).await;
+            let mut expected = [name, "other@example.test"];
+            expected.sort_unstable();
+            assert_eq!(published(&registry).await, expected, "{records:?}");
+        }
+    }
+
+    /// A record of returned quota is joined to its row by the account's name.
+    #[tokio::test]
+    async fn a_quota_drop_names_the_account_as_its_row_does() {
+        let account = |minutes, mostly_used: bool| {
+            let checked_at = (Utc::now() - chrono::Duration::minutes(minutes)).timestamp_millis();
+            let mut account =
+                super::plugin_lane_tests::sidebar_account_json("Paid@Example.Test", checked_at);
+            if mostly_used {
+                account["quota"]["gemini"]["windows"][1]["remainingFraction"] =
+                    serde_json::json!(0.2);
+            }
+            account
+        };
+        let (provider, _home) = super::plugin_lane_tests::sidebar_fixture(
+            "drop-name",
+            serde_json::json!([account(5, true)]),
+        );
+        let sidebar = sidebar_path(&provider.env_lookup).unwrap();
+        let rows = Arc::new(Mutex::new(listed_as(&[("paid", "PAID@example.test")])));
+        let registry = beside_vault(provider, &rows);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        registry.refresh_tick(&cancel).await;
+
+        let mut roster: Value = serde_json::from_slice(&std::fs::read(&sidebar).unwrap()).unwrap();
+        roster["accounts"] = serde_json::json!([account(4, false)]);
+        std::fs::write(&sidebar, roster.to_string()).unwrap();
+        crate::tests::force_due(&registry, PROVIDER_NAME);
+        registry.refresh_tick(&cancel).await;
+
+        let page = registry.drop_page(None).await;
+        assert!(!page.drops.is_empty());
+        for drop in &page.drops {
+            assert_eq!(drop.account.as_deref(), Some("PAID@example.test"));
+        }
+        assert_eq!(published(&registry).await, ["PAID@example.test"]);
     }
 
     #[test]

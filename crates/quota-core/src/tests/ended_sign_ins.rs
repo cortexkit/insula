@@ -161,10 +161,10 @@ impl UsageProvider for EndedAntigravity {
     }
 }
 
-/// Antigravity's readings name an account by its address in lower case, so its
-/// ended sign-in must as well.
+/// Other modules find the account by comparing its published name with the vault's
+/// listing byte for byte, so the capitals stay.
 #[tokio::test]
-async fn an_ended_antigravity_sign_in_is_named_like_its_readings() {
+async fn an_ended_antigravity_sign_in_keeps_the_vaults_spelling() {
     let source = ScriptedScopedSource::new(vec![Ok(scoped_snapshot(
         1,
         vec![ScopedRowState {
@@ -184,5 +184,5 @@ async fn an_ended_antigravity_sign_in_is_named_like_its_readings() {
         entries[0].error_class.as_deref(),
         Some("credential_unusable")
     );
-    assert_eq!(entries[0].account.as_deref(), Some("paid@example.test"));
+    assert_eq!(entries[0].account.as_deref(), Some("Paid@Example.Test"));
 }

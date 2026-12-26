@@ -181,6 +181,24 @@ impl CodexWorkspacePeople {
     }
 }
 
+/// The rows of the installed listing routed to the registry provider `provider`.
+fn provider_rows<'a>(state: &'a LoaderState, provider: &str) -> Vec<&'a ScopedRowState> {
+    let (Some(kind), Some(snapshot)) = (provider_kind(provider), state.snapshot.as_ref()) else {
+        return Vec::new();
+    };
+    let mapped_ids: HashSet<&str> = state
+        .mapped
+        .for_provider(kind)
+        .iter()
+        .filter_map(CredentialHandle::vault_credential_id)
+        .collect();
+    snapshot
+        .rows
+        .iter()
+        .filter(|row| mapped_ids.contains(row.credential_id.as_str()))
+        .collect()
+}
+
 /// The rows of the installed listing routed to Codex for the workspace
 /// `account_id`, compared after the same normalisation the provider applies.
 fn codex_workspace_rows<'a>(state: &'a LoaderState, account_id: &str) -> Vec<&'a ScopedRowState> {
@@ -613,28 +631,35 @@ impl VaultHandleLoader {
     /// about which handles are currently enumerable, so it survives a failed
     /// listing (a vault restart) exactly when it is most needed.
     pub fn account_ids_for_provider(&self, provider: &str) -> Vec<String> {
-        let Some(kind) = provider_kind(provider) else {
-            return Vec::new();
-        };
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(snapshot) = state.snapshot.as_ref() else {
-            return Vec::new();
-        };
-        let mapped_ids: HashSet<&str> = state
-            .mapped
-            .for_provider(kind)
-            .iter()
-            .filter_map(CredentialHandle::vault_credential_id)
-            .collect();
-        snapshot
-            .rows
-            .iter()
-            .filter(|row| mapped_ids.contains(row.credential_id.as_str()))
+        provider_rows(&state, provider)
+            .into_iter()
             .filter_map(|row| row.account_id.clone())
             .collect()
+    }
+
+    /// The listed account id of `provider` that `is_it` accepts, byte for byte as
+    /// the vault reports it. If several rows spell it differently, the one whose
+    /// credential id sorts first decides, whatever order the vault lists them in.
+    /// Rows are chosen as in [`Self::account_ids_for_provider`].
+    pub(crate) fn listed_account(
+        &self,
+        provider: &str,
+        is_it: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        provider_rows(&state, provider)
+            .into_iter()
+            .filter_map(|row| Some((&row.credential_id, row.account_id.as_ref()?)))
+            .filter(|(_, account)| is_it(account))
+            .min()
+            .map(|(_, account)| account.clone())
     }
 
     /// Who the people of the Codex workspace `account_id` are, as the vault's
