@@ -10,7 +10,6 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 
 use crate::provider::CredentialHandle;
-use crate::vault_handles::RefusedDeposits;
 
 /// How many drop records the ring holds.
 ///
@@ -57,13 +56,12 @@ pub struct DropRecord {
     /// event count was four.
     ///
     /// The same key `usage.get` entries carry, so drops join to entries without a
-    /// second mapping. Absent where the credential resolves no identity (browser
-    /// cookies, a token with no account claim), which is honest rather than
-    /// convenient: two identity-less credentials for one provider genuinely
-    /// cannot be told apart from here, and a consumer needs to know that rather
-    /// than be handed a fabricated discriminator.
+    /// second mapping. Absent when the credential resolves no account.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The vault record when there is no account to name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
     /// The person within `account` the decrease was observed for, for a
     /// ChatGPT workspace published one row per person; the same `personId`
     /// the `usage.get` row carries. Absent everywhere else.
@@ -179,7 +177,6 @@ pub struct SlotStore {
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
     /// Providers whose stored deposits can't be told apart, as of the last turn.
-    refused_deposits: HashMap<String, RefusedDeposits>,
     created_at: Instant,
     last_tick_at: Option<Instant>,
     next_incarnation: u128,
@@ -287,7 +284,6 @@ impl SlotStore {
             reply_identities: HashMap::new(),
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
-            refused_deposits: HashMap::new(),
             created_at: now,
             last_tick_at: None,
             next_incarnation: 1,
@@ -341,20 +337,6 @@ impl SlotStore {
         for (provider, handles) in &authoritative.ordered {
             self.insert_missing(provider, handles, now);
         }
-    }
-
-    /// Record which providers have deposits that can't be told apart. Called after
-    /// [`Self::reconcile_batch`]: their refused handles are gone by then, but the
-    /// accounts behind them still exist, so the enumeration can't count as the
-    /// whole account set.
-    pub(crate) fn note_refused_deposits(&mut self, refused: HashMap<String, RefusedDeposits>) {
-        self.enumerated_ok
-            .retain(|provider| !refused.contains_key(provider));
-        self.refused_deposits = refused;
-    }
-
-    pub(crate) fn refused_deposits(&self) -> &HashMap<String, RefusedDeposits> {
-        &self.refused_deposits
     }
 
     /// Give handles a failed enumeration still knows about a slot, without
@@ -624,7 +606,7 @@ impl SlotStore {
         account: Option<&str>,
         observed_continuously: bool,
     ) {
-        self.record_seat_quota_drop(provider, account, None, observed_continuously);
+        self.record_seat_quota_drop(provider, account, None, None, observed_continuously);
     }
 
     /// Record one observed decrease for one seat of an account: `person` is the
@@ -639,6 +621,7 @@ impl SlotStore {
         provider: &str,
         account: Option<&str>,
         person: Option<&str>,
+        credential: Option<&str>,
         observed_continuously: bool,
     ) {
         let now = Utc::now();
@@ -682,7 +665,7 @@ impl SlotStore {
                 return;
             }
         }
-        self.push_drop_record(provider, account, person, observed_continuously);
+        self.push_drop_record(provider, account, person, credential, observed_continuously);
         *self
             .quota_drops_by_provider
             .entry(provider.to_string())
@@ -713,6 +696,7 @@ impl SlotStore {
         provider: &str,
         account: Option<&str>,
         person: Option<&str>,
+        credential: Option<&str>,
         observed_continuously: bool,
     ) {
         let record = DropRecord {
@@ -725,6 +709,7 @@ impl SlotStore {
             at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
             provider: provider.to_string(),
             account: account.map(str::to_string),
+            credential_ref: credential.filter(|_| account.is_none()).map(str::to_owned),
             person_id: person.map(str::to_string),
             observed_continuously,
         };
@@ -784,10 +769,10 @@ mod tests {
     #[test]
     fn drops_of_two_seats_of_one_workspace_are_two_events() {
         let mut store = SlotStore::new(Instant::now());
-        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-1"), true);
-        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-1"), None, true);
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), None, true);
         // Two sign-ins of the same seat still fold.
-        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), true);
+        store.record_seat_quota_drop("codex", Some("workspace-1"), Some("person-2"), None, true);
         assert_eq!(store.drop_log.len(), 2, "each seat has its own allowance");
         let wire = serde_json::to_value(&store.drop_log).unwrap();
         assert_eq!(wire[0]["personId"], "person-1");
@@ -937,6 +922,30 @@ mod tests {
         );
         let named = serde_json::to_value(&page.drops[0]).expect("serialises");
         assert_eq!(named.get("account"), Some(&serde_json::json!("acct-1")));
+    }
+
+    #[test]
+    fn vault_key_drops_name_the_credential_without_folding_siblings() {
+        let mut store = SlotStore::new(Instant::now());
+        for id in ["apikey:deepseek", "apikey:deepseek:server"] {
+            store.record_seat_quota_drop("deepseek", None, None, Some(id), true);
+        }
+        store.record_seat_quota_drop(
+            "openrouter",
+            Some("fixture-account"),
+            None,
+            Some("apikey:openrouter"),
+            true,
+        );
+        let page = serde_json::to_value(store.drop_page(None)).unwrap();
+        let drops = page["drops"].as_array().unwrap();
+        assert_eq!(drops.len(), 3);
+        assert_eq!(drops[0]["credentialRef"], "apikey:deepseek");
+        assert_eq!(drops[1]["credentialRef"], "apikey:deepseek:server");
+        assert!(drops[0].get("account").is_none());
+        assert!(drops[1].get("account").is_none());
+        assert_eq!(drops[2]["account"], "fixture-account");
+        assert!(drops[2].get("credentialRef").is_none());
     }
 
     /// A cursor older than the ring reports its loss instead of reading empty.

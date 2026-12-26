@@ -225,6 +225,7 @@ pub fn bound_wire_strings(entries: &mut [ProviderUsage]) {
 
     for entry in entries {
         bound(&mut entry.account);
+        bound(&mut entry.label);
         if let Some(info) = entry.account_info.as_mut() {
             bound(&mut info.email);
             bound(&mut info.org_name);

@@ -104,11 +104,12 @@ A sign-in with any other id isn't read, also when `ck auth login` offers it. For
 example, insula doesn't read the Meta Muse sign-in (`oauth:meta`). `ck auth list`
 shows the ids in your vault.
 
-Most API keys and web sessions don't say whose they are, and the suffix is only a
-label. Keep one deposit in such a family. With several, insula reads none of them
-and no local or environment key instead, and the provider's entry asks you to keep
-one. As soon as one is left, insula reads it again. See the
-[consumer contract](consumer-contract.md#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault).
+Most API keys and web sessions don't say whose they are. Each deposit is read
+independently, and the suffix is a display label, not a verified owner. Keep
+the readings separate: two keys may belong to one account. Vault deposits take
+precedence over ordinary local fallback; a key deliberately configured with an
+address of its own still goes first. See the
+[consumer contract](consumer-contract.md#81-fields-on-the-account-not-the-window).
 
 ### Tripo API keys
 
@@ -116,24 +117,21 @@ Deposit the plain API key as `apikey:tripo` or `apikey:tripo:<account>`. It is
 sent as a Bearer token only to `openapi.tripo3d.ai` for the read-only account
 balance endpoint. No browser session is needed, and insula does not read
 `TRIPO_API_KEY` from the environment. The suffix labels a credential, not an
-account identity; deposit only one Tripo key, because multiple identity-less
-deposits in this family are refused by the handle loader. Available credits and
+account identity. Available credits and
 frozen reservations are separate pools;
 see the [consumer contract](consumer-contract.md#717-tripo-available-credits-and-frozen-reservations).
 
 SiliconFlow's regional families use their models.dev names. An account suffix
 does not select a region: `apikey:siliconflow:china` still goes only to the
 International `.com` API. There is no origin override, region probing or local
-credential fallback. Each region follows the API-key routing guard that refuses
-multiple deposits in one family; a suffix labels a deposit, not a verified owner.
+credential fallback. A suffix labels a deposit, not a verified owner.
 
 ### Meshy API keys
 
 Deposit the plain API key as `apikey:meshy` or `apikey:meshy:<account>`, or set
 `MESHY_API_KEY`. A deposit replaces the environment key. The key is sent as a
 Bearer token only to `api.meshy.ai` for the read-only balance endpoint. The
-suffix labels the deposit, not an account identity, so deposit only one Meshy
-key: several deposits in this family are refused. See the
+suffix labels the deposit, not an account identity. See the
 [consumer contract](consumer-contract.md#724-meshy-api-credit-balance).
 
 ### TrustedRouter API keys
@@ -164,7 +162,7 @@ Create a key at `https://console.sakana.ai/api-keys` and deposit it as
 `apikey:sakana` or `apikey:sakana:<account>`, or set `CODEXBAR_SAKANA_API_KEY`,
 the variable CodexBar reads. The vault deposit takes
 precedence over the variable. The suffix labels the
-deposit, not an account identity; deposit only one Sakana key per host. The key
+deposit, not an account identity. Each key
 is sent only to `api.sakana.ai`.
 
 A key replaces the `SAKANA_COOKIE` billing-page session, even when the key is
@@ -188,18 +186,17 @@ The key needs ElevenLabs' `user_read` permission to read the subscription. A key
 restricted to other endpoints is still a live key: a refusal naming
 `missing_permissions` or `insufficient_permissions` is `credential_rejected`, and
 insula does not tell the vault the key died. Only other 401s on a vault key are
-reported to the vault. Like other API-key families, several deposits of
-`apikey:elevenlabs` are refused until one is left. See the
+reported to the vault. See the
 [consumer contract](consumer-contract.md#provider-specific-window-shapes).
 
 ### Xiaomi MiMo Token Plan keys
 
-Deposit one plain Token Plan key under `apikey:xiaomi-token-plan-cn` or
+Deposit a plain Token Plan key under `apikey:xiaomi-token-plan-cn` or
 `apikey:xiaomi-token-plan-sgp` to match the issuing region. An optional account
 suffix labels the deposit; it never selects a region. Ordinary Xiaomi API keys
-are not substitutes. A listed key replaces the web session for the quota row,
-even if the key is unusable. If several keys are listed, remove all but one;
-insula sends none of them. See [MiMo quota reporting](consumer-contract.md#68-mimo-regional-token-plan-credits).
+are not substitutes. Listed keys replace the web sessions for quota, even if a
+key fails. Each key, including keys of the two regions, has its own line. See
+[MiMo quota reporting](consumer-contract.md#68-mimo-regional-token-plan-credits).
 
 ### Xiaomi MiMo console session
 
@@ -244,9 +241,9 @@ To deposit a session key on any platform:
    limited to the exact credential and `reserved:insula` principal.
 
 Several session deposits may be polled independently. Rows split by the
-vault-supplied account id, with email as a label, not by the deposit's suffix. Without
-an account identity they still publish at most one unlabelled balance row,
-since separate sessions may read the same organization. Do not sum them.
+vault-supplied account id when available. Without an account identity each
+session has its own line, including on failure. Separate sessions may read the
+same organization, so do not sum them.
 HTTP 401 publishes `credential_rejected` without reporting auth failure to the
 vault, which cannot refresh a browser session; sign in again and replace the
 deposit. HTTP 403 remains `credential_unusable`.

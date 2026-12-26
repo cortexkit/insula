@@ -406,13 +406,12 @@ fn unregistered<'a>(
         .collect()
 }
 
-/// Join the drop records to the accounts `usage.get` publishes now, and report
+/// Join the drop records to the entries `usage.get` publishes now, and report
 /// the records of a provider that isn't registered.
 ///
 /// A record whose account isn't published is counted, not reported: the ring
 /// outlives the slots that wrote it, so removing an account leaves its records
-/// behind. Records without an account are counted apart: a cookie lane resolves no
-/// identity, and those cannot be attributed or collapsed.
+/// behind. A record without an account joins only to its own vault credential.
 fn check_drop_account_join(
     page: &serde_json::Value,
     entries: &[ProviderUsage],
@@ -425,12 +424,23 @@ fn check_drop_account_join(
     let mut gone = 0usize;
     let mut unattributed = 0usize;
     for drop in drops {
-        let Some(account) = drop["account"].as_str() else {
+        let account = drop["account"].as_str();
+        let credential = drop["credentialRef"].as_str();
+        if account.is_none() && credential.is_none() {
             unattributed += 1;
             continue;
-        };
+        }
         let published = entries.iter().any(|entry| {
-            drop["provider"] == entry.provider && entry.account.as_deref() == Some(account)
+            drop["provider"] == entry.provider
+                && match account {
+                    Some(account) => {
+                        entry.account.as_deref() == Some(account)
+                            && entry.person_id.as_deref() == drop["personId"].as_str()
+                    }
+                    None => {
+                        entry.account.is_none() && entry.credential_ref.as_deref() == credential
+                    }
+                }
         });
         if published {
             joined += 1;
@@ -443,7 +453,7 @@ fn check_drop_account_join(
     // never ran.
     println!(
         "  usage.drops join: {joined} record(s) joined to an entry, \
-         {gone} of an account not published now, \
+         {gone} of an entry not published now, \
          {unattributed} unattributable (no identity on that lane)"
     );
     let providers = drops

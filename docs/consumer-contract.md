@@ -206,13 +206,13 @@ with `ADMISSION=2` (sheddable):
 ```json
 {"kind":"changed","epoch":"process-drops-epoch","seq":1}
 {"kind":"changed","epoch":"process-drops-epoch","seq":2,"provider":"codex","account":"work"}
+{"kind":"changed","epoch":"process-drops-epoch","seq":3,"provider":"deepseek","credentialRef":"apikey:deepseek:server"}
 ```
 
-Notice 1 is queued immediately, with no `provider` or `account`: read
-`usage.get` now. Later notices name a changed or removed `(provider, account)`
-entry, or just a provider that gained or lost completeness or whose automatic
+Notice 1 is queued immediately, with no entry identity: read `usage.get` now.
+Later notices name a changed or removed entry, or just a provider that gained or lost completeness or whose automatic
 saved-reset policy (`savedResetUse`) changed.
-They omit `account` when the entry has none, and add `personId` only for
+They use `credentialRef` when the entry has no `account`, if available, and add `personId` only for
 one seat of a Codex workspace split per person (section 8.5). They carry no quota data or
 account metadata. An unchanged turn emits nothing, and account metadata alone
 does not trigger a notice. Removals do not enqueue a `quota_sampled` body
@@ -903,9 +903,7 @@ Notes on single rows:
 
 - `credential_unusable` is also what a vault credential reports once the vault
   has marked it as needing re-authentication; this module does not refresh
-  OAuth tokens itself. An entry with neither `account` nor `credentialRef` can
-  also mean that several stored keys can't be told apart
-  ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)).
+  OAuth tokens itself.
 - `credential_unusable` also covers a working sign-in that somebody has to do
   something for: a Muse Code account without a payment method, a Mistral key
   without budget access, and a ChatGPT workspace that OpenAI has closed (HTTP 402
@@ -1375,8 +1373,8 @@ percentage is lower. This lane does not publish a non-text window or wallet pool
   an environment key and `ELEVENLABS_API_URL` are set, that environment pair
   goes first: `ELEVENLABS_API_URL` belongs to the environment key and never
   receives a vault key. A vault deposit with no key is `credential_unusable` and
-  sends nothing; no key anywhere is `credential_absent`. Two listed deposits of
-  the family are refused like other identity-less API keys. Reading the
+  sends nothing; no key anywhere is `credential_absent`. Each listed key has its
+  own line. Reading the
   subscription needs ElevenLabs' `user_read` permission: a 401 or 403 whose
   `detail.code` or `detail.status` names `missing_permissions` or
   `insufficient_permissions` (`code` before `status`, string or null only) is
@@ -1806,12 +1804,10 @@ only to the origin named by its vault family:
 | `apikey:xiaomi-token-plan-sgp` | `https://token-plan-sgp.xiaomimimo.com` | `xiaomi-token-plan-sgp` |
 
 Both lanes publish `provider: "mimo"` with no `account`: the response does not
-verify an owner and a credential suffix is not an identity. A listed key is
-the only source for the row, even when it cannot be read or its request fails.
-There are no redirects or cross-region retries. With competing key deposits,
-insula uses neither key nor the cookie and reports `credential_unusable`
-without `apiProvider`. With no key, the console cookie lane below serves the row
-and does not publish `apiProvider`.
+verify an owner and a credential suffix is not an identity. Each listed key
+has its own row, including errors, and the keys outrank the console sessions.
+There are no redirects or cross-region retries. With no key, the console
+sessions below serve without `apiProvider`.
 
 The primary window carries the exact used and total credit counts. A MiMo
 Token Plan `usedCount` may exceed `totalCount`: this is measured overage,
@@ -1844,7 +1840,7 @@ insula neither reads nor sends them, and ignores them completely once a
 
 **Proven by:** `selected_regional_key_owns_the_row_and_uses_only_its_endpoint`,
 `vault_read_failure_does_not_fall_back_to_cookie`,
-`competing_keys_use_no_deposit_and_cookie_alone_keeps_its_lane`,
+`both_keys_outrank_the_cookie_and_cookie_alone_keeps_its_lane`,
 `a_token_plan_key_does_not_follow_redirects`,
 `refusals_fail_the_key_lane_and_only_401_reports_the_served_record`,
 `exhausted_and_over_cap_credit_counts_are_preserved`,
@@ -1866,10 +1862,9 @@ insula neither reads nor sends them, and ignores them completely once a
 
 ### 6.9 `mistral`: API and Vibe budgets
 
-`mistral` publishes `apiProvider: "mistral"`. Deposit one plain API key with
+`mistral` publishes `apiProvider: "mistral"`. Deposit a plain API key with
 `see_org_inference_usage` as `apikey:mistral` or `apikey:mistral:<account>`.
-The deposit suffix labels a key, not a verified account. The vault loader refuses
-competing keys. Insula sends the key as `x-api-key` only on
+The deposit suffix labels a key, not a verified account. Insula sends each key as `x-api-key` only on
 `GET https://api.mistral.ai/v1/billing/budget`. It does not follow redirects,
 read an environment key or browser session, or make a model request.
 
@@ -2017,11 +2012,9 @@ expired grants do not contribute an expiry. There are no rate windows or
 
 Only an account identity supplied by the vault is used; the deposit's account
 suffix is not an identity. Set the OpenAI user id and email on the vault record
-to split and label accounts. Otherwise the row is unlabelled and carries its
-vault `credentialRef`. No `apiProvider` inference-provider slug is assigned.
-Several browser sessions may be polled and diagnosed, but sessions with no account
-identity still publish at most one unlabelled row under the ordinary identity
-rules: separate sessions may read the same organization's balance. Do not sum them.
+to identify accounts. A session with no account has its own row with its vault
+`credentialRef`, including on failure. No `apiProvider` inference-provider slug
+is assigned. Separate sessions may read the same organization's balance. Do not sum them.
 
 HTTP 401 means `credential_rejected`, but is not reported as an auth failure to
 the vault: browser sessions cannot be refreshed there. HTTP 403 remains
@@ -2669,9 +2662,8 @@ not spend alone or a zero-cap pool. The provider does not request a separate
 spend report when budget information is unavailable. Key-info 401/403 means
 `credential_rejected`; transport/429/5xx means `upstream_failed`. Fixtures from
 CodexBar v0.83.0 cover this behavior; no live LiteLLM proxy was available.
-Like other identity-less API-key lanes, LiteLLM does not invent an account id
-from a credential suffix. At most one unlabelled entry is published for the
-provider, even when several such credentials exist (section 9.1).
+LiteLLM does not invent an account id from a credential suffix. Each stored key
+has its own line (section 9.1).
 
 **Proven by:** `team_default_member_budget_becomes_personal_capacity`,
 `own_member_override_needs_no_team_request`,
@@ -2687,9 +2679,8 @@ provider, even when several such credentials exist (section 9.1).
 `tripo` reads `GET https://openapi.tripo3d.ai/v3/account/balance` with a
 Bearer API key from `apikey:tripo` or `apikey:tripo:<account>`. This lane is
 vault-only: no environment, local-file or browser-session fallback. The response
-names no account, so the credential suffix cannot identify one. A single deposit
-publishes an unlabelled entry; multiple deposits in this identity-less family
-are refused by the vault handle loader rather than selecting an arbitrary key.
+names no account, so the credential suffix cannot identify one. Each deposit
+has its own line.
 The entry carries no `apiProvider` pricing-join slug: this 3D-generation service
 has no models.dev counterpart.
 
@@ -2935,7 +2926,7 @@ HTTP 401 or 403 does it try `GET /api/v1/api_keys/rate_limits` on the same origi
 with the **same key**. Inference keys need no Admin permission for the second
 route. Neither request follows redirects, and no other deposit, cookie, or
 environment key is tried. The responses name no account, so the deposit suffix
-does not identify one; the vault loader refuses competing deposits.
+does not identify one. Each deposit has its own line.
 
 - Pools `diem` and `usd` carry separate DIEM and USD amounts, never added or
   converted. The reported remainder keeps its exact decimal precision, including
@@ -3030,7 +3021,7 @@ and local mock servers, not a live account.
 The key comes from vault `apikey:meshy` or `apikey:meshy:<account>`
 (`source: vault`); `MESHY_API_KEY` is read only when no deposit is listed
 (`source: api`). The response names no account, and the deposit suffix is not an
-identity, so the entry is unlabelled and several deposits are refused. There is
+identity. Each deposit has its own line. There is
 no `apiProvider`: models.dev has no Meshy provider.
 
 - The response's `balance` publishes one `balance` pool with `exponent: 0`, unit
@@ -3131,7 +3122,7 @@ and local mock servers, not a live account.
 `an_overrun_percentage_reads_as_used_up_and_resets_are_utc_or_absent`,
 `a_key_is_the_only_lane_even_when_it_fails`,
 `without_a_key_the_cookie_lane_reads_the_billing_page`,
-`competing_deposits_open_no_lane_instead_of_the_cookie`,
+`both_deposits_keep_their_own_lane_instead_of_the_cookie`,
 `an_unanswered_vault_is_not_read_as_no_key`,
 `each_status_maps_to_its_class_and_only_a_401_is_reported`,
 `the_key_request_follows_no_redirect`.
@@ -3148,24 +3139,27 @@ and local mock servers, not a live account.
 | `accountInfo` | optional `email`, `orgName`, `planType`, and for Claude `subscriptionRenewsAt` / `subscriptionEndsAt`; descriptive only |
 | `source` | the lane that produced the reading ([8.2](#82-source-says-how-a-reading-was-obtained)) |
 | `credentialRef` | the vault record id the reading was fetched with (`apikey:opencode-go`, `oauth:anthropic:<label>`); absent for every non-vault lane |
+| `label` | the user-supplied suffix of `credentialRef`, after the whole family; absent when there is no suffix |
+| `sameKey` | the vault's opaque cross-computer equality marker for the stored key; absent when unavailable |
 | `savedResets` | banked quota-reset credits held by this account |
 
-**`credentialRef` is not an identity either.** It names the stored credential,
-not the account behind it, so never join it to `account` or to the vault's
-account id. It exists for entries with no `account`: a bare API key carries no
-identity, so a consumer keeping per-lane history keys such an entry by
-`(provider, credentialRef)`. Several keys of one family that name no owner don't
-become several lanes: none of them is read
-([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)). On an account read through two
-lanes, it names the lane whose reading won. The label was chosen when the
-credential was stored and can read like a nickname, so a redacting renderer
-hides it.
+**One line per entry.** Key a verified account by `(provider, account)` and its
+`personId` when applicable. When a deposit has no `account`, key it by
+`(provider, credentialRef)` on that computer. Its failure uses the same key.
+`credentialRef` names a record, not its owner; never join it to an account id.
+On an account read through two lanes, it names the lane whose reading won.
+Hide `label` wherever you hide `credentialRef`: either can contain an address.
+
+For accountless entries on different computers, join only on equal, present
+`sameKey`, never on `credentialRef`, `label` or the quota figures. Unequal or
+missing markers leave separate lines. Don't key history by `sameKey`: replacing
+a credential can change it without changing the local line.
 
 **`accountInfo` is not an identity.** Nothing in this module derives behaviour
 from it, and `planType` is the upstream's own label, not comparable across
 providers. It can be present while `account` is absent: `account` is withheld
-from every account of a provider when a handle that is serving usage resolves
-no identity, because that handle may be one of the labelled accounts reached
+from sign-in and local lanes when one of those lanes is serving usage without
+an identity, because it may be one of the labelled accounts reached
 through a second credential. The single unlabelled entry then published may
 carry an email, which names whichever account's numbers were selected, not the
 set the entry stands for. Render it; never key, join or resolve identity on it.
@@ -3347,13 +3341,14 @@ others in one response, with nothing marking the response as partial:
   keep their names. A handle whose credential was deleted while the handle
   remains configured reaches the same shape and does not clear on its own.
 
-There is never more than one unlabelled entry per provider. Summing capacity is
-unaffected (the unlabelled failing entry carries no usage); counting accounts
-from entries overcounts, so count entries that carry an `account`. The health
-metric `handlesWithoutAccount` names providers in the third shape.
+The sign-in and local fallback still emits at most one unnamed representative.
+Hand-deposited keys and web sessions with no verified account have separate
+entries: their figures may describe the same allowance. Never add, average or
+compare those figures as accounts, and never count those lines as accounts.
+`handlesWithoutAccount` diagnoses unresolved sign-ins, not these deposits.
 
-**Do not reconcile by provider.** Key retention on `(provider, account)`,
-update the accounts a response names, and leave the rest to age on their own
+**Do not reconcile by provider.** Update entries by their own identities,
+and leave the rest to age on their own
 `fetchedAt`.
 
 **Proven by:** `a_withheld_account_leaves_its_labeled_siblings_published`,
@@ -3375,24 +3370,18 @@ unlabelled row. Such providers are listed in `withoutHandles`. **Retain, do not
 prune**: the accounts are not gone, and a provider that emitted nothing cannot
 be named in `completeProviders`.
 
-**Several stored keys that can't be told apart are not an empty vault.** Most API
-keys and web sessions don't say whose they are, so with two of one family insula
-reads neither, and no local or environment key steps in. While that lasts, the
-provider is not named in `completeProviders`, and one entry says why:
-`credential_unusable`, no `account`, no `credentialRef`, and an `error` that asks to
-keep one of them. Health counts it as `degraded`, unless a reading of another of its
-families serves beside that entry. **Retain, do not prune** here too. A reading
-without an `account` takes the entry's place, because a provider has at most one
-unlabelled entry. As soon as one key is left, it is read at once. A provider is only
-affected where the refused family would be read: two `cookie:opencode.ai` sessions
-stop `opencode`, but not an `opencodego` that has a key.
+All stored keys or web sessions of the winning family are read independently.
+Adding a key does not replace a sibling's line, and a failure does not hide it.
+Family precedence still applies: an OpenCode Go key takes priority over its
+web sessions. For ordinary local fallback the vault takes precedence; a key
+deliberately configured with an address of its own still goes first.
 
 **Proven by:** `an_error_before_any_install_preserves_an_existing_vault_slot`,
 `known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`,
-`a_second_stored_key_is_a_conflict_and_not_an_empty_vault`,
-`a_conflict_leaves_the_providers_other_family_readable`,
-`a_conflict_is_noted_only_where_the_provider_cannot_tell`,
-`two_sessions_stop_the_cli_login_but_not_the_environment_key`.
+`a_second_stored_key_keeps_the_first_and_swapping_removal_do_not_mix_readings`,
+`every_failed_key_has_its_own_verdict_and_does_not_hide_a_working_key`,
+`multi_deposit_families_still_obey_lane_precedence`,
+`an_environment_key_outranks_both_sessions_and_the_cli_login`.
 
 <a id="completeproviders-is-how-an-account-may-be-removed"></a>
 
@@ -3402,17 +3391,18 @@ stop `opencode`, but not an `opencodego` that has a key.
 { "result": [ ... ], "completeProviders": ["codex", "claude"] }
 ```
 
-A provider named there has had its **whole account set** published in the same
-response, so a consumer holding stored accounts for it may replace that set,
-including removing accounts the entries do not name. A provider is named only
+A provider named there has had its **whole entry set** published in the same
+response, so a consumer may remove identities not present. A provider is named only
 when all of these hold:
 
-- its latest handle enumeration succeeded;
-- none of its stored keys was refused because they can't be told apart;
-- every handle resolved an account identity;
-- no account was withheld or still pending;
-- the accounts emitted equal that inventory as a set (two credentials resolving
-  one account are collapsed deliberately, so it is a set, not a count).
+- its latest inventory and handle enumeration succeeded;
+- each lane has a verdict and either a verified account or a `credentialRef`
+  from a family that doesn't name accounts;
+- nothing was withheld or still pending. Multiple credentials for one account
+  still resolve to one entry; completeness is not an entry count.
+
+A family that can name an account but did not in the current reading (such as a
+failed OpenRouter key) withholds the claim, even when its credential line is visible.
 
 A successful enumeration that finds no credentials names the provider with no
 entries; that is the only way a provider is cleared outright.
@@ -3544,6 +3534,7 @@ get everything retained.
 | `next` | the `seq` the next record will get |
 | `seq`, `at` | every record carries both, so a consumer that lost its cursor can re-derive its position from its own log |
 | `account` | the same key `usage.get` entries carry; absent when the credential resolves no identity |
+| `credentialRef` | the vault record id, when the drop has no `account` and was observed on a vault lane |
 | `personId` | the seat's person, as on the `usage.get` row, for a Codex workspace split per person (section 8.5); absent everywhere else |
 | `observedContinuously` | whether the two readings either side were taken across a continuous poll interval |
 
@@ -3683,7 +3674,7 @@ fields are provider-scoped:
 | Field | Scope | Why |
 |---|---|---|
 | `provider` | provider | the module's own name for the upstream |
-| `apiProvider` | provider | derived from `provider` at read time, identical on every entry |
+| `apiProvider` | provider or lane | the provider's pricing slug, with regional MiMo slugs selected per key |
 | `account` | account | the credential's account id |
 | `accountInfo` | account | that account's email, org, plan, optional subscription dates |
 | `source` | lane | set per credential lane, and the lane serving one account can change between polls |
@@ -4154,9 +4145,9 @@ known to be, say what was checked.
 The subject is `ck.{acct}.event.insula.quota_sampled.v1`, built by
 `cortexkit-bus-naming`'s `AccountNames::event_subject("insula", "quota_sampled", 1)`.
 `{acct}` is the bus account, **not** the quota account. After a complete refresher
-turn, insula compares the serving entries per `(provider, account, personId)` and enqueues
-at most one changed sample per key (`personId` only for a Codex seat, section 8.5). An absent account label is a valid key (for
-example, DeepSeek). Entries absent from `usage.get`, including vault lanes held
+turn, insula compares the serving entries by account (and `personId` for a Codex
+seat) or, without an account, by `credentialRef` when present. It enqueues at
+most one changed sample per key. Entries absent from `usage.get`, including vault lanes held
 in `awaiting`, emit nothing. A changed `fetchedAt` counts as a new sample; an
 identical turn does not. Notices are a history aid, not an account deletion feed.
 
@@ -4176,6 +4167,13 @@ a JetStream `PublishReceipt` in its own drain task. A notice contains:
   `account` is the same value as in the body. For Antigravity it is an email
   address, so hide it wherever you hide identifying details.
 
+`credential` (the row's `credentialRef`) appears in **both** the identity object
+and the headers only for an accountless row when that provider has at least two
+accountless entries. With just one accountless entry the identity and header
+shape is unchanged. On a transition between these shapes the bus sends the
+survivors again and discards queued samples of their old shape; it does not send
+extra `usage.watch` notices for unchanged survivors.
+
 Fetch the body on insula's management route:
 
 ```json
@@ -4192,7 +4190,7 @@ response); do not pretty-print or reorder its fields before hashing.
 
 `body` is the same account entry `Registry::get_usage` serves, with the same
 optional-field/absence semantics: `provider`, `apiProvider`, `account`, `personId`,
-`credentialRef`, `source`, `fetchedAt`, `stale`, `usage`, the `spend` pools,
+`credentialRef`, `label`, `sameKey`, `source`, `fetchedAt`, `stale`, `usage`, the `spend` pools,
 `savedResets`, `errorClass`, and `error`, **minus `accountInfo`**, plus `epoch` and
 `seq`. This keeps the existing `usage.get` wire spelling (`spend`, not a second
 `pools` field).
@@ -4201,10 +4199,10 @@ The body can identify someone just as `usage.get` can: `account` can be an email
 address, and `credentialRef` can end in a label that was chosen when the credential
 was stored. It is there because an entry without `account` needs it to tell two keys
 of one provider apart ([8.1](#81-fields-on-the-account-not-the-window)). Hide both
-wherever you hide identifying details. The body has no organization display name and
-no token, and the headers have no credential id.
+wherever you hide identifying details, including the conditional `credential`
+header and `label`. The body has no organization display name and no token.
 
-Bodies live only in process memory: the newest 16 per quota account key, with
+Bodies live only in process memory: the newest 16 per entry key, with
 a global cap of 1024 bodies. `event_not_found` means unknown, evicted, or from
 an earlier process: take a fresh `usage.get` snapshot. A malformed key gets
 `invalid_request`; another event name gets `event_name_mismatch`. This cache is
@@ -4214,9 +4212,10 @@ not a durable history or a replay API.
 
 `epoch` is the **same opaque process run id returned by `usage.drops`**. Compare
 it for equality; do not parse or order it. `seq` is a u64, starting at 1 for each
-`(provider, account)` per process. Allocation happens at enqueue, so evicted or
-failed samples can leave gaps. A skipped sequence within one epoch means a
-missed sample: recover with `usage.get`. A new epoch means a restart: discard
+account or seat per process. All accountless entries of a provider share one
+sequence: a gap in one credential's sequence by itself does not mean loss.
+Allocation happens at enqueue, so evicted or failed samples can also leave gaps;
+recover a suspected loss with `usage.get`. A new epoch means a restart: discard
 old sequence cursors and take a `usage.get` snapshot. Deduplicate repeated ids.
 
 Publishing never gates serving, provider refresh, or credential lookup. The

@@ -193,6 +193,8 @@ pub struct CredentialStatus {
 /// One secret-free credential row visible through the caller's scoped grants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedRowState {
+    /// Vault-provided equality marker for the same key on different computers.
+    pub same_key: Option<String>,
     pub credential_id: String,
     pub credential_type: String,
     pub record_version: u64,

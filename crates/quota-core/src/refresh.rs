@@ -629,6 +629,8 @@ fn healthy_entry(
     pools: Option<Vec<crate::model::Pool>>,
 ) -> ProviderUsage {
     ProviderUsage {
+        label: None,
+        same_key: None,
         provider: provider_name.to_string(),
         api_provider: None,
         credential_ref: None,

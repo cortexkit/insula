@@ -561,14 +561,6 @@ impl UsageProvider for MimoProvider {
             return Ok(Vec::new());
         }
         let deposits = self.handle_loader.mimo_handles()?;
-        // The loader maps the key of at most one region, and a session only when
-        // no key is listed.
-        if let Some(key) = deposits
-            .iter()
-            .find(|handle| Region::for_handle(handle).is_some())
-        {
-            return Ok(vec![key.clone()]);
-        }
         // Any number of old-console deposits says the same thing, so they share
         // one row.
         let retired = deposits.iter().any(|handle| {
@@ -579,7 +571,7 @@ impl UsageProvider for MimoProvider {
         if retired {
             return Ok(vec![CredentialHandle::Named(CONSOLE_MOVED.to_string())]);
         }
-        self.vault.handles()
+        Ok(deposits)
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {

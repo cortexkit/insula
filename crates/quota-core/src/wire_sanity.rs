@@ -614,8 +614,27 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
             }
         }
 
-        let unlabelled = siblings.iter().filter(|e| e.account.is_none()).count();
-        let labelled = siblings.len() - unlabelled;
+        let labelled = siblings.iter().filter(|e| e.account.is_some()).count();
+        let mut deposits = BTreeMap::<&str, usize>::new();
+        let mut unlabelled = 0;
+        let mut unlabelled_serving = 0;
+        for entry in siblings.iter().filter(|e| e.account.is_none()) {
+            let id = entry.credential_ref.as_deref();
+            match crate::vault_handles::vault_id_identity(provider, id) {
+                crate::vault_handles::LaneIdentity::SignIn => {
+                    unlabelled += 1;
+                    unlabelled_serving += usize::from(entry.usage.is_some());
+                }
+                _ => *deposits.entry(id.unwrap()).or_default() += 1,
+            }
+        }
+        for (id, count) in deposits {
+            if count > 1 {
+                report
+                    .findings
+                    .push(format!("{provider}/{id}: {count} entries for one deposit"));
+            }
+        }
 
         // One provider may publish several labelled accounts, or exactly one
         // unlabelled entry when identity could not be resolved for all of its
@@ -644,10 +663,6 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
         // This rule was written before that narrowing and did not receive it. A
         // checker that disagrees with its producer about a designed shape cries
         // wolf on correct behaviour, and gets ignored by its third firing.
-        let unlabelled_serving = siblings
-            .iter()
-            .filter(|entry| entry.account.is_none() && entry.usage.is_some())
-            .count();
         if unlabelled_serving > 0 && labelled > 0 {
             report.findings.push(format!(
                 "{provider}: {labelled} labelled and {unlabelled_serving} unlabelled entries \
@@ -697,12 +712,13 @@ fn check_across_entries(entries: &[ProviderUsage], report: &mut SanityReport) {
             }
         }
 
-        // `apiProvider` is a property of the provider, not of the account, so
-        // every sibling must agree. A consumer that reads it from whichever
-        // entry it happens to hold would otherwise route two accounts of one
-        // provider to different pricing tables.
-        let distinct: BTreeSet<Option<&str>> =
-            siblings.iter().map(|e| e.api_provider.as_deref()).collect();
+        // Named accounts of a provider share its pricing slug. Accountless
+        // deposits can vary by family, as the two regions of MiMo do.
+        let distinct: BTreeSet<Option<&str>> = siblings
+            .iter()
+            .filter(|entry| entry.account.is_some())
+            .map(|entry| entry.api_provider.as_deref())
+            .collect();
         if distinct.len() > 1 {
             let mut rendered: Vec<&str> = distinct
                 .iter()
@@ -2446,6 +2462,26 @@ mod tests {
             "{:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn accountless_deposits_can_have_distinct_slugs_but_not_duplicate_record_ids() {
+        let row = |id: &str, slug: &str| {
+            let mut entry = unlabelled("mimo");
+            entry.credential_ref = Some(id.into());
+            entry.api_provider = Some(slug.into());
+            entry
+        };
+        let china = row("apikey:xiaomi-token-plan-cn", "xiaomi-token-plan-cn");
+        let singapore = row("apikey:xiaomi-token-plan-sgp", "xiaomi-token-plan-sgp");
+        let now = at("2026-07-28T10:00:00Z");
+        let report = check_entries(&[china.clone(), singapore], now);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        let duplicated = check_entries(&[china.clone(), china], now);
+        assert!(duplicated
+            .findings
+            .iter()
+            .any(|finding| finding.contains("2 entries for one deposit")));
     }
 
     /// An entry with neither usage nor error occupies a row while saying nothing,

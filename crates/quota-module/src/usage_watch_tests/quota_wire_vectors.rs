@@ -17,6 +17,29 @@ const FETCHED_AT: &str = "2026-01-15T12:00:00Z";
 const FAILED_AT: &str = "2026-01-15T12:05:00Z";
 const WATCH_EPOCH: &str = "00000000-0000-4000-8000-000000000001";
 
+fn legacy_usage_checksums(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    // Keep the older published vectors byte-for-byte; the newest set pins the
+    // exact handler response including the optional vault names.
+    for (name, bytes) in &mut files {
+        if !name.starts_with("usage-get") || !name.ends_with(".json") {
+            continue;
+        }
+        let mut reply: Value = serde_json::from_slice(bytes).unwrap();
+        let mut changed = false;
+        if let Some(rows) = reply["result"].as_array_mut() {
+            for entry in rows {
+                let entry = entry.as_object_mut().unwrap();
+                changed |= entry.remove("label").is_some();
+                changed |= entry.remove("sameKey").is_some();
+            }
+        }
+        if changed {
+            *bytes = serde_json::to_vec(&reply).unwrap();
+        }
+    }
+    with_checksums(files)
+}
+
 struct VectorProvider {
     name: &'static str,
     accounts: Vec<&'static str>,
@@ -254,7 +277,7 @@ async fn generated_files() -> Vec<(String, Vec<u8>)> {
     assert_eq!(row_change.header.ty, FrameType::StreamData);
     assert!(serve.samples.watches.try_next().is_none());
 
-    with_checksums(vec![
+    legacy_usage_checksums(vec![
         ("usage-get.json".into(), response.body),
         ("usage-watch-read-now.json".into(), read_now.body),
         ("usage-watch-row-change.json".into(), row_change.body),
@@ -361,7 +384,7 @@ async fn generated_v3_files() -> Vec<(String, Vec<u8>)> {
     assert_eq!(fixture.server.redeems().len(), 3);
     wire.stop().await;
     wire.finish().await;
-    with_checksums(files)
+    legacy_usage_checksums(files)
 }
 
 #[tokio::test]
@@ -441,7 +464,7 @@ async fn generated_v4_files() -> Vec<(String, Vec<u8>)> {
     wire.stop().await;
     wire.finish().await;
 
-    with_checksums(files)
+    legacy_usage_checksums(files)
 }
 
 #[tokio::test]
@@ -566,7 +589,7 @@ async fn generated_v5_files() -> Vec<(String, Vec<u8>)> {
         assert_eq!(response.header.ty, FrameType::Response);
         files.push((name.to_owned(), response.body));
     }
-    with_checksums(files)
+    legacy_usage_checksums(files)
 }
 
 #[tokio::test(start_paused = true)]
@@ -575,5 +598,206 @@ async fn committed_quota_wire_v5_vectors_match() {
         "quota-wire-v5",
         generated_v5_files().await,
         "committed_quota_wire_v5_vectors_match",
+    );
+}
+
+const V6_README: &str = "# Quota wire v6: one line for each stored key
+
+These are real handler and publisher outputs, driven by synthetic vault rows and
+provider readings. No keys or account details from a live vault are used.
+
+- `usage-get-two-keys.json`: two DeepSeek rows, the second labelled `server`.
+- `usage-get-one-failing.json`: the same keys, one with an error and no figures.
+- `usage-get-other-computer.json`: one differently named row has the same `sameKey`
+  as the bare key in the first two replies; the `server` key appears only on the
+  first computer.
+- `usage-get-unnamed-sign-in.json`: an unresolved Claude sign-in still prevents
+  the named account from being shown or claimed complete.
+- `usage-watch-key-change.json` and `bus-change.json`: the `server` line changes
+  without changing its sibling. The bus notice includes `credential` in its
+  headers and event-key identity while both accountless rows are present.
+
+Show one line per entry. Use `(provider, account)` for verified accounts (and
+`personId` for a seat) or `(provider, credentialRef)` for a stored key without
+an account. Never add, average or count accountless lines as accounts. Join
+accountless lines across computers only when both carry the same `sameKey`.
+Never join by label or record id. Hide `label` wherever you hide `credentialRef`.
+
+Regenerate both outputs and the checksums in this order:
+
+```sh
+INSULA_WRITE_VECTORS=1 cargo test -p quota-module --lib committed_stored_key_bus_vector_matches
+INSULA_WRITE_VECTORS=1 cargo test -p quota-module --bin ck-insula committed_quota_wire_v6_vectors_match
+```
+";
+
+const BARE_KEY: &str = "apikey:deepseek";
+const SERVER_KEY: &str = "apikey:deepseek:server";
+const COPIED_KEY: &str = "apikey:deepseek:desktop-copy";
+
+struct StoredKeyVector {
+    provider: &'static str,
+    ids: &'static [&'static str],
+    failing: bool,
+}
+
+#[async_trait]
+impl UsageProvider for StoredKeyVector {
+    fn name(&self) -> &str {
+        self.provider
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok(self
+            .ids
+            .iter()
+            .map(|id| CredentialHandle::scoped(*id, id.split(':').next().unwrap()))
+            .collect())
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let id = handle.stable_id();
+        let account = (id == "oauth:anthropic:fixture").then(|| "fixture-account".to_owned());
+        let observed = Some(AccountObservation::new(account, Some(1)));
+        if self.failing && id == SERVER_KEY {
+            return FetchAttempt::failure(
+                observed,
+                Some("vault".into()),
+                FetchError::Unauthorized("synthetic key rejected".into()),
+            );
+        }
+        let percent = if id == SERVER_KEY { 70.0 } else { 10.0 };
+        let mut attempt = FetchAttempt::success(
+            observed,
+            "vault",
+            Usage {
+                primary: Some(window(percent, 60, "hourly", "2026-01-15T13:00:00Z")),
+                ..Usage::default()
+            },
+        );
+        attempt.value_observed_at = Some(FETCHED_AT.parse().unwrap());
+        attempt
+    }
+}
+
+async fn generated_v6_files() -> Vec<(String, Vec<u8>)> {
+    use quota_core::credential_source::{ScopedRowState, ScopedSnapshot};
+    let mut files = vec![("README.md".into(), V6_README.as_bytes().to_vec())];
+    for (name, provider, ids, failing) in [
+        (
+            "usage-get-two-keys.json",
+            "deepseek",
+            &[BARE_KEY, SERVER_KEY][..],
+            false,
+        ),
+        (
+            "usage-get-one-failing.json",
+            "deepseek",
+            &[BARE_KEY, SERVER_KEY][..],
+            true,
+        ),
+        (
+            "usage-get-other-computer.json",
+            "deepseek",
+            &[COPIED_KEY][..],
+            false,
+        ),
+        (
+            "usage-get-unnamed-sign-in.json",
+            "claude",
+            &["oauth:anthropic", "oauth:anthropic:fixture"][..],
+            false,
+        ),
+    ] {
+        let mut registry = Registry::new(vec![Box::new(StoredKeyVector {
+            provider,
+            ids,
+            failing,
+        })]);
+        registry.install_vault_listing_for_test(ScopedSnapshot {
+            grants: 1,
+            rows: ids
+                .iter()
+                .map(|id| ScopedRowState {
+                    credential_id: (*id).into(),
+                    credential_type: id.split(':').next().unwrap().into(),
+                    record_version: 1,
+                    state: "active".into(),
+                    account_id: None,
+                    person_id: None,
+                    same_key: match *id {
+                        BARE_KEY | COPIED_KEY => Some("shared-fixture-key".into()),
+                        SERVER_KEY => Some("server-only-fixture-key".into()),
+                        _ => None,
+                    },
+                })
+                .collect(),
+        });
+        registry.refresh_tick(&CancellationToken::new()).await;
+        let registry = Arc::new(registry);
+        let serve = Arc::new(ServeCounters {
+            samples: Arc::new(bus::QuotaSamples::new(WATCH_EPOCH.into())),
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::channel(1);
+        handle_usage_request(
+            RouteRequest::read(request(5, 7, 91, USAGE_GET_OP, false)),
+            &tx,
+            &registry,
+            &serve,
+        )
+        .await
+        .unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        files.push((name.into(), response.body));
+        if name == "usage-get-two-keys.json" {
+            let mut snapshot = registry.usage_snapshot(None).await;
+            serve.samples.observe(snapshot.clone()).await;
+            handle_usage_request(
+                RouteRequest::read(request(5, 7, 92, USAGE_WATCH_OP, true)),
+                &tx,
+                &registry,
+                &serve,
+            )
+            .await
+            .unwrap();
+            serve.samples.watches.try_next().unwrap();
+            let server = snapshot
+                .entries
+                .iter_mut()
+                .find(|row| row.credential_ref.as_deref() == Some(SERVER_KEY))
+                .unwrap();
+            server
+                .usage
+                .as_mut()
+                .unwrap()
+                .primary
+                .as_mut()
+                .unwrap()
+                .used_percent = 75.0;
+            serve.samples.observe(snapshot).await;
+            let frame = serve.samples.watches.try_next().unwrap();
+            assert_eq!(notice(frame.clone(), 5, 7, 92)["credentialRef"], SERVER_KEY);
+            assert!(serve.samples.watches.try_next().is_none());
+            files.push(("usage-watch-key-change.json".into(), frame.body));
+        }
+    }
+    // The bus library test produces its bytes through the real publisher queue.
+    let bus = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/quota-wire-v6/bus-change.json");
+    files.push((
+        "bus-change.json".into(),
+        std::fs::read(bus).expect("generate the bus sample first"),
+    ));
+    with_checksums(files)
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_quota_wire_v6_vectors_match() {
+    assert_committed_vectors(
+        "quota-wire-v6",
+        generated_v6_files().await,
+        "committed_quota_wire_v6_vectors_match",
     );
 }

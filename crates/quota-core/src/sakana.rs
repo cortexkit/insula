@@ -1031,22 +1031,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn competing_deposits_open_no_lane_instead_of_the_cookie() {
+    async fn both_deposits_keep_their_own_lane_instead_of_the_cookie() {
         let env = [(KEY, "env-key"), (COOKIE, "session=fixture")];
         let deposits = ["apikey:sakana", KEY_ID];
         let setup = setup(200, SUBSCRIPTION, &deposits, "vault-key", &env).await;
-        assert!(setup
-            .provider
-            .handle_loader
-            .warning()
-            .is_some_and(|warning| {
-                warning.contains("multiple identity-less credentials name `apikey:sakana`")
-            }));
+        assert!(setup.provider.handle_loader.warning().is_none());
         let rows = wire(setup.provider).await;
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["errorClass"], "credential_unusable");
-        assert!(rows[0].get("credentialRef").is_none(), "{rows:?}");
-        assert!(setup.api.lock().unwrap().is_empty());
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for id in deposits {
+            assert!(rows
+                .iter()
+                .any(|entry| entry["credentialRef"] == id && entry.get("errorClass").is_none()));
+        }
+        assert_eq!(setup.api.lock().unwrap().len(), 2);
         assert!(setup.billing.lock().unwrap().is_empty());
     }
 

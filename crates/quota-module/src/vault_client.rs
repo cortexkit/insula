@@ -2427,6 +2427,8 @@ fn snapshot_from_wire(result: CompleteScopedListResult) -> ScopedSnapshot {
             .credentials
             .into_iter()
             .map(|row| ScopedRowState {
+                // The scoped-list client doesn't expose the vault's same_key yet.
+                same_key: None,
                 person_id: row.person_id.and_then(person_id_from_wire),
                 credential_id: row.id,
                 credential_type: row.kind,

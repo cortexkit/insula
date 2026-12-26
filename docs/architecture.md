@@ -136,6 +136,11 @@ is not counted as complete that turn. `SlotStore::reconcile_batch` creates a
 slot for each new `(provider, handle)` key and removes slots whose keys are no
 longer enumerated.
 
+Each vault deposit in a winning family has its own slot. The family table
+distinguishes sign-ins, deposits that can resolve an account, and deposits that
+never name one. Enrichment-only deposits are not usage slots, and superseded
+families such as a browser session beside the preferred key remain suppressed.
+
 ### 3. Schedule
 
 A slot is due at its provider's interval after its last completion: 180 s for
@@ -228,7 +233,8 @@ advances `fetchedAt` and clears stale-serving. Poll completions compare against 
 lock, so a call arriving during a fetch cannot be rolled back by its completion.
 Call freshness does not reset endpoint failure backoff or vault-repair state.
 
-`quota_drop::detect` compares the new reading with the previous one and
+`quota_drop::detect` compares the new reading with the previous one in the
+same slot, never with another key's reading, and
 records drops and not-comparable reasons. The slot is then published with
 `publish_if_current`, which discards the result if the slot was removed or
 replaced while the fetch was running.
@@ -239,9 +245,11 @@ observer, which fans changes out to quota samples and `usage.watch` notices.
 ### 6. Serve
 
 `usage.get` calls `Registry::usage_snapshot`, which reads the store under its
-mutex and never waits on a fetch. It applies the identity rules (one unlabeled
-entry at most per provider; entries withheld while their account is
-unverified), applies the read-time banked-reset relaxation, computes
+mutex and never waits on a fetch. It selects a reading per verified account or
+seat, emits separate credential lines for unnamed deposits, and preserves the
+unnamed fallback for unresolved sign-ins and local lanes. It adds the vault
+id's suffix and the listing's equality marker, adjusts published limits where
+enabled saved resets make more quota available, computes
 `completeProviders`, and returns the envelope. `usage.drops` pages the drop
 ring. `health.check` combines `Registry::health()` with the vault client's and
 the serving counters into the status, detail and metrics described in

@@ -705,6 +705,7 @@ impl Registry {
                     &key.provider,
                     account.as_deref(),
                     person.as_deref(),
+                    key.handle.vault_credential_id(),
                     drop.observed_continuously,
                 )
             }

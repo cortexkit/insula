@@ -950,13 +950,10 @@ impl UsageProvider for OpenCodeGoProvider {
         true
     }
 
-    /// An API key, when present, is the ONLY lane.
+    /// An API key, when present, takes precedence over web and CLI sessions.
     ///
-    /// Every handle becomes its own slot and every lane here is identity-less,
-    /// so enumerating the key beside a cookie lane would publish two unlabelled
-    /// rows that the registry's emission gate collapses to one by a tie-break
-    /// nobody can see. An explicitly configured key beats a deposited cookie
-    /// session, which may belong to any account that shares the deposit. A
+    /// An explicitly configured key beats a deposited cookie session, which
+    /// may belong to a different account. A
     /// vault key comes before the environment's, as in `deepseek`. With no key,
     /// a deposited cookie remains scoped to its own account. Only when neither
     /// is configured do we discover the ambient CLI login.
@@ -980,10 +977,6 @@ impl UsageProvider for OpenCodeGoProvider {
             // can publish the actual error instead of silently hiding it.
             Ok(Some(_)) | Err(_) => Ok(vec![CredentialHandle::new(CLI_HANDLE)]),
         }
-    }
-
-    fn own_key_replaces(&self, family: &str) -> bool {
-        family == crate::opencode::COOKIE_FAMILY && (self.env_api_key)().is_some()
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
@@ -2045,15 +2038,15 @@ pub(crate) mod tests {
         assert_eq!(ids(provider.handles().unwrap()), Vec::<String>::new());
     }
 
-    /// Two sessions that can't be told apart don't matter while the environment's
-    /// key is read, but they are no reason to read the CLI's login.
+    /// An environment key takes precedence. Without it, both sessions have a
+    /// lane and neither falls through to the CLI login.
     #[tokio::test]
-    async fn two_sessions_stop_the_cli_login_but_not_the_environment_key() {
+    async fn an_environment_key_outranks_both_sessions_and_the_cli_login() {
         let rows = [
             ("cookie:opencode.ai:a", "cookie"),
             ("cookie:opencode.ai:b", "cookie"),
         ];
-        for (env_key, served) in [(true, 1), (false, 0)] {
+        for env_key in [true, false] {
             let (base, requests) =
                 serve(|_, _| Reply::Body(200, r#"{"usage":{"rolling":{"percent":12}}}"#)).await;
             let mut provider = provider_with_rows(&rows, "");
@@ -2061,7 +2054,8 @@ pub(crate) mod tests {
             if env_key {
                 provider.env_api_key = || Some("env-key".into());
             }
-            provider.cli_credential = Arc::new(|| Ok(Some("cli-key".into())));
+            provider.cli_credential =
+                Arc::new(|| panic!("a deposit or environment key suppresses CLI discovery"));
             let loader = Arc::clone(&provider.handle_loader);
             let mut registry = crate::Registry::new(vec![Box::new(provider)]);
             registry.attach_vault_handle_loader(loader);
@@ -2070,9 +2064,25 @@ pub(crate) mod tests {
                 .await;
 
             let entries = registry.get_usage(None).await;
-            assert_eq!(entries.len(), 1, "{entries:?}");
-            assert_eq!(entries[0].usage.is_some(), env_key, "{entries:?}");
-            assert_eq!(paths(&requests).len(), served);
+            assert_eq!(entries.len(), if env_key { 1 } else { 2 }, "{entries:?}");
+            assert!(
+                entries.iter().all(|entry| entry.usage.is_some() == env_key),
+                "{entries:?}"
+            );
+            if !env_key {
+                for (id, _) in rows {
+                    assert!(entries
+                        .iter()
+                        .any(|entry| entry.credential_ref.as_deref() == Some(id)));
+                }
+            }
+            let paths = paths(&requests);
+            if env_key {
+                assert_eq!(paths, [API_USAGE_PATH]);
+            } else {
+                assert_eq!(paths.len(), 2);
+                assert!(paths.iter().all(|path| path != API_USAGE_PATH));
+            }
         }
     }
 
