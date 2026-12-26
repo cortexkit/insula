@@ -10679,6 +10679,8 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:vercel-ai-gateway",
         "apikey:vercel-budget",
         "apikey:soniox",
+        "apikey:elevenlabs",
+        "apikey:elevenlabs:fixture",
         "apikey:abliteration",
         "apikey:litellm",
         "apikey:litellm:fixture",

@@ -233,6 +233,11 @@ def claims(cid, fams):
     >>> [claims(cid, fams) for cid in ("apikey:sakana", "apikey:sakana:fixture", "apikey:sakana-other", "cookie:console.sakana.ai")]
     [['sakana'], ['sakana'], [], []]
 
+    ElevenLabs claims only its API key family, bare or with an account suffix:
+
+    >>> [claims(cid, fams) for cid in ("apikey:elevenlabs", "apikey:elevenlabs:fixture", "apikey:elevenlabs-other", "cookie:elevenlabs.io")]
+    [['elevenlabs'], ['elevenlabs'], [], []]
+
     Vercel Gateway keys and personal budget tokens have separate readers:
 
     >>> [claims(cid, fams) for cid in ("apikey:vercel", "apikey:vercel-ai-gateway:fixture", "apikey:vercel-budget")]

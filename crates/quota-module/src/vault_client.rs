@@ -1126,7 +1126,7 @@ pub struct VaultClient {
 }
 
 /// The categories insula's manifest asks the vault for.
-pub const DECLARED_CATEGORIES: [&str; 2] = ["llm-provider", "browser-session"];
+pub const DECLARED_CATEGORIES: [&str; 3] = ["llm-provider", "browser-session", "media-provider"];
 
 /// How long after the first list a list without the declared categories is
 /// refused. Longer than the second or two the daemon needs to recognise a
@@ -2454,6 +2454,12 @@ mod tests {
         };
         let by_hand = || vec![tuple("exact", "apikey:example:one")];
         let half = || vec![tuple("category", "llm-provider")];
+        let without_media = || {
+            vec![
+                tuple("category", "llm-provider"),
+                tuple("category", "browser-session"),
+            ]
+        };
         let all = || {
             let mut tuples = by_hand();
             tuples.extend(DECLARED_CATEGORIES.map(|category| tuple("category", category)));
@@ -2465,6 +2471,10 @@ mod tests {
         let mut recognised = Recognition::default();
         assert!(!recognised.admits(&by_hand(), start));
         assert!(!recognised.admits(&half(), just_before));
+        assert!(
+            !recognised.admits(&without_media(), just_before),
+            "a list without media-provider must not publish vault lanes before recognition"
+        );
         assert!(recognised.admits(&all(), just_before));
         // Once seen in force, a later smaller list is a real change.
         assert!(recognised.admits(&by_hand(), just_before));

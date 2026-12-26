@@ -1395,6 +1395,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn elevenlabs_expects_the_deposited_key_to_be_served_from_the_vault() {
+        for id in ["apikey:elevenlabs", "apikey:elevenlabs:fixture"] {
+            for (source, exit_code) in [("vault", 0), ("api", 1)] {
+                let report = evaluate(
+                    granted(&[id]),
+                    usage(vec![healthy("elevenlabs", source)]),
+                    quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                    DUAL_LANE,
+                    ENUMERATED_UNSUPPORTED,
+                );
+                let counts = report.counts.unwrap();
+                assert_eq!((counts.routed, counts.expected, counts.checked), (1, 1, 1));
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
+            }
+        }
+    }
+
     /// A row read with the environment cookie does not excuse a dark vault key:
     /// the key is the only lane once it is deposited.
     #[test]
