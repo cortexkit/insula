@@ -404,6 +404,19 @@ fn stable_handle_key(key: &SlotKey) -> (u8, &str) {
     }
 }
 
+/// Which of two slots of one account speaks for it: the lesser one. A manual
+/// saved reset uses the same order as the published row, because the grants that
+/// a person sees belong to the sign-in behind that row.
+fn serving_order(
+    (left_key, left): (&SlotKey, &ProviderSlot),
+    (right_key, right): (&SlotKey, &ProviderSlot),
+) -> std::cmp::Ordering {
+    service_rank(left.status)
+        .cmp(&service_rank(right.status))
+        .then_with(|| right.last_success_wall.cmp(&left.last_success_wall))
+        .then_with(|| stable_handle_key(left_key).cmp(&stable_handle_key(right_key)))
+}
+
 /// Map a CodexBar provider name to its canonical models.dev slug, when one
 /// exists. Returns `None` for providers with no exact models.dev counterpart —
 /// including `kimi`, whose www.kimi.com consumer subscription is distinct from
@@ -1176,18 +1189,22 @@ impl Registry {
         };
         let selected = {
             let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            let mut slots = store.snapshot();
-            slots.sort_by(|(a, _), (b, _)| stable_handle_key(a).cmp(&stable_handle_key(b)));
-            slots.into_iter().find_map(|(key, slot)| {
+            let slots = store.snapshot();
+            let same_account = slots.iter().filter_map(|(key, slot)| {
                 if key.provider != provider || slot.label_in_flux {
                     return None;
                 }
                 let entry = slot.entry.as_ref()?;
                 let id = slot.observation.as_ref()?.account_id.as_ref()?;
                 (entry.account.as_deref() == Some(account)
-                    && self.codex_seat_person(&key, id) == seat_person)
-                    .then(|| (key, id.clone()))
-            })
+                    && self.codex_seat_person(key, id) == seat_person)
+                    .then_some((key, slot, id))
+            });
+            // A repeat may get another sign-in than the first request did. The
+            // journal goes by the account, so it continues the same request.
+            same_account
+                .min_by(|left, right| serving_order((left.0, left.1), (right.0, right.1)))
+                .map(|(key, _, id)| (key.clone(), id.clone()))
         };
         let (key, id) = selected.ok_or(SavedResetError::UnknownAccount)?;
         let result = fetcher
@@ -1548,20 +1565,10 @@ impl Registry {
                 };
                 let seat = (account_id.to_string(), person);
                 *contenders.entry(seat.clone()).or_insert(0) += 1;
-                let should_replace = match candidates.get(&seat) {
-                    Some((current_key, current)) => {
-                        let rank = service_rank(slot.status).cmp(&service_rank(current.status));
-                        rank.then_with(|| current.last_success_wall.cmp(&slot.last_success_wall))
-                            .then_with(|| {
-                                stable_handle_key(current_key)
-                                    .cmp(&stable_handle_key(key))
-                                    .reverse()
-                            })
-                            .is_lt()
-                    }
-                    None => true,
-                };
-                if should_replace {
+                if candidates
+                    .get(&seat)
+                    .is_none_or(|current| serving_order((key, slot), *current).is_lt())
+                {
                     candidates.insert(seat, (key, slot));
                 }
             }
@@ -2053,7 +2060,7 @@ impl Registry {
         let mut fetches = stream::iter(due.into_iter().map(|unit| {
             let provider = Arc::clone(&self.providers[unit.provider_index].fetcher);
             async move {
-                let attempt_start = scheduler_now();
+                let started = saved_resets::desk::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
                 let mut task = tokio::spawn(async move { provider.fetch_handle(&handle).await });
@@ -2074,12 +2081,13 @@ impl Registry {
                         }
                     },
                 };
-                (unit, attempt_start, scheduler_now(), outcome)
+                (unit, started, scheduler_now(), outcome)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, attempt_start, completed_at, outcome)) = fetches.next().await {
+        while let Some((unit, started, completed_at, outcome)) = fetches.next().await {
+            let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
             let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
@@ -2094,7 +2102,7 @@ impl Registry {
                 continue;
             };
             self.saved_resets
-                .note_poll(&unit.key, &prev, &outcome, attempt_start);
+                .note_poll(&unit.key, &prev, &outcome, started);
             let next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,

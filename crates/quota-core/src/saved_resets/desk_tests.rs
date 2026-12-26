@@ -41,6 +41,7 @@ struct Account {
 struct Stand {
     provider: &'static str,
     accounts: Mutex<Vec<(&'static str, Account)>>,
+    listing_fails: AtomicBool,
     journal: Arc<ResetCoordinator>,
     reply: Mutex<Reply>,
     /// Every request as sent: its id and the reset it named.
@@ -63,6 +64,9 @@ impl UsageProvider for Shared {
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        if self.0.listing_fails.load(Ordering::SeqCst) {
+            return Err(HandlesError::new("the list can't be read"));
+        }
         let accounts = lock(&self.0.accounts);
         let ids = accounts.iter().map(|(id, _)| *id);
         Ok(ids
@@ -229,6 +233,7 @@ impl Fixture {
         let stand = Arc::new(Stand {
             provider,
             accounts: Mutex::new(accounts.to_vec()),
+            listing_fails: AtomicBool::default(),
             journal: Arc::new(ResetCoordinator::new(RedemptionJournal::new(file.clone())).unwrap()),
             reply: Mutex::new(Reply::Outcome(ConsumeOutcome::Reset)),
             sent: Mutex::default(),
@@ -262,6 +267,18 @@ impl Fixture {
     /// One turn of the refresher.
     async fn poll(&self) {
         self.registry.refresh_tick(&CancellationToken::new()).await;
+    }
+
+    /// Poll this account and no other.
+    async fn poll_only(&self, id: &str) {
+        self.registry
+            .poll_older_than(
+                self.provider,
+                Duration::ZERO,
+                refresh::FETCH_DEADLINE,
+                |slot| slot.account_id() == Some(id),
+            )
+            .await;
     }
 
     /// Let the next poll be due, poll, and apply the rule as after each turn.
@@ -530,6 +547,29 @@ async fn an_account_found_with_room_by_the_fresh_poll_prevents_the_use() {
         tokio::time::advance(Duration::from_secs(61)).await;
         assert_eq!(word(&fixture.ask(&[A]).await), "account_has_room");
         assert!(fixture.sent().is_empty());
+    }
+}
+
+/// While the computer sleeps, the scheduler's clock can stand still. And after
+/// the wall clock was set back, nobody can say how old a poll is. The test
+/// moves the polls' wall time instead of the clock.
+#[tokio::test(start_paused = true)]
+async fn after_a_sleep_or_a_clock_set_back_only_new_polls_count() {
+    for provider in PROVIDERS {
+        for minutes in [120, -60] {
+            let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+            let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+            tokio::time::advance(Duration::from_secs(10)).await;
+            for poll in lock(&fixture.registry.saved_resets.polls).values_mut() {
+                poll.at.wall -= chrono::Duration::minutes(minutes);
+            }
+            let held = fixture.stand.polls.lock().await;
+            assert_eq!(fixture.word().await, "reading_unknown", "{provider}");
+            drop(held);
+            fixture.set(B, with_room());
+            assert_eq!(fixture.word().await, "account_has_room", "{provider}");
+            assert!(fixture.sent().is_empty());
+        }
     }
 }
 
@@ -978,6 +1018,25 @@ async fn nothing_is_sent_when_the_time_for_it_has_passed() {
     assert!(fixture.sent().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn nothing_is_sent_when_the_computer_slept_after_the_decision() {
+    let accounts = [(A, at_limit("codex", "ra"))];
+    let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+    let seats = fixture.registry.seats("codex", None);
+    let mut decided = Moment::now();
+    decided.wall -= chrono::Duration::hours(1);
+    let what = OrderedUse::New {
+        reset: held("codex", "ra", 240),
+        why: Why::WorkWouldStop,
+    };
+    let needs = SavedResetUse::WhenWorkStops;
+    let late = fixture
+        .registry
+        .send("codex", &seats[0], what, needs, false, decided);
+    assert_eq!(late.await, OrderResult::NotPermitted);
+    assert!(fixture.sent().is_empty());
+}
+
 // ---- a request without its answer ----
 
 /// The answer is lost and insula restarts. It sends the same request again,
@@ -1043,6 +1102,59 @@ async fn a_repeat_that_could_use_the_reset_needs_the_same_decision_again() {
         let sent = fixture.sent();
         assert_eq!(sent.len(), 2, "{provider}");
         assert_eq!(sent[0], sent[1]);
+    }
+}
+
+/// The other account's last poll is two minutes old and says that it's at its
+/// limit. Only a new one shows what holds now.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_that_could_use_the_reset_reads_the_other_accounts_first() {
+    for provider in PROVIDERS {
+        let mut unreadable = with_room();
+        unreadable.fails = Some(|| FetchError::ProviderStatus(503, "down".into()));
+        for (other, sent) in [
+            (with_room(), 1),
+            (unreadable, 1),
+            (at_limit(provider, "rb"), 2),
+        ] {
+            let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];
+            let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+            fixture.reply(Reply::Lost);
+            assert_eq!(fixture.word().await, "in_doubt");
+            fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+            fixture.pass(3);
+            fixture.set(B, other);
+            tokio::time::advance(Duration::from_secs(120)).await;
+            fixture.poll_only(A).await;
+            fixture.registry.apply_saved_reset_rule(provider).await;
+            assert_eq!(fixture.sent().len(), sent, "{provider}");
+        }
+    }
+}
+
+/// The repeat was decided because work would stop, and the setting stops
+/// allowing that before it's sent.
+#[tokio::test(start_paused = true)]
+async fn switched_to_before_expiry_a_repeat_for_waiting_work_is_not_sent() {
+    for provider in PROVIDERS {
+        let accounts = [(A, at_limit(provider, "ra"))];
+        let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
+        fixture.reply(Reply::Lost);
+        assert_eq!(fixture.word().await, "in_doubt");
+        fixture.reply(Reply::Outcome(ConsumeOutcome::Reset));
+        fixture.pass(2);
+        let config = fixture.config.clone();
+        let change = move || config.apply_managed(Ok(settings(provider, "before_expiry")));
+        *lock(&fixture.stand.before_sending) = Some(Box::new(change));
+        fixture.next_turn().await;
+        assert!(lock(&fixture.stand.before_sending).is_none());
+        assert_eq!(fixture.sent().len(), 1, "{provider}");
+
+        // Once the reset is gone from the list a repeat can't use anything, so
+        // this setting is enough for it.
+        fixture.set(A, with_room());
+        fixture.next_turn().await;
+        assert_eq!(fixture.sent().len(), 2, "{provider}");
     }
 }
 
@@ -1263,6 +1375,36 @@ async fn the_refresher_applies_the_rule_after_its_turns() {
     let refresher = tokio::spawn(async move { registry.refresh_loop(stop).await });
     tokio::time::sleep(Duration::from_secs(200)).await;
     assert_eq!(fixture.resets_sent(), ["soon"]);
+    cancel.cancel();
+    refresher.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_sign_ins_poll_is_forgotten_but_not_after_a_failed_listing() {
+    let accounts = [(A, with_room()), (B, with_room())];
+    let fixture = Fixture::new("claude", "by_hand", &accounts).await;
+    let (registry, cancel) = (Arc::clone(&fixture.registry), CancellationToken::new());
+    let stop = cancel.clone();
+    let refresher = tokio::spawn(async move { registry.refresh_loop(stop).await });
+    let polled = || {
+        let polls = lock(&fixture.registry.saved_resets.polls);
+        let mut ids: Vec<String> = polls
+            .keys()
+            .map(|key| key.handle.stable_id().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let listing_fails = &fixture.stand.listing_fails;
+    listing_fails.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!(polled(), [A, B]);
+
+    lock(&fixture.stand.accounts).retain(|(id, _)| *id == A);
+    listing_fails.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!(polled(), [A]);
     cancel.cancel();
     refresher.await.unwrap();
 }

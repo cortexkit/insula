@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,7 @@ use super::{
     Answer, AutomaticUse, Gate, LimitReading, OrderResult, OrderedUse, Question, Reason, Refusal,
     SavedResetOrder, SavedResetUse, Why, PROVIDERS,
 };
-use crate::codex_resets::{ResetCoordinator, SPEND_BOUND_SECS};
+use crate::codex_resets::{ResetCoordinator, Unfinished, SPEND_BOUND_SECS};
 use crate::provider::CredentialHandle;
 use crate::refresh::{self, Incarnation, ProviderSlot};
 use crate::store::SlotKey;
@@ -40,8 +40,8 @@ const BUSY_RETRY_SECS: i64 = 10;
 /// this long since the start.
 const WITHOUT_ROUTING_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Held readings of this age are good enough to see whether it's worth polling
-/// all accounts, and whether an unanswered request may go out again. A poll is
-/// at most 15 minutes away while reply readings arrive.
+/// all accounts, and for nothing else. A poll is at most 15 minutes away while
+/// reply readings arrive.
 const HELD_FOR: Duration = Duration::from_secs(20 * 60);
 /// The pause after a use that couldn't be sent, for example because the vault
 /// didn't answer.
@@ -50,12 +50,38 @@ const FAILED_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// long, up to the bound for one account.
 const FIRST_REPEAT_SECS: i64 = 60;
 
+/// One moment on two clocks. The scheduler's clock can stand still while the
+/// computer sleeps, and the wall clock can be set, so neither alone says how
+/// old a reading is.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment {
+    pub(crate) steady: Instant,
+    wall: DateTime<Utc>,
+}
+
+impl Moment {
+    pub(crate) fn now() -> Self {
+        Self {
+            steady: scheduler_now(),
+            wall: Utc::now(),
+        }
+    }
+
+    /// How long ago this was at `now`, by the clock that says longer. `None`
+    /// when the wall clock was set back to before it: a sleep in between would
+    /// go unseen.
+    fn age(self, now: Self) -> Option<Duration> {
+        let wall = (now.wall - self.wall).to_std().ok()?;
+        Some(wall.max(now.steady.saturating_duration_since(self.steady)))
+    }
+}
+
 /// The last poll of one sign-in that insula made itself.
 #[derive(Clone)]
 struct OwnPoll {
     incarnation: Incarnation,
     /// When it started: the answer is at most this old.
-    at: Instant,
+    at: Moment,
     account_id: Option<String>,
     person_id: Option<String>,
     result: PollResult,
@@ -148,7 +174,7 @@ impl Desk {
         key: &SlotKey,
         prev: &ProviderSlot,
         outcome: &FetchOutcome,
-        at: Instant,
+        at: Moment,
     ) {
         if !PROVIDERS.contains(&key.provider.as_str()) {
             return;
@@ -261,9 +287,10 @@ struct Seat {
 }
 
 impl Seat {
-    fn age(&self, now: Instant) -> Option<Duration> {
-        let poll = self.poll.as_ref()?;
-        Some(now.saturating_duration_since(poll.at))
+    /// `None` also when the clocks can't tell, and then the reading counts for
+    /// nothing.
+    fn age(&self, now: Moment) -> Option<Duration> {
+        self.poll.as_ref()?.at.age(now)
     }
 
     fn reading(&self) -> Option<&LimitReading> {
@@ -273,7 +300,7 @@ impl Seat {
         }
     }
 
-    fn lane(&self, max_age: Duration, now: Instant) -> Lane<'_> {
+    fn lane(&self, max_age: Duration, now: Moment) -> Lane<'_> {
         let age = self.age(now).unwrap_or(Duration::MAX);
         let state = match self.poll.as_ref().map(|poll| &poll.result) {
             _ if self.needs_sign_in => LaneState::SignInRejected,
@@ -375,7 +402,7 @@ impl Registry {
     /// For work that would stop: check the setting, read every account fresh,
     /// decide, and send.
     async fn decide_and_send(&self, wanted: &Wanted<'_>) -> (Answer, Reread) {
-        let started = scheduler_now();
+        let started = Moment::now();
         let provider = wanted.provider;
         let refuse = |refusal: Refusal| (Answer::None(refusal), None);
         if self.saved_reset_rule(provider).choice != SavedResetUse::WhenWorkStops {
@@ -384,7 +411,7 @@ impl Registry {
         self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
             .await;
         // The polls themselves took part of the time.
-        let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started);
+        let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started.steady);
         let seats = self.seats(provider, wanted.question.map(|q| &q.credential_refs));
         let Some(journal) = self.reset_journal(provider) else {
             return refuse(Refusal::new(Reason::Failed));
@@ -406,7 +433,7 @@ impl Registry {
         };
         let seat = &seats[lane];
         // Every account's reading counted, not only the chosen one's.
-        let now = scheduler_now();
+        let now = Moment::now();
         let counted = seats.iter().filter(|seat| seat.reading().is_some());
         let oldest = counted.filter_map(|seat| seat.age(now)).max();
         let decided_on = grounds::describe(&reset, &windows, oldest.unwrap_or_default());
@@ -494,8 +521,8 @@ impl Registry {
             max_age,
             now,
         };
-        let instant = scheduler_now();
-        let lanes: Vec<_> = seats.iter().map(|s| s.lane(max_age, instant)).collect();
+        let read_now = Moment::now();
+        let lanes: Vec<_> = seats.iter().map(|s| s.lane(max_age, read_now)).collect();
         let none = BTreeSet::new();
         decide::decide_for_work(&terms, &lanes, models.unwrap_or(&none), None)
     }
@@ -511,7 +538,7 @@ impl Registry {
         what: OrderedUse,
         needs: SavedResetUse,
         without_routing: bool,
-        started: Instant,
+        started: Moment,
     ) -> OrderResult {
         let (Some(config), Some(fetcher), Some(account_id), Some(key)) = (
             self.live_config.clone(),
@@ -529,7 +556,11 @@ impl Registry {
                 SavedResetUse::WhenWorkStops => choice == SavedResetUse::WhenWorkStops,
                 _ => choice.before_expiry(),
             };
-            allowed && !(without_routing && routing_called.load(Ordering::SeqCst))
+            // `send_by` doesn't notice when the computer slept after the decision.
+            let age = started.age(Moment::now());
+            allowed
+                && age.is_some_and(|age| age <= SEND_WITHIN)
+                && !(without_routing && routing_called.load(Ordering::SeqCst))
         });
         let order = SavedResetOrder {
             handle: seat.handle.clone(),
@@ -538,11 +569,11 @@ impl Registry {
             key,
             what,
             gate,
-            send_by: started + SEND_WITHIN,
+            send_by: started.steady + SEND_WITHIN,
         };
         let fetcher = Arc::clone(&fetcher.fetcher);
         let sending = tokio::spawn(async move { fetcher.send_saved_reset(order).await });
-        match tokio::time::timeout_at((started + ANSWER_WITHIN).into(), sending).await {
+        match tokio::time::timeout_at((started.steady + ANSWER_WITHIN).into(), sending).await {
             Ok(Ok(result)) => result,
             _ => OrderResult::InDoubt,
         }
@@ -585,7 +616,7 @@ impl Registry {
         let Some(provider_index) = self.providers.iter().position(|p| p.name == provider) else {
             return;
         };
-        let now = scheduler_now();
+        let now = Moment::now();
         let polls = lock(&self.saved_resets.polls).clone();
         let latched = lock(&self.latched_vault_ids).clone();
         let due: Vec<DueUnit> = {
@@ -596,14 +627,16 @@ impl Registry {
                 .filter(|(key, slot)| {
                     let recent = polls.get(key).is_some_and(|poll| {
                         poll.incarnation == slot.incarnation
-                            && now.saturating_duration_since(poll.at) <= max_age
+                            && poll.at.age(now).is_some_and(|age| age <= max_age)
                             && !max_age.is_zero()
                     });
                     let needs_sign_in = key
                         .handle
                         .vault_credential_id()
                         .is_some_and(|id| latched.contains(id));
-                    let told_to_wait = slot.rate_limited_until.is_some_and(|until| until > now);
+                    let told_to_wait = slot
+                        .rate_limited_until
+                        .is_some_and(|until| until > now.steady);
                     key.provider == provider
                         && !recent
                         && !needs_sign_in
@@ -742,10 +775,22 @@ impl Registry {
     pub(crate) async fn use_saved_resets_by_rule(&self) {
         loop {
             self.saved_resets.turn_ended.notified().await;
+            self.forget_removed_sign_ins();
             for provider in PROVIDERS {
                 self.apply_saved_reset_rule(provider).await;
             }
         }
+    }
+
+    /// Drop the polls of sign-ins that are gone. A sign-in leaves the store only
+    /// when a listing succeeded without it, so a failed listing drops nothing.
+    fn forget_removed_sign_ins(&self) {
+        let store = lock(&self.store);
+        lock(&self.saved_resets.polls).retain(|key, poll| {
+            store
+                .get(key)
+                .is_some_and(|slot| slot.incarnation == poll.incarnation)
+        });
     }
 
     /// Insula's own uses of `provider`'s saved resets: first finish a request
@@ -785,14 +830,11 @@ impl Registry {
 
     async fn use_by_itself(&self, provider: &str, rule: Rule) -> Reread {
         let journal = self.reset_journal(provider)?;
-        let seats = self.seats(provider, None);
-        if let Some((seat, result)) = self
-            .repeat_unfinished(provider, rule, &seats, &journal)
-            .await
-        {
+        if let Some((account, result)) = self.repeat_unfinished(provider, &journal).await {
             self.pause_after(provider, &result);
-            return result.sent().then(|| seat.key.clone()).flatten();
+            return result.sent().then_some(account).flatten();
         }
+        let seats = self.seats(provider, None);
         if let Some((seat, result)) = self
             .use_before_expiry(provider, rule, &seats, &journal)
             .await
@@ -830,16 +872,12 @@ impl Registry {
 
     /// Send a request again whose answer never arrived, under its own id. It
     /// must be a while ago, and either harmless or what insula would decide
-    /// now; see [`decide::may_repeat`].
-    async fn repeat_unfinished<'a>(
+    /// now; see [`decide::may_repeat`]. With the result comes the account's key.
+    async fn repeat_unfinished(
         &self,
         provider: &str,
-        rule: Rule,
-        seats: &'a [Seat],
         journal: &ResetCoordinator,
-    ) -> Option<(&'a Seat, OrderResult)> {
-        let started = scheduler_now();
-        let now = Utc::now();
+    ) -> Option<(Reread, OrderResult)> {
         let bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
         for request in journal.unfinished(provider).ok()? {
             let wait = if request.by_hand {
@@ -849,42 +887,28 @@ impl Registry {
                 let doubled = FIRST_REPEAT_SECS << request.attempts.saturating_sub(1).min(5);
                 chrono::Duration::seconds(doubled).min(bound)
             };
-            let since = now - request.last;
-            if since < wait {
+            let started = Moment::now();
+            if started.wall - request.last < wait {
                 continue;
             }
-            // The reading must be newer than the request, or it can't show what
-            // the request did.
-            let newest = FRESH_FOR.min(since.to_std().unwrap_or_default());
-            let found = seats.iter().enumerate().find(|(_, seat)| {
-                seat.key.as_deref() == Some(request.key.as_str())
-                    && seat.age(started).is_some_and(|age| age < newest)
-                    && seat.reading().is_some()
-            });
-            let Some((index, seat)) = found else { continue };
+            let mut seats = self.seats(provider, None);
+            let held = self.may_send_again(provider, &seats, &request, FRESH_FOR, HELD_FOR);
+            let Some((mut index, mut needs)) = held else {
+                continue;
+            };
+            if needs == SavedResetUse::WhenWorkStops {
+                // If the first request never arrived, this one uses the reset.
+                // So it needs every account read as fresh as a new use does.
+                self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
+                    .await;
+                let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started.steady);
+                seats = self.seats(provider, None);
+                let fresh = self.may_send_again(provider, &seats, &request, max_age, max_age);
+                let Some(fresh) = fresh else { continue };
+                (index, needs) = fresh;
+            }
+            let seat = &seats[index];
             let reading = seat.reading()?;
-            let bounds = Bounds::default();
-            let terms = Terms {
-                provider: Provider::named(provider)?,
-                rule,
-                bounds: &bounds,
-                max_age: HELD_FOR,
-                now,
-            };
-            let only = Some(request.selector.as_str());
-            let decided_again = || {
-                let mut lanes: Vec<_> = seats.iter().map(|s| s.lane(HELD_FOR, started)).collect();
-                for (other, lane) in lanes.iter_mut().enumerate() {
-                    lane.listed = other == index;
-                }
-                matches!(
-                    decide::decide_before_expiry(&terms, &lanes[index], only),
-                    Some(Ok(_))
-                ) || decide::decide_for_work(&terms, &lanes, &BTreeSet::new(), only).is_ok()
-            };
-            if !decide::may_repeat(reading, &request.selector, decided_again, now) {
-                continue;
-            }
             let listed = reading.resets().iter().any(|r| r.id == request.selector);
             let remaining = if listed {
                 left_after(seat)
@@ -894,16 +918,7 @@ impl Registry {
             let what = OrderedUse::Repeat {
                 request_id: request.request_id.clone(),
             };
-            let result = self
-                .send(
-                    provider,
-                    seat,
-                    what,
-                    SavedResetUse::BeforeExpiry,
-                    false,
-                    started,
-                )
-                .await;
+            let result = self.send(provider, seat, what, needs, false, started).await;
             self.log_use(
                 provider,
                 seat,
@@ -922,9 +937,58 @@ impl Registry {
                     remaining,
                 });
             }
-            return Some((seat, result));
+            return Some((seat.key.clone(), result));
         }
         None
+    }
+
+    /// Whether `request` may go out again by what `seats` say: which of them
+    /// sends it, and the least the setting must still allow at the last moment.
+    /// The account's own reading may be `own_age` old, the others' `max_age`.
+    fn may_send_again(
+        &self,
+        provider: &str,
+        seats: &[Seat],
+        request: &Unfinished,
+        own_age: Duration,
+        max_age: Duration,
+    ) -> Option<(usize, SavedResetUse)> {
+        let now = Moment::now();
+        // The reading must be newer than the request, or it can't show what
+        // the request did.
+        let newest = own_age.min((now.wall - request.last).to_std().ok()?);
+        let (index, seat) = seats.iter().enumerate().find(|(_, seat)| {
+            seat.key.as_deref() == Some(request.key.as_str())
+                && seat.age(now).is_some_and(|age| age < newest)
+                && seat.reading().is_some()
+        })?;
+        let bounds = Bounds::default();
+        let terms = Terms {
+            provider: Provider::named(provider)?,
+            rule: self.saved_reset_rule(provider),
+            bounds: &bounds,
+            max_age,
+            now: now.wall,
+        };
+        let only = Some(request.selector.as_str());
+        // Enough for a repeat that's harmless, too.
+        let mut needs = SavedResetUse::BeforeExpiry;
+        let decided_again = || {
+            let mut lanes: Vec<_> = seats.iter().map(|s| s.lane(max_age, now)).collect();
+            for (other, lane) in lanes.iter_mut().enumerate() {
+                lane.listed = other == index;
+            }
+            if matches!(
+                decide::decide_before_expiry(&terms, &lanes[index], only),
+                Some(Ok(_))
+            ) {
+                return true;
+            }
+            needs = SavedResetUse::WhenWorkStops;
+            decide::decide_for_work(&terms, &lanes, &BTreeSet::new(), only).is_ok()
+        };
+        let again = decide::may_repeat(seat.reading()?, &request.selector, decided_again, now.wall);
+        again.then_some((index, needs))
     }
 
     /// Use the reset that ends first of those that would end unused.
@@ -935,8 +999,8 @@ impl Registry {
         seats: &'a [Seat],
         journal: &ResetCoordinator,
     ) -> Option<(&'a Seat, OrderResult)> {
-        let started = scheduler_now();
-        let now = Utc::now();
+        let started = Moment::now();
+        let now = started.wall;
         let bounds = bounds(journal, provider, seats, now)?;
         let terms = Terms {
             provider: Provider::named(provider)?,

@@ -5645,6 +5645,15 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
         0,
         "automatic spending is disabled"
     );
+    // A press goes to the sign-in with the newest reading. Make that the local
+    // login, whose account changes below.
+    {
+        let mut store = registry.store.lock().unwrap();
+        let key = SlotKey::new("codex", CredentialHandle::implicit());
+        let mut slot = store.get(&key).unwrap().clone();
+        slot.last_success_wall = Some(chrono::Utc::now());
+        assert!(store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot));
+    }
     let first = registry
         .use_saved_reset("codex", "shared-account", None, "phone-request-0001", None)
         .await
