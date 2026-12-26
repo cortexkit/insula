@@ -209,8 +209,10 @@ with `ADMISSION=2` (sheddable):
 ```
 
 Notice 1 is queued immediately, with no `provider` or `account`: read
-`usage.get` now. Later notices name one changed or removed `(provider, account)`
-entry. They omit `account` when the entry has none, and add `personId` only for
+`usage.get` now. Later notices name a changed or removed `(provider, account)`
+entry, or just a provider that gained or lost completeness or whose automatic
+saved-reset policy (`savedResetUse`) changed.
+They omit `account` when the entry has none, and add `personId` only for
 one seat of a Codex workspace split per person (section 8.5). They carry no quota data or
 account metadata. An unchanged turn emits nothing, and account metadata alone
 does not trigger a notice. Removals do not enqueue a `quota_sampled` body
