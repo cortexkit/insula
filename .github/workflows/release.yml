@@ -398,6 +398,18 @@ jobs:
           cp insula/release-manifest.json assets/
           ls -l assets
 
+      # Every CortexKit module's release has the same title and first lines. The
+      # step also stops a release whose docs page doesn't answer.
+      - name: Write the release's title and text
+        id: release-text
+        uses: cortexkit/commons/.github/actions/release-text@604fca676333ec6167d2fe912671bc6abbdc9235
+        with:
+          module-id: insula
+          version: ${{ needs.verify.outputs.version }}
+          page: insula/docs/module/insula.md
+          manifest: insula/release-manifest.json
+          changes: insula/.cortexkit/release-notes/${{ github.ref_name }}.md
+
       - uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -406,4 +418,5 @@ jobs:
             assets/module-insula.md
             assets/module-insula.md.sha256
             assets/release-manifest.json
-          body_path: insula/.cortexkit/release-notes/${{ github.ref_name }}.md
+          name: ${{ steps.release-text.outputs.title }}
+          body_path: ${{ steps.release-text.outputs.text-file }}

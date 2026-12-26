@@ -1,7 +1,7 @@
 # Release notes
 
 The public changelog is [GitHub Releases](https://github.com/cortexkit/insula/releases).
-Each release body comes from `.cortexkit/release-notes/vX.Y.Z.md` at the tagged
+The changes in each release body come from `.cortexkit/release-notes/vX.Y.Z.md` at the tagged
 commit. Write and commit that file before running `scripts/release.sh`.
 
 Start with the commits since the last release tag (`git log vLAST..HEAD`) and
@@ -10,8 +10,10 @@ describe what changes for someone installing or upgrading insula. Use
 vault setup, provider changes and consumer-facing fields in user terms.
 
 Use the sections below in this order; omit a section with nothing to say.
-An opening paragraph should name the version and minimum CortexKit core version
-from `release-manifest.json`. Keep each paragraph on one source line: GitHub
+The release workflow puts the title, a sentence about the module, the required
+core version and the docs link above this text, under the heading "What's new"
+(the shared `release-text` step of `cortexkit/commons`). So open with one
+sentence about this version and don't repeat those. Keep each paragraph on one source line: GitHub
 release bodies render single newlines as line breaks.
 
 ## Before you upgrade
