@@ -83,6 +83,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an answer to the Ark probe is used. The probe is a model request, so
 /// it can use up quota or cost money.
 const PROBE_INTERVAL_SECS: i64 = 15 * 60;
+/// The least that an answer is used, however soon Ark says that the quota is back.
+const SHORTEST_HOLD_SECS: i64 = 60;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -716,12 +718,35 @@ struct ArkAnswer {
     /// By the wall clock, so that a sleep of the computer counts.
     asked_at: DateTime<Utc>,
     usage: Result<Usage, FetchError>,
+    /// How long after `asked_at` it's used, in seconds.
+    held_for: i64,
 }
 
 impl ArkAnswer {
+    fn new(api_key: &str, asked_at: DateTime<Utc>, usage: Result<Usage, FetchError>) -> Self {
+        // Ark limits requests, and that can be over within seconds. A quota that is
+        // used up mustn't show as such after the reset that Ark stated for it.
+        let reset = usage
+            .as_ref()
+            .ok()
+            .and_then(|usage| usage.primary.as_ref())
+            .filter(|window| window.used_percent >= 100.0)
+            .and_then(|window| DateTime::parse_from_rfc3339(window.resets_at.as_deref()?).ok());
+        let held_for = reset.map_or(PROBE_INTERVAL_SECS, |reset| {
+            let left = (reset.with_timezone(&Utc) - asked_at).num_seconds();
+            left.clamp(SHORTEST_HOLD_SECS, PROBE_INTERVAL_SECS)
+        });
+        Self {
+            api_key: api_key.to_string(),
+            asked_at,
+            usage,
+            held_for,
+        }
+    }
+
     fn holds_for(&self, api_key: &str, now: DateTime<Utc>) -> bool {
         let age = (now - self.asked_at).num_seconds();
-        self.api_key == api_key && (0..PROBE_INTERVAL_SECS).contains(&age)
+        self.api_key == api_key && (0..self.held_for).contains(&age)
     }
 }
 
@@ -822,11 +847,7 @@ impl DoubaoProvider {
         asked_at: DateTime<Utc>,
         usage: Result<Usage, FetchError>,
     ) -> Result<Usage, FetchError> {
-        let answer = ArkAnswer {
-            api_key: api_key.to_string(),
-            asked_at,
-            usage: usage.clone(),
-        };
+        let answer = ArkAnswer::new(api_key, asked_at, usage.clone());
         *self
             .ark_answer
             .lock()
@@ -842,8 +863,10 @@ impl DoubaoProvider {
                 Ok(response) => {
                     let headers = headers_to_snapshot(&response);
                     let usage = if response.status == 200 && headers.states_none_left() {
-                        self.recheck_none_left(api_url, api_key, model, &headers)
-                            .await
+                        // Without an answer to the second question nothing is known,
+                        // so that isn't held.
+                        let second = probe_model(&self.http, api_url, api_key, model).await?;
+                        recheck_none_left(&headers, &second)
                     } else {
                         normalize_usage(&headers, response.status)
                     };
@@ -864,36 +887,33 @@ impl DoubaoProvider {
         Err(last_error
             .unwrap_or_else(|| FetchError::Upstream("all probe models failed".to_string())))
     }
+}
 
-    /// Ask the same model once more after an HTTP 200 that stated nothing left.
-    ///
-    /// For some accounts Ark sends a remaining count of 0 with every answer and
-    /// never limits them (CodexBar v0.33.0, `a31709838`). Only a refusal shows that
-    /// the limit is really used up. Publishing 100% without one would make a router
-    /// avoid a working account.
-    async fn recheck_none_left(
-        &self,
-        api_url: &str,
-        api_key: &str,
-        model: &str,
-        first: &DoubaoHeaderSnapshot,
-    ) -> Result<Usage, FetchError> {
-        let response = probe_model(&self.http, api_url, api_key, model).await?;
-        let second = headers_to_snapshot(&response);
-        if response.status == 429 {
-            // The refusal confirms the first answer, so that one stands when the
-            // refusal states no limit of its own.
-            return normalize_usage(&second, 429).or_else(|_| normalize_usage(first, 200));
-        }
-        if second.states_none_left() {
-            return Err(FetchError::NoQuotaReported(
-                "Ark reports 0 requests left while it still answers, so its \
-                 request count does not show how much is used"
-                    .to_string(),
-            ));
-        }
-        normalize_usage(&second, response.status)
+/// What two answers of one model say together, when the first was an HTTP 200 that
+/// stated nothing left.
+///
+/// For some accounts Ark sends a remaining count of 0 with every answer and
+/// never limits them (CodexBar v0.33.0, `a31709838`). Only a refusal shows that
+/// the limit is really used up. Publishing 100% without one would make a router
+/// avoid a working account.
+fn recheck_none_left(
+    first: &DoubaoHeaderSnapshot,
+    response: &HttpResponse,
+) -> Result<Usage, FetchError> {
+    let second = headers_to_snapshot(response);
+    if response.status == 429 {
+        // The refusal confirms the first answer, so that one stands when the
+        // refusal states no limit of its own.
+        return normalize_usage(&second, 429).or_else(|_| normalize_usage(first, 200));
     }
+    if second.states_none_left() {
+        return Err(FetchError::NoQuotaReported(
+            "Ark reports 0 requests left while it still answers, so its \
+             request count does not show how much is used"
+                .to_string(),
+        ));
+    }
+    normalize_usage(&second, response.status)
 }
 
 impl Default for DoubaoProvider {
@@ -1443,6 +1463,84 @@ mod tests {
             assert_eq!(sent(), 3, "another key has its own quota");
             server.abort();
         }
+    }
+
+    /// An Ark key provider whose nth probe gets the nth of these answers, or the last
+    /// one. `None` closes the connection. With it comes the count of probes.
+    async fn answered_by(
+        answers: Vec<Option<(u16, String)>>,
+    ) -> (
+        DoubaoProvider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut provider = DoubaoProvider::new();
+        provider.ark_url = format!("http://{}/", listener.local_addr().unwrap());
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&probes);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                crate::loopback::read_request(&mut stream).await;
+                let probe = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = answers.get(probe).or(answers.last()).unwrap();
+                let Some((status, headers)) = answer else {
+                    continue;
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Status\r\n{headers}\
+                     content-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (provider, probes, server)
+    }
+
+    #[tokio::test]
+    async fn a_used_up_quota_is_not_held_beyond_its_stated_reset() {
+        // The minutes after which it still holds, and one more ends that. The
+        // shortest hold is a minute, however soon the reset is.
+        for (reset, holds_at) in [("300s", 4), ("5s", 0), ("86400s", 14)] {
+            let refusal = format!("{NONE_LEFT}x-ratelimit-reset-requests: {reset}\r\n");
+            let (provider, probes, server) = answered_by(vec![Some((429, refusal))]).await;
+            let sent = || probes.load(std::sync::atomic::Ordering::SeqCst);
+            let ask = || provider.fetch_usage(Credentials::ArkKey("fixture-key".to_string()));
+            let age = |minutes: i64| {
+                let mut held = provider.ark_answer.lock().unwrap();
+                held.as_mut().unwrap().asked_at -= chrono::Duration::minutes(minutes);
+            };
+            let (usage, _) = ask().await.unwrap();
+            assert_eq!(usage.primary.unwrap().used_percent, 100.0, "{reset}");
+            age(holds_at);
+            ask().await.unwrap();
+            assert_eq!(sent(), 1, "{reset}");
+            age(1);
+            ask().await.unwrap();
+            assert_eq!(sent(), 2, "{reset}");
+            server.abort();
+        }
+    }
+
+    /// Nothing is known then, so the next poll asks again.
+    #[tokio::test]
+    async fn a_second_question_without_an_answer_is_not_held() {
+        let none_left = Some((200, NONE_LEFT.to_string()));
+        let (provider, probes, server) =
+            answered_by(vec![none_left.clone(), None, none_left]).await;
+        let ask = || provider.fetch_usage(Credentials::ArkKey("fixture-key".to_string()));
+        let lost = ask().await.unwrap_err();
+        assert_eq!(lost.error_class(), "upstream_failed");
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let answered = ask().await.unwrap_err();
+        assert_eq!(answered.error_class(), "no_quota_reported");
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 4);
+        server.abort();
     }
 
     #[tokio::test]
