@@ -34,8 +34,8 @@ Before you go back to a version before 0.8.0:
 A finished record is safe for the older version. It only makes that version
 wait longer before another reset, for the whole workspace instead of one
 person, and it still answers a repeated request without a new reset. A missing
-or empty journal is what's unsafe, because an older version can then take over
-an old journal from an earlier location, with a reset that never finished.
+or empty journal is what's unsafe: insula then doesn't know what it has already
+asked for, and can use a second reset for the same thing.
 
 Before you go back to a version without `codex.saved_resets`,
 `claude.saved_resets` and `saved_resets`, or without `claude.auto_use_resets`,

@@ -1,8 +1,8 @@
 //! Codex banked-reset credits, trigger policy, and crash-safe redemption journal.
 //!
 //! Mutation is fenced by a pending journal record written before every POST. The
-//! file lives at `$XDG_STATE_HOME/cortexkit/ck-quota/redemptions.json` (default
-//! `~/.local/state/cortexkit/ck-quota/redemptions.json`). Tests and supervised
+//! file lives at `$XDG_STATE_HOME/cortexkit/insula/redemptions.json` (default
+//! `~/.local/state/cortexkit/insula/redemptions.json`). Tests and supervised
 //! deployments may override the containing directory with `CK_QUOTA_STATE_DIR`.
 //! The journal is host-local, so only one host should arm a given account.
 
@@ -849,22 +849,9 @@ impl RedemptionJournal {
         self
     }
 
-    /// The journal at its environment-resolved location, migrating if needed.
-    ///
-    /// THE MIGRATION LIVES HERE AND NOWHERE ELSE, and that placement is the
-    /// whole safety property rather than a detail. It was briefly in
-    /// `probe_atomic_write`, which every coordinator runs -- including the ones
-    /// tests build over temporary directories. A test journal is empty, the
-    /// legacy path resolves from the real environment whatever the journal's own
-    /// path is, and the adoption is defined as "current empty, legacy populated":
-    /// so `cargo test` adopted this developer's real redemption records into a
-    /// scratch file and deleted the original. Observed 2026-08-20, and the
-    /// records happened to be resolved and past retention, so nothing was owed.
-    /// On a host with a pending record it would have destroyed a live fence
-    /// against spending real money twice.
-    ///
-    /// Only a journal that ASKED THE ENVIRONMENT where to live has any business
-    /// reading the environment's previous answer.
+    /// The journal at its environment-resolved location. No other location is
+    /// ever read: records from another one could be older than what this one
+    /// has seen since.
     pub fn from_env() -> Result<Self, JournalError> {
         Self::from_env_source(&cortexkit_paths::SystemEnv, cfg!(windows))
     }
@@ -873,18 +860,7 @@ impl RedemptionJournal {
         env: &impl cortexkit_paths::EnvSource,
         windows: bool,
     ) -> Result<Self, JournalError> {
-        let journal = Self::new(journal_path_from(env, windows)?);
-        for legacy in legacy_journal_paths(env, windows)? {
-            journal.adopt_from(&legacy).map_err(|error| {
-                eprintln!(
-                    "{LOG_TAG} codex reset journal: adoption from {} into {} refused: {error}",
-                    legacy.display(),
-                    journal.path.display()
-                );
-                error
-            })?;
-        }
-        Ok(journal)
+        journal_path_from(env, windows).map(Self::new)
     }
 
     #[cfg(test)]
@@ -915,111 +891,6 @@ impl RedemptionJournal {
     /// directory without becoming the state it is trying to verify. Printing
     /// the resolved path lets an operator compare it against the one they
     /// expect, which is the only comparison that can be made from outside.
-    /// Take over a journal left at the pre-rename location.
-    ///
-    /// Does nothing unless the current path holds NO records while the legacy
-    /// path holds some. That condition is the whole safety argument: it cannot
-    /// overwrite a live journal, and re-running after a successful adoption is a
-    /// no-op because the legacy file is gone.
-    ///
-    /// VERIFIED BY CONTENTS, NOT BY EXISTENCE. The legacy file is removed only
-    /// after the new one has been read back and found to hold the same records.
-    /// A move that "succeeds" while writing nothing is exactly the failure this
-    /// migration exists to avoid, and existence cannot tell the two apart.
-    ///
-    /// On any failure the legacy file is LEFT IN PLACE and the error announced:
-    /// losing a pending record costs real money, a stale copy costs a confused
-    /// reader, and the next startup retries.
-    ///
-    /// Takes the legacy path explicitly so it can be driven with real files
-    /// rather than by mutating process env, which races every other test in the
-    /// binary. Its only caller is `from_env`.
-    fn adopt_from(&self, legacy: &Path) -> Result<(), JournalError> {
-        if legacy == self.path || !legacy.exists() {
-            return Ok(());
-        }
-        // AN UNREADABLE CURRENT JOURNAL MUST NOT READ AS AN EMPTY ONE. This was
-        // `self.load().unwrap_or_default()`, so a corrupt or unreadable file at
-        // the new path became an empty record set -- which falls through to the
-        // adoption below and OVERWRITES it with the legacy contents via `save`.
-        // A failed reading is not evidence that there is nothing to lose, and
-        // this is the double-spend fence for irreversible credit redemptions:
-        // pending records are what stop a reused request id being spent twice.
-        //
-        // Same defect CEREBELLUM found in their session reader, where a failed
-        // lookup filled an OS error code with 0: a reading that was never taken
-        // must not become a value that authorises an action.
-        let current = self.load().map_err(|error| {
-            JournalError::new(format!(
-                "{} exists and {} could not be read ({error}), so adoption was refused \
-                 rather than risk overwriting records that may still be pending",
-                legacy.display(),
-                self.path.display()
-            ))
-        })?;
-        if !current.is_empty() {
-            // The current journal is authoritative. Leave the legacy file rather
-            // than deleting it: this is the downgrade-then-upgrade case, and its
-            // records may not all be in the new file.
-            eprintln!(
-                "{LOG_TAG} codex reset journal: {} also exists and was NOT adopted, because {} already holds records",
-                legacy.display(),
-                self.path.display()
-            );
-            return Ok(());
-        }
-
-        let carried = Self::new(legacy.to_path_buf()).load()?;
-        if carried.is_empty() {
-            // Nothing to carry. Remove the husk so the next reader is not sent
-            // to a second location for no reason.
-            let _ = std::fs::remove_file(legacy);
-            return Ok(());
-        }
-
-        self.save(&carried)?;
-        self.verify_adoption(legacy, &carried)?;
-        std::fs::remove_file(legacy).map_err(|error| {
-            JournalError::new(format!(
-                "adopted {} record(s) into {} but could not remove the legacy journal: {error}",
-                carried.len(),
-                self.path.display()
-            ))
-        })?;
-        eprintln!(
-            "{LOG_TAG} codex reset journal: adopted {} record(s) from {}",
-            carried.len(),
-            legacy.display()
-        );
-        Ok(())
-    }
-
-    /// Removing the source is safe only after every record survived readback.
-    fn verify_adoption(
-        &self,
-        legacy: &Path,
-        carried: &[RedemptionRecord],
-    ) -> Result<(), JournalError> {
-        let verified = self.load().and_then(|readback| {
-            if readback == carried {
-                Ok(())
-            } else {
-                Err(JournalError::new(
-                    "journal readback differs from the source records",
-                ))
-            }
-        });
-        verified.map_err(|error| {
-            let message = format!(
-                "adopting {} into {} refused: {error}; both journals are left in place",
-                legacy.display(),
-                self.path.display()
-            );
-            eprintln!("{LOG_TAG} codex reset journal: {message}");
-            JournalError::new(message)
-        })
-    }
-
     fn probe_atomic_write(&self) -> Result<(), JournalError> {
         let records = self.load()?;
         eprintln!(
@@ -1674,27 +1545,12 @@ fn prune_records(
     Ok(before - records.len())
 }
 
-/// The directory segment this journal lives under, and the one it used to.
-///
-/// The `ck-quota` name was retired when the binary became `ck-insula`. The
-/// journal did NOT move with it, deliberately: a renamed segment does not fail,
-/// it silently finds no file, creates an empty journal, and an empty journal is
-/// indistinguishable from a correctly migrated one — while every pending
-/// redemption it used to fence is unfenced and free to be spent a second time.
-/// The cost is money and there is no symptom.
-///
-/// So the move is a migration rather than an edit, and `adopt_from`
-/// is that migration: it verifies by CONTENTS, not by existence.
-const STATE_SEGMENT: &str = "cortexkit/insula";
-const LEGACY_STATE_SEGMENT: &str = "cortexkit/ck-quota";
-
 /// Where the redemption journal lives.
 ///
 /// This is where every redemption this host has ever reserved is recorded. The
-/// `CK_QUOTA_STATE_DIR` override keeps its retired name on purpose: it is an
-/// operator-facing knob that may be set in a live config, and renaming it would
-/// silently relocate the journal for anyone who set it — the exact failure this
-/// whole migration exists to avoid, arriving through the escape hatch.
+/// `CK_QUOTA_STATE_DIR` override keeps its retired name on purpose: it may be set
+/// in a live config, and under another name the journal would silently start
+/// empty somewhere else, with every pending redemption unfenced.
 fn journal_path_from(
     env: &impl cortexkit_paths::EnvSource,
     windows: bool,
@@ -1730,131 +1586,6 @@ fn state_dir_from(
     });
     base.map(|base| base.join("cortexkit"))
         .ok_or_else(|| JournalError::new("cannot resolve an absolute state directory"))
-}
-
-fn legacy_journal_paths(
-    env: &impl cortexkit_paths::EnvSource,
-    windows: bool,
-) -> Result<Vec<PathBuf>, JournalError> {
-    if env
-        .var_os("CK_QUOTA_STATE_DIR")
-        .is_some_and(|value| !value.is_empty())
-    {
-        return Ok(Vec::new());
-    }
-    let mut paths = Vec::new();
-    let xdg = env
-        .var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    if let Some(relative) = xdg.as_ref().filter(|path| path.is_relative()) {
-        // Ignoring a relative XDG_STATE_HOME moves its journal, so carry the
-        // old records before writing at the default location. When Insula's
-        // macOS workstation deployment adopted cortexkit-paths, its supervised
-        // daemon environment was measured with XDG_STATE_HOME unset; the shared
-        // default therefore kept that live HOME/.local/state/cortexkit/insula journal.
-        eprintln!(
-            "{LOG_TAG} codex reset journal: ignoring relative XDG_STATE_HOME={}",
-            relative.display()
-        );
-        let cwd = env.current_dir().map_err(|error| {
-            JournalError::new(format!("resolving old relative journal: {error}"))
-        })?;
-        let old_base = cwd.join(relative);
-        paths.push(old_base.join(STATE_SEGMENT).join("redemptions.json"));
-        paths.push(old_base.join(LEGACY_STATE_SEGMENT).join("redemptions.json"));
-    }
-    if windows {
-        let old_home = old_windows_home_from(env);
-        let mut old_path = old_home.as_ref().map(|home| {
-            home.join(".local/state")
-                .join(STATE_SEGMENT)
-                .join("redemptions.json")
-        });
-        if let Some(path) = old_path.as_mut().filter(|path| path.is_relative()) {
-            *path = env
-                .current_dir()
-                .map_err(|error| {
-                    JournalError::new(format!("resolving old Windows journal: {error}"))
-                })?
-                .join(&*path);
-        }
-        let profile = cortexkit_paths::env_absolute_path(env, "USERPROFILE")
-            .ok()
-            .flatten();
-        let profile_path = profile.as_ref().map(|home| {
-            home.join(".local/state")
-                .join(STATE_SEGMENT)
-                .join("redemptions.json")
-        });
-        if let (Some(old), Some(profile)) = (&old_path, &profile_path) {
-            refuse_competing_legacy_journals(old, profile)?;
-        }
-        if let Some(old) = old_path {
-            paths.push(old.clone());
-            paths.push(
-                old.parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("ck-quota/redemptions.json"),
-            );
-        }
-        if let Some(profile) = profile {
-            let old_base = profile.join(".local").join("state");
-            paths.push(old_base.join(STATE_SEGMENT).join("redemptions.json"));
-            paths.push(old_base.join(LEGACY_STATE_SEGMENT).join("redemptions.json"));
-        }
-    }
-    paths.push(
-        state_dir_from(env, windows)?
-            .join("ck-quota")
-            .join("redemptions.json"),
-    );
-    Ok(paths)
-}
-
-/// The pre-shared home ladder, retained verbatim only to locate Windows journals
-/// written before native USERPROFILE took precedence over shell-specific HOME.
-fn old_windows_home_from(env: &impl cortexkit_paths::EnvSource) -> Option<PathBuf> {
-    let lookup = |key| env.var_os(key).filter(|value| !value.is_empty());
-    if let Some(home) = lookup("HOME") {
-        return Some(PathBuf::from(home));
-    }
-    if let Some(profile) = lookup("USERPROFILE") {
-        return Some(PathBuf::from(profile));
-    }
-    match (lookup("HOMEDRIVE"), lookup("HOMEPATH")) {
-        (Some(mut drive), Some(path)) => {
-            drive.push(path);
-            Some(PathBuf::from(drive))
-        }
-        _ => None,
-    }
-}
-
-fn refuse_competing_legacy_journals(old: &Path, profile: &Path) -> Result<(), JournalError> {
-    let checked = (|| -> std::io::Result<bool> {
-        if old == profile || !old.try_exists()? || !profile.try_exists()? {
-            return Ok(false);
-        }
-        Ok(fs::canonicalize(old)? != fs::canonicalize(profile)?)
-    })();
-    let reason = match checked {
-        Ok(false) => return Ok(()),
-        Ok(true) => {
-            "both old Windows locations hold journals; neither can be chosen as authoritative"
-                .to_string()
-        }
-        Err(error) => format!("old Windows journal locations could not be checked: {error}"),
-    };
-    let message = format!(
-        "{reason}: {} and {}; adoption refused and both files left in place",
-        old.display(),
-        profile.display()
-    );
-    eprintln!("{LOG_TAG} codex reset journal: {message}");
-    Err(JournalError::new(message))
 }
 
 /// CAS identity used to report a provider rejection of a vault-served token.
@@ -3623,7 +3354,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn unix_journal_path_bytes_match_the_old_ladder_for_valid_xdg() {
+    fn a_valid_xdg_state_home_moves_the_unix_journal_byte_for_byte() {
         let scratch = scratch_dir("unix-paths");
         let home = scratch.path().join("home with spaces");
         let absolute = scratch.path().join("xdg-state");
@@ -3639,20 +3370,20 @@ mod tests {
             if let Some(xdg) = xdg {
                 env.values.push(("XDG_STATE_HOME", xdg));
             }
-            let old_base = cortexkit_paths::EnvSource::var_os(&env, "XDG_STATE_HOME")
+            let base = cortexkit_paths::EnvSource::var_os(&env, "XDG_STATE_HOME")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/state"));
-            let old = old_base.join(STATE_SEGMENT).join("redemptions.json");
+            let expected = base.join("cortexkit/insula").join("redemptions.json");
             assert_eq!(
                 journal_path_from(&env, false).unwrap().as_os_str(),
-                old.as_os_str()
+                expected.as_os_str()
             );
         }
     }
 
     #[test]
-    fn journal_override_is_verbatim_and_never_adopts_default_records() {
+    fn journal_override_is_verbatim_and_never_reads_the_default_records() {
         let scratch = scratch_dir("override");
         let home = scratch.path().join("home");
         let old = home.join(".local/state/cortexkit/insula/redemptions.json");
@@ -3678,9 +3409,8 @@ mod tests {
             );
             assert!(
                 journal.load().unwrap().is_empty(),
-                "an override must never adopt default records"
+                "an override must never read the default records"
             );
-            assert!(legacy_journal_paths(&env, windows).unwrap().is_empty());
         }
         assert_eq!(
             RedemptionJournal::new(old).load().unwrap()[0].redeem_request_id,
@@ -3697,7 +3427,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_xdg_adopts_pending_records_before_using_the_shared_default() {
+    fn a_relative_xdg_state_home_is_ignored_and_a_journal_under_it_left_alone() {
         let scratch = scratch_dir("relative-xdg");
         let home = scratch.path().join("home");
         let env = JournalEnv {
@@ -3710,8 +3440,8 @@ mod tests {
         let old = scratch
             .path()
             .join("relative-state/cortexkit/insula/redemptions.json");
-        let carried = vec![pending_record("account", "same-pending-id")];
-        RedemptionJournal::new(old.clone()).save(&carried).unwrap();
+        let left = vec![pending_record("account", "old-id")];
+        RedemptionJournal::new(old.clone()).save(&left).unwrap();
         let journal = RedemptionJournal::from_env_source(&env, false).unwrap();
         assert_eq!(
             journal.path(),
@@ -3725,12 +3455,12 @@ mod tests {
                 .unwrap()
                 .join("insula/redemptions.json")
         );
-        assert_eq!(journal.load().unwrap(), carried);
-        assert!(!old.exists());
+        assert!(journal.load().unwrap().is_empty());
+        assert_eq!(RedemptionJournal::new(old).load().unwrap(), left);
     }
 
     #[test]
-    fn windows_journal_ladder_migrates_the_old_profile_journal_by_content() {
+    fn windows_journal_ladder_leaves_a_journal_in_the_profile_alone() {
         let scratch = scratch_dir("windows-paths");
         let profile = scratch.path().join("profile");
         let local = scratch.path().join("local-app-data");
@@ -3742,15 +3472,15 @@ mod tests {
             cwd: scratch.path().to_path_buf(),
         };
         let old = profile.join(".local/state/cortexkit/insula/redemptions.json");
-        let carried = vec![pending_record("account", "windows-pending-id")];
-        RedemptionJournal::new(old.clone()).save(&carried).unwrap();
+        let left = vec![pending_record("account", "old-id")];
+        RedemptionJournal::new(old.clone()).save(&left).unwrap();
         let journal = RedemptionJournal::from_env_source(&env, true).unwrap();
         assert_eq!(
             journal.path(),
             local.join("cortexkit/insula/redemptions.json")
         );
-        assert_eq!(journal.load().unwrap(), carried);
-        assert!(!old.exists());
+        assert!(journal.load().unwrap().is_empty());
+        assert_eq!(RedemptionJournal::new(old).load().unwrap(), left);
         env.values.retain(|(key, _)| *key != "LOCALAPPDATA");
         assert_eq!(
             journal_path_from(&env, true).unwrap(),
@@ -3763,105 +3493,6 @@ mod tests {
             journal_path_from(&env, true).unwrap(),
             xdg.join("cortexkit/insula/redemptions.json")
         );
-    }
-
-    #[test]
-    fn windows_journal_migration_preserves_a_divergent_shell_home() {
-        let scratch = scratch_dir("windows-shell-home");
-        let home = scratch.path().join("shell-home");
-        let profile = scratch.path().join("native-profile");
-        let local = scratch.path().join("local-data");
-        let env = JournalEnv {
-            values: vec![
-                ("HOME", home.clone().into_os_string()),
-                ("USERPROFILE", profile.into_os_string()),
-                ("LOCALAPPDATA", local.clone().into_os_string()),
-            ],
-            cwd: scratch.path().to_path_buf(),
-        };
-        assert_eq!(old_windows_home_from(&env), Some(home.clone()));
-        let old = home.join(".local/state/cortexkit/insula/redemptions.json");
-        let carried = vec![pending_record("account", "shell-home-pending-id")];
-        RedemptionJournal::new(old.clone()).save(&carried).unwrap();
-        let journal = RedemptionJournal::from_env_source(&env, true).unwrap();
-        assert_eq!(
-            journal.path(),
-            local.join("cortexkit/insula/redemptions.json")
-        );
-        assert_eq!(journal.load().unwrap(), carried);
-        assert!(!old.exists());
-        let drive_env = JournalEnv {
-            values: vec![
-                ("HOMEDRIVE", "C:".into()),
-                ("HOMEPATH", r"\Users\someone".into()),
-            ],
-            cwd: scratch.path().to_path_buf(),
-        };
-        assert_eq!(
-            old_windows_home_from(&drive_env),
-            Some(PathBuf::from(r"C:\Users\someone"))
-        );
-    }
-
-    #[test]
-    fn windows_two_distinct_old_journals_refuse_adoption_and_keep_every_file() {
-        let scratch = scratch_dir("windows-competing-journals");
-        let home = scratch.path().join("shell-home");
-        let profile = scratch.path().join("native-profile");
-        let local = scratch.path().join("local-data");
-        let mut env = JournalEnv {
-            values: vec![
-                ("HOME", home.clone().into_os_string()),
-                ("USERPROFILE", profile.clone().into_os_string()),
-                ("LOCALAPPDATA", local.clone().into_os_string()),
-            ],
-            cwd: scratch.path().to_path_buf(),
-        };
-        // Built exactly as the resolver builds them: the refusal names both paths,
-        // and on Windows a single ".local/state/..." literal keeps its forward
-        // slashes while separate joins insert backslashes, so the two spellings
-        // of one file would compare unequal as strings.
-        let old_path = |base: &Path| {
-            base.join(".local/state")
-                .join(STATE_SEGMENT)
-                .join("redemptions.json")
-        };
-        let home_old = old_path(&home);
-        let profile_old = old_path(&profile);
-        let shell_records = vec![pending_record("shell", "shell-pending-id")];
-        let profile_records = vec![pending_record("native", "native-pending-id")];
-        RedemptionJournal::new(home_old.clone())
-            .save(&shell_records)
-            .unwrap();
-        RedemptionJournal::new(profile_old.clone())
-            .save(&profile_records)
-            .unwrap();
-        let error = match RedemptionJournal::from_env_source(&env, true) {
-            Ok(_) => panic!("two old journals must not choose an authoritative source"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains(&home_old.display().to_string()));
-        assert!(error
-            .to_string()
-            .contains(&profile_old.display().to_string()));
-        assert!(!local.join("cortexkit/insula/redemptions.json").exists());
-        assert_eq!(
-            RedemptionJournal::new(home_old).load().unwrap(),
-            shell_records
-        );
-        assert_eq!(
-            RedemptionJournal::new(profile_old).load().unwrap(),
-            profile_records
-        );
-        env.values.push((
-            "CK_QUOTA_STATE_DIR",
-            scratch.path().join("override").into_os_string(),
-        ));
-        assert!(RedemptionJournal::from_env_source(&env, true)
-            .unwrap()
-            .load()
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -4269,154 +3900,6 @@ mod tests {
         );
     }
 
-    /// Only the environment-resolving constructor may migrate.
-    ///
-    /// THE BUG THIS PINS WAS SHIPPED AND OBSERVED. The migration was briefly run
-    /// from `probe_atomic_write`, which every coordinator performs -- including
-    /// the ones tests build over temporary directories. The legacy path resolves
-    /// from the process environment regardless of where the journal itself
-    /// lives, and adoption is defined as "current empty, legacy populated", so a
-    /// plain `cargo test` adopted this developer's real redemption records into
-    /// a scratch file and deleted the original. The records happened to be
-    /// resolved and past retention; on a host with a pending one it would have
-    /// destroyed a live fence against spending real money twice.
-    ///
-    /// ASSERTED OVER THE SOURCE, deliberately, and the first attempt at this
-    /// test is why. Driving it through the real constructor cannot work: the
-    /// buggy path reads the ENVIRONMENT's legacy location, so a test that seeds
-    /// a legacy-shaped file in a scratch directory proves nothing -- reinstating
-    /// the bug left it green. Making it observable would mean setting
-    /// XDG_STATE_HOME, which is process-global and races every other test here.
-    /// What is actually decidable is the property itself: the universal probe
-    /// must not consult the environment's previous answer.
-    #[test]
-    fn only_the_env_constructor_reaches_the_legacy_path() {
-        // Production only, through the shared boundary rule: this test's own
-        // strings name both functions and must not be read as their bodies.
-        let source = crate::tests::production_body(include_str!("codex_resets.rs"));
-        // One function's body: from its signature to the closing brace at the
-        // signature's own indentation, which rustfmt guarantees. Cutting at the
-        // next `fn` instead would read past a body that ends in a nested item
-        // or a closure, and stop early at a nested `fn`.
-        let body_of = |signature: &str| -> String {
-            let start = source
-                .find(signature)
-                .unwrap_or_else(|| panic!("{signature} must exist"));
-            let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
-            let line = &source[line_start..];
-            let indent = &line[..line.len() - line.trim_start().len()];
-            let close = format!("\n{indent}}}\n");
-            let end = source[start..]
-                .find(&close)
-                .map_or(source.len(), |at| start + at);
-            source[start..end].to_string()
-        };
-        let body = body_of("fn probe_atomic_write(");
-        assert!(
-            body.contains("fn probe_atomic_write(") && body.lines().count() > 3,
-            "the probe's body was not found: {body}"
-        );
-        assert!(
-            !body.contains("legacy_redemption_journal_path") && !body.contains("adopt_from"),
-            "probe_atomic_write runs for EVERY journal including temporary ones, \
-             so reaching the environment's legacy path from here lets a test \
-             consume real redemption records"
-        );
-        // Not vacuous: the migration must still exist somewhere, and that
-        // somewhere must be the constructor that asked the environment in the
-        // first place.
-        let from_env_body = body_of("fn from_env_source(");
-        assert!(
-            from_env_body.contains("adopt_from"),
-            "the migration has to live in from_env; if it lives nowhere, a \
-             journal at the old location is silently abandoned"
-        );
-    }
-
-    /// A journal at the pre-rename location is carried across, then removed.
-    ///
-    /// The rename from `ck-quota` to `insula` could not be a path edit: a
-    /// renamed segment finds no file, creates an empty journal, and an empty
-    /// journal is indistinguishable from a migrated one -- while every pending
-    /// redemption it fenced is free to be spent again. Money, no symptom.
-    /// An unreadable journal at the CURRENT path refuses adoption rather than
-    /// being overwritten.
-    ///
-    /// This was `self.load().unwrap_or_default()`, so a corrupt file at the new
-    /// path decoded to an empty record set, fell through the "already holds
-    /// records" guard, and was OVERWRITTEN by the legacy contents. The records
-    /// destroyed that way are the double-spend fence for irreversible credit
-    /// redemptions: a pending record is what stops a reused request id being
-    /// spent a second time.
-    ///
-    /// A FAILED READING IS NOT EVIDENCE THAT THERE IS NOTHING TO LOSE. The
-    /// corrupt file is left exactly where it is, so an operator can look at it.
-    #[test]
-    fn an_unreadable_current_journal_refuses_adoption_rather_than_being_overwritten() {
-        let scratch = scratch_dir("adopt-unreadable");
-        let dir = scratch.path();
-        let legacy_dir = dir.join("cortexkit/ck-quota");
-        let current_dir = dir.join("cortexkit/insula");
-        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
-        std::fs::create_dir_all(&current_dir).expect("current dir");
-
-        let legacy = legacy_dir.join("redemptions.json");
-        RedemptionJournal::new(legacy.clone())
-            .save(&[pending_record("acct-legacy", "req-legacy")])
-            .expect("seed the legacy journal");
-
-        // Not valid JSON, which is what a torn write or a truncated file looks
-        // like -- the realistic corruption, rather than a permission error that
-        // would need a mode change the test harness may not survive.
-        let current_path = current_dir.join("redemptions.json");
-        std::fs::write(&current_path, b"{ this is not json").expect("seed a corrupt journal");
-
-        let journal = RedemptionJournal::new(current_path.clone());
-        let error = journal
-            .adopt_from(&legacy)
-            .expect_err("an unreadable current journal must refuse adoption");
-        assert!(
-            error.to_string().contains("adoption was refused"),
-            "the refusal must say why it refused, got {error}"
-        );
-
-        assert_eq!(
-            std::fs::read(&current_path).expect("the corrupt file must still be there"),
-            b"{ this is not json",
-            "the unreadable journal must be left untouched for an operator to inspect"
-        );
-        assert!(
-            legacy.exists(),
-            "the legacy journal must survive a refused adoption, or its records are \
-             lost with nothing holding them"
-        );
-    }
-
-    #[test]
-    fn adoption_readback_rejects_same_count_different_records() {
-        let scratch = scratch_dir("adopt-substitution");
-        let legacy = scratch.path().join("old.json");
-        let journal = RedemptionJournal::new(scratch.path().join("current.json"));
-        let carried = vec![pending_record("source-account", "source-id")];
-        RedemptionJournal::new(legacy.clone())
-            .save(&carried)
-            .unwrap();
-        let mut substituted = carried.clone();
-        substituted[0].redeem_request_id = "different-pending-id".to_string();
-        journal.save(&substituted).unwrap();
-        let error = journal
-            .verify_adoption(&legacy, &carried)
-            .expect_err("same-count substituted records must refuse adoption");
-        assert!(error.to_string().contains("readback differs"));
-        assert_eq!(journal.load().unwrap(), substituted);
-        assert_eq!(
-            RedemptionJournal::new(legacy.clone()).load().unwrap(),
-            carried
-        );
-        journal.save(&carried).unwrap();
-        journal.verify_adoption(&legacy, &carried).unwrap();
-    }
-
     #[cfg(unix)]
     #[test]
     fn journal_save_atomically_replaces_the_open_destination() {
@@ -4475,73 +3958,6 @@ mod tests {
         journal.save(&replacement).unwrap();
         assert_eq!(journal.load().unwrap(), replacement);
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn a_journal_at_the_old_location_is_adopted_and_the_old_file_removed() {
-        let scratch = scratch_dir("adopt");
-        let dir = scratch.path();
-        let legacy_dir = dir.join("cortexkit/ck-quota");
-        let current_dir = dir.join("cortexkit/insula");
-        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
-        std::fs::create_dir_all(&current_dir).expect("current dir");
-
-        let legacy = legacy_dir.join("redemptions.json");
-        let carried = vec![pending_record("acct-1", "req-1")];
-        RedemptionJournal::new(legacy.clone())
-            .save(&carried)
-            .expect("seed the legacy journal");
-
-        let journal = RedemptionJournal::new(current_dir.join("redemptions.json"));
-        journal.adopt_from(&legacy).expect("adoption succeeds");
-
-        let adopted = journal.load().expect("read the adopted journal");
-        assert_eq!(adopted.len(), 1, "the pending record must survive the move");
-        assert_eq!(adopted[0].redeem_request_id, "req-1");
-        assert!(
-            !legacy.exists(),
-            "the legacy journal must be removed once its contents are verified, \
-             or the next reader cannot tell which location is authoritative"
-        );
-    }
-
-    /// A populated current journal is never overwritten by a legacy one.
-    ///
-    /// This is the downgrade-then-upgrade case: an older binary wrote to the old
-    /// path after the migration. Adopting there would DISCARD the newer records,
-    /// which is the same double-spend hazard pointing the other way.
-    #[test]
-    fn a_populated_journal_is_not_overwritten_by_the_legacy_one() {
-        let scratch = scratch_dir("no-overwrite");
-        let dir = scratch.path();
-        let legacy_dir = dir.join("cortexkit/ck-quota");
-        let current_dir = dir.join("cortexkit/insula");
-        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
-        std::fs::create_dir_all(&current_dir).expect("current dir");
-
-        let legacy = legacy_dir.join("redemptions.json");
-        RedemptionJournal::new(legacy.clone())
-            .save(&[pending_record("acct-old", "req-old")])
-            .expect("seed the legacy journal");
-
-        let journal = RedemptionJournal::new(current_dir.join("redemptions.json"));
-        journal
-            .save(&[pending_record("acct-new", "req-new")])
-            .expect("seed the current journal");
-
-        journal.adopt_from(&legacy).expect("adoption is a no-op");
-
-        let kept = journal.load().expect("read the current journal");
-        assert_eq!(kept.len(), 1);
-        assert_eq!(
-            kept[0].redeem_request_id, "req-new",
-            "the current journal must win; adopting would discard newer records"
-        );
-        assert!(
-            legacy.exists(),
-            "the legacy file must be LEFT for inspection rather than deleted, \
-             because its records were not carried anywhere"
-        );
     }
 
     #[test]
