@@ -993,6 +993,28 @@ async fn a_repeat_right_after_a_start_gets_its_answer_or_is_kept() {
     assert_eq!(seats.journal.records().unwrap(), before);
 }
 
+/// The workspace was split when the request was sent, and is one row now. Its
+/// account is still here, so the answer must let the caller send the request again.
+#[tokio::test]
+async fn a_repeat_is_kept_when_its_workspace_is_one_row_again() {
+    let seats = real_seats(&[(ORIGINAL, Some(FIRST)), (OTHER_SEAT, None)]).await;
+    let first = seat_key(WORKSPACE, Some(FIRST));
+    let id = "phone-request-0001";
+    seats
+        .journal
+        .reserve_manual(&first, id, reset_now())
+        .unwrap();
+    let kept = seats
+        .registry
+        .use_saved_reset("codex", WORKSPACE, None, id, None)
+        .await;
+    assert!(
+        matches!(kept, Err(SavedResetError::ProviderUnavailable(_))),
+        "{kept:?}"
+    );
+    assert_eq!(seats.transport.posts.load(Ordering::SeqCst), 0);
+}
+
 /// A sign-in that fails still belongs to its account, and one that nobody could
 /// read yet may belong to any.
 #[tokio::test]

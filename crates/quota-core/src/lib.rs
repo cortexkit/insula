@@ -1309,7 +1309,18 @@ impl Registry {
         let seat_person = if provider == codex::PROVIDER_NAME {
             match self.codex_workspace_people(account) {
                 vault_handles::CodexWorkspacePeople::NotKnown if person.is_some() => {
-                    return Err(self.missing_account(provider));
+                    // The caller named nobody, so the person is the journal's: the
+                    // workspace was split when this request was first sent. Its
+                    // account is still here, and it may have been carried out.
+                    let account_is_here =
+                        person_id.is_none() && self.holds_account(provider, account);
+                    return Err(if account_is_here {
+                        SavedResetError::ProviderUnavailable(
+                            "the request was for one person of the workspace".into(),
+                        )
+                    } else {
+                        self.missing_account(provider)
+                    });
                 }
                 vault_handles::CodexWorkspacePeople::NotKnown => None,
                 vault_handles::CodexWorkspacePeople::Known(people) => match person {
