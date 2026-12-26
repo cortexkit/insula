@@ -733,8 +733,11 @@ and publishes a sidebar snapshot. A quota group is served only while its
 observation `checkedAt` is at most 3600 s old (`CACHED_QUOTA_MAX_AGE`), also when
 no later poll succeeds: the entry then keeps its account and `fetchedAt`, without
 `usage`, as `local_source_unavailable`. An undated group means no reading yet.
-Groups age independently, and `fetchedAt` carries the oldest served group's `checkedAt`, never the file's publication
-time or the time this module read it. A sidebar read error is transient, not
+Groups age independently, and `fetchedAt` carries the oldest served group's
+`checkedAt`, never the file's publication time or the time this module read it. So
+when the oldest served group reaches the limit, the whole entry is without `usage`
+until the next successful poll, normally within a minute; that one serves the groups
+that are still recent enough. A sidebar read error is transient, not
 evidence that there are no plugin accounts. The sidebar must resolve to a
 regular file at most 4 MiB; a symlink to such a file is supported.
 Sidebar versions other than v2 (including v1) need a plugin update.
