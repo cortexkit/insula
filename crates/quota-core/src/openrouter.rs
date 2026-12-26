@@ -23,9 +23,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio::time::Instant;
 
 use crate::credential_source::CredentialSource;
-use crate::http::JsonRequest;
+use crate::http::{optional_within_fetch, JsonRequest};
 use crate::model::{Amount, Pool, PoolBasis, PoolFunding, Usage};
 use crate::money::parse_amount;
 use crate::provider::{
@@ -264,6 +265,7 @@ impl OpenRouterProvider {
         handle_id: &str,
         version: CredentialVersion,
         key: &str,
+        started: Instant,
     ) -> Option<String> {
         if let Some(cached) = self
             .accounts
@@ -275,11 +277,12 @@ impl OpenRouterProvider {
             return cached.account.clone();
         }
 
-        let lookup = JsonRequest::get(&self.key_url)
-            .bearer(key)
-            .send(&self.http)
-            .await
-            .and_then(|body| account_from_key_response(&body));
+        let lookup = optional_within_fetch(
+            started,
+            JsonRequest::get(&self.key_url).bearer(key).send(&self.http),
+        )
+        .await?
+        .and_then(|body| account_from_key_response(&body));
         match lookup {
             Ok(account) => {
                 self.accounts
@@ -333,7 +336,12 @@ impl OpenRouterProvider {
     }
 
     /// Fetch the balance for the local key and label it with the key's account.
-    async fn fetch_local_key(&self, handle: &CredentialHandle, key: String) -> FetchAttempt {
+    async fn fetch_local_key(
+        &self,
+        handle: &CredentialHandle,
+        key: String,
+        started: Instant,
+    ) -> FetchAttempt {
         let pools = match self.fetch_with_key(&key).await {
             Ok(pools) => pools,
             Err(error) => return FetchAttempt::failure(None, None, error),
@@ -343,6 +351,7 @@ impl OpenRouterProvider {
                 handle.stable_id(),
                 CredentialVersion::Local(key.clone()),
                 &key,
+                started,
             )
             .await;
 
@@ -355,7 +364,7 @@ impl OpenRouterProvider {
         attempt
     }
 
-    async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
+    async fn fetch_vault(&self, handle: &CredentialHandle, started: Instant) -> FetchAttempt {
         let handle_id = handle.stable_id();
         let Some(credential_source) = self.credential_source.as_ref() else {
             return FetchAttempt::unverified_vault_failure(
@@ -395,7 +404,12 @@ impl OpenRouterProvider {
         match result {
             Ok(pools) => {
                 let account = self
-                    .resolve_account(handle_id, CredentialVersion::Vault(record_version), &key)
+                    .resolve_account(
+                        handle_id,
+                        CredentialVersion::Vault(record_version),
+                        &key,
+                        started,
+                    )
                     .await;
                 // No account resolved means no observation, which is what this
                 // lane published before it looked the account up.
@@ -446,14 +460,15 @@ impl UsageProvider for OpenRouterProvider {
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let started = Instant::now();
         if handle.is_vault() {
-            return self.fetch_vault(handle).await;
+            return self.fetch_vault(handle, started).await;
         }
         let key = match Self::api_key() {
             Ok(key) => key,
             Err(error) => return FetchAttempt::failure(None, None, error),
         };
-        self.fetch_local_key(handle, key).await
+        self.fetch_local_key(handle, key, started).await
     }
 }
 
@@ -829,7 +844,11 @@ mod tests {
         let provider = provider_at(&base, None);
 
         let attempt = provider
-            .fetch_local_key(&CredentialHandle::implicit(), "local-key".to_string())
+            .fetch_local_key(
+                &CredentialHandle::implicit(),
+                "local-key".to_string(),
+                Instant::now(),
+            )
             .await;
 
         assert_eq!(observed_account(&attempt), Some("user_creator"));
@@ -845,7 +864,11 @@ mod tests {
         let provider = provider_at(&base, None);
 
         let attempt = provider
-            .fetch_local_key(&CredentialHandle::implicit(), "local-key".to_string())
+            .fetch_local_key(
+                &CredentialHandle::implicit(),
+                "local-key".to_string(),
+                Instant::now(),
+            )
             .await;
 
         assert_eq!(observed_account(&attempt), Some("org_billing"));
@@ -859,7 +882,11 @@ mod tests {
         let provider = provider_at(&base, None);
 
         let attempt = provider
-            .fetch_local_key(&CredentialHandle::implicit(), "local-key".to_string())
+            .fetch_local_key(
+                &CredentialHandle::implicit(),
+                "local-key".to_string(),
+                Instant::now(),
+            )
             .await;
 
         assert!(attempt.observed.is_none());
@@ -874,7 +901,11 @@ mod tests {
         let provider = provider_at(&base, None);
 
         let attempt = provider
-            .fetch_local_key(&CredentialHandle::implicit(), "local-key".to_string())
+            .fetch_local_key(
+                &CredentialHandle::implicit(),
+                "local-key".to_string(),
+                Instant::now(),
+            )
             .await;
 
         assert_eq!(
@@ -886,6 +917,52 @@ mod tests {
         assert!(attempt.observed.is_none());
         let pools = attempt.pools.as_ref().expect("the balance still publishes");
         assert_eq!(pools[0].remaining.as_ref().unwrap().minor, 549);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_owner_lookup_leaves_time_to_publish_the_balance() {
+        use std::{net::Ipv4Addr, pin::pin, time::Duration};
+
+        let body = br#"{"data":{"total_credits":25,"total_usage":19.506207297}}"#.to_vec();
+        let (base, credit_request) = crate::loopback::serve_once(200, body).await;
+        let owner_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut provider = provider_at(&base, None);
+        provider.key_url = format!("http://{}/key", owner_listener.local_addr().unwrap());
+
+        // Let loopback I/O run before advancing the clock against the stalled lookup.
+        let hold_clock = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let started = Instant::now() - Duration::from_secs(32);
+        let handle = CredentialHandle::implicit();
+        let mut fetch = pin!(tokio::time::timeout_at(
+            started + crate::refresh::FETCH_DEADLINE,
+            provider.fetch_local_key(&handle, "fixture-key".to_string(), started),
+        ));
+        let accepted = tokio::select! {
+            accepted = owner_listener.accept() => Some(accepted.unwrap()),
+            _ = &mut fetch => None,
+        };
+        hold_clock.abort();
+        let (socket, _) = accepted.expect("the owner lookup must start");
+        let attempt = fetch
+            .await
+            .expect("a stalled owner lookup must not consume the fetch deadline");
+        drop(socket);
+        assert!(credit_request
+            .await
+            .unwrap()
+            .starts_with("GET /api/v1/credits "));
+        assert!(attempt.usage.is_ok());
+        assert!(attempt.observed.is_none());
+        assert_eq!(
+            attempt.pools.unwrap()[0].remaining.as_ref().unwrap().minor,
+            549
+        );
     }
 
     /// The owner of a key does not change, so two fetches with one credential
@@ -900,14 +977,14 @@ mod tests {
         let local = CredentialHandle::implicit();
         for _ in 0..2 {
             let attempt = provider
-                .fetch_local_key(&local, "local-key".to_string())
+                .fetch_local_key(&local, "local-key".to_string(), Instant::now())
                 .await;
             assert_eq!(observed_account(&attempt), Some("user_creator"));
         }
         assert_eq!(key_requests.load(Ordering::SeqCst), 1);
 
         provider
-            .fetch_local_key(&local, "a-replaced-key".to_string())
+            .fetch_local_key(&local, "a-replaced-key".to_string(), Instant::now())
             .await;
         assert_eq!(
             key_requests.load(Ordering::SeqCst),
