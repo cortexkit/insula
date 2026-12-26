@@ -159,7 +159,7 @@ impl Registry {
         }
         let incoming = DateTime::<Utc>::from_timestamp_millis(observation.observed_at_ms)
             .ok_or("invalid_observation")?;
-        if incoming > Utc::now() + chrono::Duration::seconds(60) {
+        if refresh::is_ahead_of_the_clock(incoming) {
             return Err("future_reading");
         }
         let now = scheduler_now();

@@ -469,15 +469,26 @@ impl ProviderSlot {
     }
 }
 
+/// Whether a reading's time is so far ahead of this computer's clock that one of
+/// the two must be wrong.
+pub(crate) fn is_ahead_of_the_clock(value_time: DateTime<Utc>) -> bool {
+    value_time > Utc::now() + chrono::Duration::seconds(60)
+}
+
 /// Both polled and forwarded readings use this intra-slot value-time fence.
 /// Polls may repeat a source timestamp; forwarded calls must be strictly newer.
+///
+/// After the clock was set back, a held time lies in the future. It orders
+/// nothing, and heeding it would refuse every reading until the clock is there.
 pub(crate) fn value_time_supersedes(
     incoming: Option<DateTime<Utc>>,
     held: Option<DateTime<Utc>>,
     strict: bool,
 ) -> bool {
     match (incoming, held) {
-        (Some(incoming), Some(held)) => incoming > held || (!strict && incoming == held),
+        (Some(incoming), Some(held)) => {
+            incoming > held || (!strict && incoming == held) || is_ahead_of_the_clock(held)
+        }
         _ => true,
     }
 }
@@ -1469,6 +1480,34 @@ mod tests {
             SlotStatus::Fresh,
             "the control: a lane taking newer readings is not stale-serving"
         );
+    }
+
+    /// The clock was ahead when the held reading was dated, and was corrected. The
+    /// next reading replaces it. A held time just ahead of the clock still counts.
+    #[test]
+    fn a_reading_dated_before_the_clock_was_set_back_is_replaced() {
+        let now = Instant::now();
+        let read = |percent: f64, at| {
+            let usage = serde_json::json!({"primary": {"usedPercent": percent}});
+            let usage = serde_json::from_value(usage).unwrap();
+            let observed = Some(AccountObservation::new(Some("A".into()), Some(1)));
+            FetchAttempt::success(observed, "vault", usage).with_value_observed_at(at)
+        };
+        for (ahead_secs, shown, status) in [
+            (7_200, 60.0, SlotStatus::Fresh),
+            (30, 40.0, SlotStatus::StaleTransient),
+        ] {
+            let ahead = Utc::now() + chrono::Duration::seconds(ahead_secs);
+            let cold = ProviderSlot::due_now(now, Incarnation::from_counter(1));
+            let held = next_slot_after_attempt(&cold, "codex", read(40.0, ahead), now, now);
+            let next = next_slot_after_attempt(&held, "codex", read(60.0, Utc::now()), now, now);
+            let usage = next.entry.unwrap().usage.unwrap();
+            assert_eq!(usage.primary.unwrap().used_percent, shown, "{ahead_secs}");
+            assert_eq!(next.status, status, "{ahead_secs}");
+        }
+        // A model reply's reading is taken for the same reason.
+        let ahead = Utc::now() + chrono::Duration::hours(2);
+        assert!(value_time_supersedes(Some(Utc::now()), Some(ahead), true));
     }
 
     /// The discard path names its reason, because no error will.

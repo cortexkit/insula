@@ -653,7 +653,9 @@ fetched again and gets a new `fetchedAt`: a genuine new observation, with
 `stale` unset. On a cache-backed lane a restart can also step `fetchedAt`
 **backwards**: within one process, a fetched reading older than the one already
 served is discarded and the entry is disclosed `stale`, but a new process has
-nothing to compare against. A consumer differencing a value series must treat a
+nothing to compare against. The same step back happens once after this computer's
+clock was set back: a served reading dated more than 60 seconds ahead of the clock
+is replaced by the next one. A consumer differencing a value series must treat a
 pair whose later `fetchedAt` is earlier than the former as not comparable,
 which is what this module's own drop detector does. The `usage.drops` `epoch`
 changing is the signal that a restart happened.
