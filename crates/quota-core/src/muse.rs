@@ -548,10 +548,11 @@ impl MuseProvider {
                         let Some((idle, allowance)) = idle else {
                             // Nothing to build from, so publish no weekly figure
                             // that nobody sent. Figures shown so far are from
-                            // before a pause or from another team. Kept as stale,
-                            // a full 5-hour window would stay, although this
-                            // answer says that it's idle, and work that avoids a
-                            // full account would never end that.
+                            // before a pause or from another team, so they go.
+                            // Kept as stale, a 5-hour window that was full would
+                            // stay full although this answer says that it's idle.
+                            // A router would then send no work here, and only new
+                            // work makes Meta state the usage again.
                             let error = FetchError::Upstream(
                                 "Muse Code omitted usage, which Meta does while the 5-hour \
                                  window is idle, and neither a remembered reading nor a verified \

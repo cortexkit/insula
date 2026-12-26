@@ -1894,8 +1894,8 @@ impl Registry {
             if slept {
                 // A connection to the vault can die in a sleep without a sign. One
                 // question finds that out and replaces it. Otherwise the first eight
-                // accounts would do so together, and all go unread. What the answer
-                // says comes from the watch below.
+                // accounts would wait on it together, and none of them could be
+                // read. The answer isn't needed: the watch below reads the list.
                 let _ = source.list_scoped().await;
             }
             match source.refresh_scoped().await {

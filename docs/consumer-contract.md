@@ -1473,10 +1473,11 @@ in exactly two cases:
   the account is at its wall, because an expired credit is lost either way.
 
 A request whose answer never came is sent again under its own id. While its credit
-is still listed, or if the request named none, that happens only when one of these
-two cases holds now, and at least ten minutes after every other request: if the
-first one never arrived, the repeat is what uses the credit. Once the credit is gone
-from the list, the repeat is harmless and needs neither.
+is still listed, or if the request named none, that happens only when a new use would
+be allowed now (the account is at its wall, or the credit is about to expire) and at
+least ten minutes after every other request: if the first one never arrived, the
+repeat is what uses the credit. Once the credit is gone from the list, the repeat is
+harmless and needs neither.
 
 With [`codex.redeem_on_account_wall_min_reset_secs`](installing.md#configuration)
 above zero, the wall trigger can also apply despite a sibling with room or an
