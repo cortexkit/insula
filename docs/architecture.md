@@ -143,12 +143,20 @@ Claude, `BASE_INTERVAL` (60 s) otherwise. While call readings for an account
 keep arriving, its next poll waits until one interval after the newest reading,
 and never past fifteen minutes after its last poll. This is recomputed at
 admission, so calls stopping restores the ordinary cadence within one interval,
-and cold accounts remain due. A failed slot
+and cold accounts remain due. A used saved reset makes the account's slots due
+now, and call readings can't put that poll off. A failed slot
 waits out a backoff instead: `NON_TRANSIENT_BACKOFF` (300 s) for a failure
-retrying cannot fix, or an exponential backoff capped at
-`MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. A vault row that comes
-back at a higher `record_version`, or is reactivated, makes its slot due
-immediately; a row in `needs_reauth` is not fetched at all.
+retrying cannot fix (`BASE_INTERVAL` for a local sign-in that isn't there, except
+JetBrains, where the look reads large logs), or an exponential backoff capped at
+`MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. After a fetch that couldn't
+read the vault at all, the first retries come after 5, 10, 20, 40 and 60 s. A vault
+row that comes back at a higher `record_version`, or is reactivated, makes its slot
+due immediately; a row in `needs_reauth` is not fetched at all.
+
+These times count on a clock that can stand still while the computer sleeps. So
+each turn compares both clocks with the turn before. When the wall clock moved at
+least 60 s further, every slot without a failure becomes due once. Slots that wait
+after a failure and the 15-minute balances keep their times.
 
 A vault-backed slot in non-transient backoff polls credential status once per
 minute, even with an open watch and a reported 401. The vault may refresh a

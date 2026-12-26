@@ -174,7 +174,9 @@ impl InventoryWatch {
             receiver,
         });
         self.tracker.opened();
-        if connection.writer.send(frame).await.is_err() {
+        // A connection that was given up meanwhile may still have taken the frame,
+        // but nobody sends it, and nobody ends this stream.
+        if connection.writer.send(frame).await.is_err() || connection.given_up.is_cancelled() {
             client
                 .state
                 .invalidate_connection(connection.generation)

@@ -36,6 +36,7 @@ mod ended_sign_ins;
 mod percent_range;
 mod refused_deposits;
 mod replaced_records;
+mod waits;
 
 fn handle(id: &str) -> CredentialHandle {
     CredentialHandle::new(id)

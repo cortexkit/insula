@@ -413,12 +413,12 @@ impl SlotStore {
     /// Refresh every lane for the redeemed identity, not only the chosen handle:
     /// a duplicate lane must not keep serving its pre-reset credit count.
     ///
-    /// Clearing the call-observation stamp is what makes "now" stick. While
-    /// reply readings arrive, `poll_due_at` holds the poll (up to 15 minutes
-    /// after the last one), whatever `next_due_at` says. And those reply
-    /// readings can't show the reset themselves: a reading whose period starts
-    /// before the held reset time is refused as `early_new_period`. So without
-    /// this, a redeemed account kept its pre-reset reading for up to 15 minutes.
+    /// `reset_used_at` is what makes "now" stick. While reply readings arrive,
+    /// `poll_due_at` holds the poll (up to 15 minutes after the last one),
+    /// whatever `next_due_at` says. And those reply readings can't show the reset
+    /// themselves: a reading whose period starts before the held reset time is
+    /// refused as `early_new_period`. So without this, a redeemed account kept its
+    /// pre-reset reading for up to 15 minutes.
     ///
     /// A lane that an HTTP 429 told to wait keeps its wait.
     pub(crate) fn mark_account_due(&mut self, provider: &str, account_id: &str, now: Instant) {
@@ -431,6 +431,24 @@ impl SlotStore {
                     == Some(account_id)
             {
                 slot.next_due_at = slot.rate_limited_until.map_or(now, |until| until.max(now));
+                slot.reset_used_at = Some(now);
+            }
+        }
+    }
+
+    /// After the computer slept, poll each slot whose last fetch worked at once.
+    /// Deadlines count on a clock that stands still during a sleep, so the slot
+    /// would otherwise wait out a time that has long passed.
+    ///
+    /// A slot that waits after a failure keeps its wait, a 429's included: a
+    /// clock that was only set forward must not cut it short. The slow balance
+    /// polls keep theirs, too.
+    pub(crate) fn mark_healthy_due(&mut self, now: Instant) {
+        for (key, slot) in &mut self.slots {
+            if slot.last_failure_class.is_none() && !crate::refresh::is_billing_poll(&key.provider)
+            {
+                slot.next_due_at = slot.next_due_at.min(now);
+                // A reply from before the sleep doesn't put the poll off.
                 slot.last_call_observation_at = None;
             }
         }

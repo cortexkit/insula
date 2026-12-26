@@ -623,6 +623,8 @@ pub struct Registry {
     store: Mutex<SlotStore>,
     call_metrics: Mutex<call_observations::CallObservationMetrics>,
     last_admitted_provider: Mutex<Option<usize>>,
+    /// When the last turn started, on both clocks: they disagree after a sleep.
+    last_turn: Mutex<Option<moment::Moment>>,
     /// Credential ids suppressed by the last turn's vault snapshot. Their due
     /// times cannot wake the loop, but bounded discovery still checks for login.
     latched_vault_ids: Mutex<HashSet<String>>,
@@ -714,6 +716,7 @@ impl Registry {
             store: Mutex::new(SlotStore::new(scheduler_now())),
             call_metrics: Mutex::new(Default::default()),
             last_admitted_provider: Mutex::new(None),
+            last_turn: Mutex::new(None),
             latched_vault_ids: Mutex::new(HashSet::new()),
             dedup_winner: Mutex::new(std::collections::HashMap::new()),
             dedup_winners_seen: Mutex::new(std::collections::HashMap::new()),
@@ -1263,6 +1266,7 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .mark_account_due(provider, &id, scheduler_now());
+            self.saved_resets.want_turn();
         }
         result.result
     }
@@ -1815,7 +1819,14 @@ impl Registry {
         cancel: &CancellationToken,
         fetch_deadline: Duration,
     ) {
-        let turn_start = scheduler_now();
+        let turn = moment::Moment::now();
+        let turn_start = turn.steady;
+        let slept = self
+            .last_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(turn)
+            .is_some_and(|before| turn.unseen_since(before) >= refresh::SLEPT);
         let existing_vault: HashMap<String, Vec<CredentialHandle>> = {
             let store = self
                 .store
@@ -1933,6 +1944,9 @@ impl Registry {
                 store.insert_known(provider, handles, turn_start);
             }
             store.note_refused_deposits(refused_deposits);
+            if slept {
+                store.mark_healthy_due(turn_start);
+            }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {
                     store.mark_account_due(&provider.name, &account, turn_start);
@@ -2182,11 +2196,11 @@ impl Registry {
                 let started = moment::Moment::now();
                 let handle = unit.key.handle.clone();
                 // Broader blocking-I/O isolation is deferred until providers use the future credential store.
-                let mut task = tokio::spawn(credential_source::noting_served_version(
+                let mut task = tokio::spawn(credential_source::noting_vault_read(
                     unit.key.handle.clone(),
                     async move { provider.fetch_handle(&handle).await },
                 ));
-                let mut served_version = None;
+                let mut vault = credential_source::VaultRead::default();
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -2195,8 +2209,8 @@ impl Registry {
                         FetchOutcome::Cancelled
                     },
                     result = tokio::time::timeout(fetch_deadline, &mut task) => match result {
-                        Ok(Ok((attempt, version))) => {
-                            served_version = version;
+                        Ok(Ok((attempt, read))) => {
+                            vault = read;
                             FetchOutcome::Attempt(Box::new(attempt))
                         }
                         Ok(Err(_join_error)) => FetchOutcome::Panicked,
@@ -2207,14 +2221,12 @@ impl Registry {
                         }
                     },
                 };
-                (unit, started, scheduler_now(), outcome, served_version)
+                (unit, started, scheduler_now(), outcome, vault)
             }
         }))
         .buffer_unordered(at_once);
 
-        while let Some((unit, started, completed_at, mut outcome, served_version)) =
-            fetches.next().await
-        {
+        while let Some((unit, started, completed_at, mut outcome, vault)) = fetches.next().await {
             let attempt_start = started.steady;
             // A call reading can arrive while the poll is in flight. Compare the
             // completion with the currently held value, not its admission snapshot.
@@ -2229,13 +2241,15 @@ impl Registry {
             else {
                 continue;
             };
-            if let (FetchOutcome::Attempt(attempt), Some(version)) = (&mut outcome, served_version)
+            if let (FetchOutcome::Attempt(attempt), Some(version)) =
+                (&mut outcome, vault.served_version)
             {
                 refresh::note_record_version(attempt, &prev, version);
             }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);
-            let next = match outcome {
+            let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
+            let mut next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,
                     &unit.key.provider,
@@ -2294,6 +2308,18 @@ impl Registry {
                 ),
                 FetchOutcome::Cancelled => continue,
             };
+            if vault.unread && !read {
+                refresh::retry_unread_vault(&prev, &mut next, completed_at);
+            }
+            if !read {
+                refresh::look_again_for_local_sign_in(
+                    &unit.key.provider,
+                    &unit.key.handle,
+                    &mut next,
+                    completed_at,
+                );
+            }
+            refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
             self.note_cookie_lifetime(&unit.key.handle, &next);
             self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);
         }

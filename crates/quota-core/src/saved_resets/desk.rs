@@ -188,6 +188,11 @@ impl Desk {
         self.turn_ended.notify_one();
     }
 
+    /// Wake the refresher's loop, because an account is due that wasn't before.
+    pub(crate) fn want_turn(&self) {
+        self.turn_wanted.notify_one();
+    }
+
     pub(crate) async fn turn_wanted(&self) {
         self.turn_wanted.notified().await;
     }
@@ -574,7 +579,7 @@ impl Registry {
             slot.account_id().is_some_and(|id| accounts.contains(id))
         })
         .await;
-        self.saved_resets.turn_wanted.notify_one();
+        self.saved_resets.want_turn();
     }
 
     /// Poll `provider`'s sign-ins whose own poll is older than `max_age`, all

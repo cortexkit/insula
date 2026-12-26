@@ -75,7 +75,12 @@ impl Drop for VaultCredential {
 /// Secret-free behavior classes returned by a credential lookup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum VaultGetError {
+    /// The vault answered that it can't serve the credential right now.
     Transient,
+    /// The vault itself couldn't be read: no connection, no route or no answer
+    /// in time. It says nothing about the credential, so the scheduler asks
+    /// again sooner than after [`Self::Transient`].
+    Unreachable,
     AuthRequired,
     Permanent,
     /// No credential exists for this handle at all.
@@ -136,6 +141,7 @@ impl std::fmt::Debug for VaultGetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Transient => "Transient",
+            Self::Unreachable => "Unreachable",
             Self::AuthRequired => "AuthRequired",
             Self::Permanent => "Permanent",
             Self::NotFound => "NotFound",
@@ -151,6 +157,7 @@ impl std::fmt::Display for VaultGetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Transient => "credential vault temporarily unavailable",
+            Self::Unreachable => "credential vault did not answer",
             Self::AuthRequired => "credential requires authentication",
             Self::Permanent => "credential is unavailable",
             Self::NotFound => "no credential exists for this handle",
@@ -263,33 +270,43 @@ pub const VAULT_READ_MIN_TTL_MS: u64 = 120_000;
 /// The scheduled fetch that runs in the current task.
 struct RunningFetch {
     handle: CredentialHandle,
-    /// The version of the record the vault last served for `handle`.
-    served_version: Cell<Option<u64>>,
+    read: Cell<VaultRead>,
+}
+
+/// What the vault reads of a fetch's own credential came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VaultRead {
+    /// The version of the record that the vault last served.
+    pub(crate) served_version: Option<u64>,
+    /// The last read got no answer about the credential, because the vault
+    /// itself couldn't be read.
+    pub(crate) unread: bool,
 }
 
 tokio::task_local! {
     static RUNNING_FETCH: RunningFetch;
 }
 
-/// Run a fetch of `handle` and return, beside its result, the version of the
-/// vault record it read. `None` when the vault served none.
+/// Run a fetch of `handle` and return, beside its result, what its vault read
+/// came to.
 ///
 /// The scheduler needs the version to see that a credential was replaced, and
-/// many providers don't put it in their result. Noting it where every vault read
-/// passes through means that no provider can forget it.
-pub(crate) async fn noting_served_version<F: Future>(
+/// has to know when the vault couldn't be read at all. Many providers don't put
+/// either in their result. Noting it where every vault read passes through means
+/// that no provider can forget it.
+pub(crate) async fn noting_vault_read<F: Future>(
     handle: CredentialHandle,
     fetch: F,
-) -> (F::Output, Option<u64>) {
+) -> (F::Output, VaultRead) {
     let running = RunningFetch {
         handle,
-        served_version: Cell::new(None),
+        read: Cell::default(),
     };
     RUNNING_FETCH
         .scope(running, async {
             let output = fetch.await;
-            let version = RUNNING_FETCH.with(|running| running.served_version.get());
-            (output, version)
+            let read = RUNNING_FETCH.with(|running| running.read.get());
+            (output, read)
         })
         .await
 }
@@ -302,15 +319,24 @@ pub async fn get_vault_credential(
 ) -> Result<VaultCredential, VaultGetError> {
     match handle {
         CredentialHandle::Vault { credential_id, .. } => {
-            let credential = source.get_scoped(credential_id, min_ttl_ms).await?;
+            let result = source.get_scoped(credential_id, min_ttl_ms).await;
             // A read outside a scheduled fetch has nowhere to note this, and an
             // extra credential the fetch reads is not the one it reports for.
             let _ = RUNNING_FETCH.try_with(|running| {
                 if &running.handle == handle {
-                    running.served_version.set(Some(credential.record_version));
+                    let before = running.read.get();
+                    running.read.set(VaultRead {
+                        served_version: result
+                            .as_ref()
+                            .map_or(before.served_version, |served| Some(served.record_version)),
+                        unread: matches!(
+                            result,
+                            Err(VaultGetError::Unreachable | VaultGetError::Unavailable)
+                        ),
+                    });
                 }
             });
-            Ok(credential)
+            result
         }
         CredentialHandle::ImplicitLocal | CredentialHandle::Named(_) => {
             Err(VaultGetError::FailClosed)
@@ -666,7 +692,7 @@ mod tests {
         ]);
         let read = |handles: Vec<CredentialHandle>| {
             let source = Arc::clone(&source);
-            noting_served_version(own.clone(), async move {
+            noting_vault_read(own.clone(), async move {
                 for handle in &handles {
                     get_vault_credential(&source, handle, VAULT_READ_MIN_TTL_MS)
                         .await
@@ -674,8 +700,9 @@ mod tests {
                 }
             })
         };
-        assert_eq!(read(vec![own.clone(), extra.clone()]).await.1, Some(7));
-        assert_eq!(read(vec![extra.clone()]).await.1, None);
+        let own_first = read(vec![own.clone(), extra.clone()]).await.1;
+        assert_eq!(own_first.served_version, Some(7));
+        assert_eq!(read(vec![extra.clone()]).await.1.served_version, None);
         // Reading outside a scheduled fetch works as well.
         assert!(get_vault_credential(&source, &extra, VAULT_READ_MIN_TTL_MS)
             .await
@@ -775,6 +802,7 @@ mod tests {
     fn error_debug_is_a_fixed_class_tag() {
         for (error, expected) in [
             (VaultGetError::Transient, "Transient"),
+            (VaultGetError::Unreachable, "Unreachable"),
             (VaultGetError::AuthRequired, "AuthRequired"),
             (VaultGetError::Permanent, "Permanent"),
             (VaultGetError::NotFound, "NotFound"),

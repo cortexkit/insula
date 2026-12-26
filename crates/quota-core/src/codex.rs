@@ -932,6 +932,9 @@ pub struct CodexProvider {
     monthly_limits: Arc<monthly_limit::MonthlyLimits>,
     /// Uses by the older settings, until the registry takes them.
     automatic_uses: std::sync::Mutex<Vec<crate::saved_resets::AutomaticUse>>,
+    /// Accounts for which the older settings sent a use, until the registry
+    /// takes them; see [`UsageProvider::take_redeemed_accounts`].
+    redeemed: std::sync::Mutex<Vec<String>>,
 }
 
 impl CodexProvider {
@@ -994,6 +997,7 @@ impl CodexProvider {
             last_budget: std::sync::Mutex::new(std::collections::HashMap::new()),
             monthly_limits: Arc::default(),
             automatic_uses: std::sync::Mutex::default(),
+            redeemed: std::sync::Mutex::default(),
         }
     }
 
@@ -1527,6 +1531,17 @@ impl CodexProvider {
                 &reset_request,
             )
             .await;
+        if result.consume_attempted {
+            // Also when no answer came: the reset may have happened. The poll
+            // that follows at once can't use another one. The journal holds back
+            // each new use of the account for 30 minutes, and a use without an
+            // answer goes out again only under its own id, 60 seconds later at
+            // the earliest.
+            self.redeemed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(account_id.to_string());
+        }
         if let Some((request_id, why)) = result.used {
             let used = crate::saved_resets::AutomaticUse {
                 provider: PROVIDER_NAME.to_string(),
@@ -1715,6 +1730,15 @@ impl UsageProvider for CodexProvider {
         order: crate::saved_resets::SavedResetOrder,
     ) -> crate::saved_resets::OrderResult {
         self.send_order(order).await
+    }
+
+    fn take_redeemed_accounts(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .redeemed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {

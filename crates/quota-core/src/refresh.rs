@@ -70,6 +70,17 @@ pub fn poll_interval(provider: &str) -> Duration {
         _ => BASE_INTERVAL,
     }
 }
+
+/// Whether this provider is polled slowly because it states a prepaid balance.
+/// Such a balance is no reason for an extra request after a sleep.
+pub(crate) fn is_billing_poll(provider: &str) -> bool {
+    matches!(provider, "claude-console" | "openai-platform")
+}
+
+/// From this difference between the clocks on, a turn takes it that the computer
+/// slept since the turn before. Small corrections of the wall clock stay below.
+pub(crate) const SLEPT: Duration = Duration::from_secs(60);
+
 /// A served window is `fresh` while its last success is within this horizon.
 ///
 /// **Must exceed [`BASE_INTERVAL`] + [`FETCH_DEADLINE`].** A healthy unit falls
@@ -114,6 +125,16 @@ pub const NON_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
 /// Consumers drop readings older than 15 minutes, so leave time for several
 /// retries within that window after a network outage ends.
 pub const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(300);
+
+/// First delay after a fetch that couldn't read the vault, doubling per failure
+/// in a row up to [`BASE_INTERVAL`]: 5, 10, 20, 40, then 60 seconds. After
+/// those the ordinary backoff takes over.
+///
+/// Short because nothing was asked of the provider, and because the vault is on
+/// this computer: after a sleep or a restart it answers again within seconds.
+pub const UNREAD_VAULT_FIRST_RETRY: Duration = Duration::from_secs(5);
+/// How many retries after an unread vault come sooner than the ordinary ones.
+const UNREAD_VAULT_RETRIES: u32 = 5;
 
 /// First delay after a Claude usage-endpoint 429 that carried no usable
 /// `retry-after`, doubling per consecutive failure up to
@@ -299,6 +320,10 @@ pub struct ProviderSlot {
     /// window was observed, since the poll that they come from. A reply can name
     /// one of them only, so `last_success_wall` doesn't say it.
     pub(crate) window_replied_at: [Option<DateTime<Utc>>; 2],
+    /// When a saved reset of the account was used, until a poll that started
+    /// later is taken in. Until then replies don't put the poll off: one names
+    /// its own windows only, not the restored one or the resets that are left.
+    pub(crate) reset_used_at: Option<Instant>,
     pub status: SlotStatus,
     /// Why the most recent attempt failed, as a stable class name.
     ///
@@ -333,6 +358,10 @@ pub struct ProviderSlot {
     /// not one that was told to wait.
     pub(crate) rate_limited_until: Option<Instant>,
     pub retry_count: u32,
+    /// How many of the latest fetches in a row couldn't read the vault. Counted
+    /// apart from `retry_count`, which starts again each time that the account
+    /// can't be confirmed.
+    pub(crate) unread_vault_count: u32,
     /// Class of the most recent completed fetch, when it failed.
     ///
     /// Status is polled only while this is [`FetchClass::NonTransient`]. A
@@ -380,10 +409,12 @@ impl ProviderSlot {
             poll_window_used_percent: [None; 2],
             last_call_observation_at: None,
             window_replied_at: [None; 2],
+            reset_used_at: None,
             status: SlotStatus::Pending,
             next_due_at: now,
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
             allowance: None,
@@ -435,7 +466,8 @@ impl ProviderSlot {
     /// fell back to polling the provider themselves.
     ///
     /// A replaced record is read when it's due, however many replies arrive:
-    /// they can still come from the credential that it replaced.
+    /// they can still come from the credential that it replaced. So is an
+    /// account whose saved reset was used, see `reset_used_at`.
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
@@ -447,6 +479,7 @@ impl ProviderSlot {
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
             && !self.awaits_replaced_record()
+            && self.reset_used_at.is_none()
             && self
                 .last_call_observation_at
                 .is_some_and(|at| now.saturating_duration_since(at) < CALL_OBSERVED_INTERVAL)
@@ -693,6 +726,64 @@ pub(crate) fn note_record_version(attempt: &mut FetchAttempt, prev: &ProviderSlo
     }
 }
 
+/// Whether the account still waits for the reading after a used saved reset,
+/// now that a fetch is done. `read` says whether that fetch brought a reading.
+///
+/// A poll that was on its way during the use may show what was before it, so
+/// another one follows at once. That one starts later, so there is only one. A
+/// failed fetch keeps its backoff.
+pub(crate) fn await_reading_after_reset(
+    prev: &ProviderSlot,
+    next: &mut ProviderSlot,
+    read: bool,
+    attempt_start: Instant,
+    completed: Instant,
+) {
+    let Some(used) = prev.reset_used_at.filter(|_| read) else {
+        return;
+    };
+    if attempt_start < used {
+        next.next_due_at = completed;
+    } else if next.status == SlotStatus::Fresh && !next.label_in_flux {
+        next.reset_used_at = None;
+    }
+}
+
+/// The fetch failed because the vault itself couldn't be read, so the slot is
+/// tried again soon. What the slot shows meanwhile stays as decided.
+pub(crate) fn retry_unread_vault(prev: &ProviderSlot, next: &mut ProviderSlot, completed: Instant) {
+    let count = prev.unread_vault_count.saturating_add(1);
+    next.unread_vault_count = count;
+    // The provider wasn't asked, so the slow pace of a balance still counts from
+    // the last time that it was.
+    next.last_poll_completed_at = prev.last_poll_completed_at;
+    if count <= UNREAD_VAULT_RETRIES {
+        let delay = UNREAD_VAULT_FIRST_RETRY.saturating_mul(1 << (count - 1));
+        next.next_due_at = completed + delay.min(BASE_INTERVAL);
+    }
+}
+
+/// A failed fetch that reads its sign-in on this computer, not from the vault,
+/// found none. A person can sign in at any moment, so look again after a minute.
+/// The look costs a variable, a small file or a few pages of a local database,
+/// and no request.
+///
+/// JetBrains keeps the long wait: to find out, it reads up to 4 MiB from the log
+/// of each JetBrains program on the computer.
+pub(crate) fn look_again_for_local_sign_in(
+    provider: &str,
+    handle: &CredentialHandle,
+    next: &mut ProviderSlot,
+    completed: Instant,
+) {
+    if handle.is_local()
+        && next.error_class == Some("credential_absent")
+        && provider != crate::jetbrains::PROVIDER_NAME
+    {
+        next.next_due_at = completed + BASE_INTERVAL;
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous
@@ -809,10 +900,12 @@ fn next_slot_after_attempt_inner(
             poll_window_used_percent: [None; 2],
             last_call_observation_at: prev.last_call_observation_at,
             window_replied_at: [None; 2],
+            reset_used_at: prev.reset_used_at,
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: prev.retry_count,
+            unread_vault_count: 0,
             last_failure_class: prev.last_failure_class,
             last_status_poll_at: None,
             allowance: None,
@@ -910,6 +1003,7 @@ fn next_slot_after_attempt_inner(
                 poll_window_used_percent,
                 window_replied_at,
                 next_due_at: completed + poll_interval(provider_name),
+                unread_vault_count: 0,
                 ..prev.clone()
             };
         }
@@ -932,6 +1026,7 @@ fn next_slot_after_attempt_inner(
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             status: SlotStatus::StaleTransient,
             // Set only if a preserved-serving run is not already open, so the
             // disclosure dates the run rather than its most recent tick.
@@ -1005,10 +1100,12 @@ fn next_slot_after_attempt_inner(
                 prev.last_call_observation_at
             },
             window_replied_at: [None; 2],
+            reset_used_at: prev.reset_used_at,
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
             retry_count: 0,
+            unread_vault_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
             allowance: attempt.allowance,
@@ -1150,10 +1247,12 @@ fn next_slot_after_attempt_inner(
                 } else {
                     prev.last_call_observation_at
                 },
+                reset_used_at: prev.reset_used_at,
                 status,
                 next_due_at,
                 rate_limited_until: attempt.rate_limited.map(|_| next_due_at),
                 retry_count,
+                unread_vault_count: 0,
                 last_failure_class: Some(class),
                 last_status_poll_at: None,
                 allowance: if account_changed {

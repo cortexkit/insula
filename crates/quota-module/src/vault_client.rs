@@ -25,6 +25,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::ids::CREDENTIALS_MODULE_ID;
 use crate::registration::{present_claim, ClaimMinter};
@@ -166,6 +167,19 @@ impl ClientFailure {
             Self::Protocol => VaultGetError::FailClosed,
         }
     }
+
+    /// The same for the read of one credential. There the scheduler has to tell
+    /// a vault that couldn't be read from one that answered: only the first is
+    /// asked again within seconds.
+    fn credential_read_error(self) -> VaultGetError {
+        match self {
+            Self::Classified(error) => error,
+            unread => match unread.vault_error() {
+                VaultGetError::Transient => VaultGetError::Unreachable,
+                error => error,
+            },
+        }
+    }
 }
 
 struct SharedAttempt<T: Clone> {
@@ -208,6 +222,10 @@ impl<T: Clone> SharedAttempt<T> {
 struct LiveConnection {
     generation: u64,
     writer: mpsc::Sender<Frame>,
+    /// Cancelled when the connection is given up. Its reader and writer then end
+    /// and close the socket. The daemon may keep a silent one open forever, and a
+    /// stuck read or write doesn't end by itself.
+    given_up: CancellationToken,
 }
 
 impl std::fmt::Debug for LiveConnection {
@@ -382,7 +400,7 @@ impl ClientState {
             let state_owner = Arc::clone(self);
             let shared_attempt = Arc::clone(&attempt);
             tokio::spawn(async move {
-                let result = state_owner.open_connection(generation).await;
+                let mut result = state_owner.open_connection(generation).await;
                 {
                     let mut state = state_owner.connection.lock().await;
                     if matches!(
@@ -399,6 +417,11 @@ impl ClientState {
                                 retry_after: Some(Instant::now() + FAILED_CONNECT_COOLDOWN),
                             },
                         };
+                    } else if let Ok(connection) = &result {
+                        // It was given up while it was opening, so nothing else
+                        // would ever close it.
+                        connection.given_up.cancel();
+                        result = Err(ClientFailure::Transport);
                     }
                 }
                 shared_attempt.complete(result);
@@ -443,27 +466,38 @@ impl ClientState {
         let connection = Arc::new(LiveConnection {
             generation,
             writer: writer_tx,
+            given_up: CancellationToken::new(),
         });
 
+        // Only the waits below end early. Giving up a connection is never cut
+        // short itself, because it fails the calls that still wait.
         let writer_state = Arc::clone(self);
+        let given_up = connection.given_up.clone();
         tokio::spawn(async move {
             let mut writer = writer;
             let mut outgoing = writer_rx;
-            while let Some(frame) = outgoing.recv().await {
-                if write_frame(&mut writer, &frame).await.is_err() || writer.flush().await.is_err()
-                {
-                    writer_state.invalidate_connection(generation).await;
-                    return;
+            while let Some(Some(frame)) = given_up.run_until_cancelled(outgoing.recv()).await {
+                let write = async {
+                    write_frame(&mut writer, &frame).await.is_ok() && writer.flush().await.is_ok()
+                };
+                match given_up.run_until_cancelled(write).await {
+                    Some(true) => {}
+                    Some(false) => {
+                        writer_state.invalidate_connection(generation).await;
+                        return;
+                    }
+                    None => return,
                 }
             }
         });
 
         let reader_state = Arc::clone(self);
         let pong_writer = connection.writer.clone();
+        let given_up = connection.given_up.clone();
         tokio::spawn(async move {
             let mut reader = reader;
-            loop {
-                match read_frame(&mut reader).await {
+            while let Some(read) = given_up.run_until_cancelled(read_frame(&mut reader)).await {
+                match read {
                     Ok(Some(frame)) if frame.header.ty == FrameType::Ping => {
                         if let Ok(pong) = Frame::build_with_version(
                             frame.header.ver,
@@ -474,7 +508,8 @@ impl ClientState {
                             frame.header.corr,
                             Vec::new(),
                         ) {
-                            if pong_writer.send(pong).await.is_err() {
+                            let sent = given_up.run_until_cancelled(pong_writer.send(pong));
+                            if let Some(Err(_)) = sent.await {
                                 reader_state.invalidate_connection(generation).await;
                                 return;
                             }
@@ -637,9 +672,16 @@ impl ClientState {
         {
             let mut state = self.connection.lock().await;
             let belongs_to_failed_generation = match &*state {
-                ConnectionState::Ready(connection) => connection.generation == failed_generation,
+                ConnectionState::Ready(connection)
+                    if connection.generation == failed_generation =>
+                {
+                    // Before the calls below are failed: one that is registered
+                    // later sees this and doesn't wait for an answer.
+                    connection.given_up.cancel();
+                    true
+                }
                 ConnectionState::Connecting { generation, .. } => *generation == failed_generation,
-                ConnectionState::Empty { .. } => false,
+                ConnectionState::Ready(_) | ConnectionState::Empty { .. } => false,
             };
             if belongs_to_failed_generation {
                 *state = ConnectionState::Empty { retry_after: None };
@@ -907,7 +949,13 @@ impl ClientState {
             self.invalidate_connection(connection.generation).await;
             return Err(ClientFailure::Transport);
         }
-        let result = receiver.await.unwrap_or(Err(ClientFailure::Transport));
+        let result = tokio::select! {
+            biased;
+            result = receiver => result.unwrap_or(Err(ClientFailure::Transport)),
+            // Registered after the connection was given up, so nobody else fails
+            // this call.
+            _ = connection.given_up.cancelled() => return Err(ClientFailure::Transport),
+        };
         guard.active = false;
         result
     }
@@ -2213,7 +2261,7 @@ impl VaultClient {
             .state
             .call(body)
             .await
-            .map_err(ClientFailure::vault_error)?;
+            .map_err(ClientFailure::credential_read_error)?;
         decode_get_response(&frame.body)
     }
 
@@ -2773,6 +2821,42 @@ mod tests {
             VaultGetError::FailClosed,
             "a reply that arrived and could not be read is a different claim, and \
              must still refuse to trust the peer"
+        );
+    }
+
+    /// Only a vault that couldn't be read is asked again within seconds. What it
+    /// answered about the credential, also "not right now", keeps its own wait.
+    #[test]
+    fn a_credential_read_tells_no_answer_from_the_vaults_own_answer() {
+        for unread in [
+            ClientFailure::Transport,
+            ClientFailure::RouteGone,
+            ClientFailure::RouteSetup,
+            ClientFailure::UnknownRouteCode,
+        ] {
+            assert_eq!(
+                unread.credential_read_error(),
+                VaultGetError::Unreachable,
+                "{unread:?}"
+            );
+        }
+        for answer in [
+            VaultGetError::Transient,
+            VaultGetError::AuthRequired,
+            VaultGetError::Corrupt,
+        ] {
+            assert_eq!(
+                ClientFailure::Classified(answer).credential_read_error(),
+                answer
+            );
+        }
+        assert_eq!(
+            ClientFailure::ModuleAbsent.credential_read_error(),
+            VaultGetError::Unavailable
+        );
+        assert_eq!(
+            ClientFailure::Protocol.credential_read_error(),
+            VaultGetError::FailClosed
         );
     }
 
@@ -3704,7 +3788,7 @@ mod tests {
         let client = VaultClient::with_timeout(&path, Duration::from_millis(600));
 
         let first = client.get_scoped("oauth:test:wedged", 120_000).await;
-        assert_eq!(first.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(first.unwrap_err(), VaultGetError::Unreachable);
         assert_eq!(
             client.state.connections_established(),
             1,
@@ -3712,7 +3796,7 @@ mod tests {
         );
 
         let second = client.get_scoped("oauth:test:wedged", 120_000).await;
-        assert_eq!(second.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(second.unwrap_err(), VaultGetError::Unreachable);
         assert_eq!(
             client.state.connections_established(),
             2,
@@ -3743,7 +3827,7 @@ mod tests {
         let client = VaultClient::with_timeout(&path, Duration::from_secs(1));
 
         let result = client.get_scoped("oauth:test:timeout", 120_000).await;
-        assert_eq!(result.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(result.unwrap_err(), VaultGetError::Unreachable);
         // The caller's own pending entry is removed by its drop guard at
         // cancellation, but the detached single-flight route opener may still
         // hold a channel-0 entry on a slow runner until its response lands, so
@@ -3770,6 +3854,97 @@ mod tests {
         assert!(client.state.pending.lock().unwrap().is_empty());
     }
 
+    /// The socket closes only when its reader and its writer are both gone. So
+    /// the daemon's side sees whether a connection that was given up is still held.
+    async fn wait_for_close(stream: &mut TcpStream) -> usize {
+        use tokio::io::AsyncReadExt as _;
+        let mut taken = 0;
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+                .expect("a connection that was given up stays open");
+            match read {
+                Ok(0) | Err(_) => return taken,
+                Ok(count) => taken += count,
+            }
+        }
+    }
+
+    /// The daemon keeps the silent connection open. The client closes it by
+    /// itself, and its next call gets the answer to its own question.
+    #[tokio::test]
+    async fn a_connection_that_did_not_answer_is_closed() {
+        let (listener, path, key, daemon_id, _dir) = loopback_listener("given-up").await;
+        let server = tokio::spawn(async move {
+            let mut silent = accept_authenticated(&listener, &key, &daemon_id).await;
+            reply_route(&mut silent, 7, 3).await;
+            let unanswered = read_frame(&mut silent).await.unwrap().unwrap();
+            wait_for_close(&mut silent).await;
+            let _ = write_frame(&mut silent, &get_success(&unanswered, b"late-token")).await;
+            let mut next = accept_authenticated(&listener, &key, &daemon_id).await;
+            reply_route(&mut next, 7, 3).await;
+            let request = read_frame(&mut next).await.unwrap().unwrap();
+            write_frame(&mut next, &get_success(&request, b"token"))
+                .await
+                .unwrap();
+            next
+        });
+        let client = VaultClient::with_timeout(&path, Duration::from_secs(1));
+        let first = client.get_scoped("oauth:test:silent", 120_000).await;
+        assert_eq!(first.unwrap_err(), VaultGetError::Unreachable);
+        let second = client.get_scoped("oauth:test:silent", 120_000).await;
+        assert_eq!(second.unwrap().payload, b"token");
+        server.await.unwrap();
+    }
+
+    /// The daemon takes nothing more, so the write never ends by itself.
+    #[tokio::test]
+    async fn a_connection_with_a_stuck_write_is_closed() {
+        const BODY: usize = 32 << 20;
+        let (listener, path, key, daemon_id, _dir) = loopback_listener("stuck-write").await;
+        let (gave_up, given_up) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut stream = accept_authenticated(&listener, &key, &daemon_id).await;
+            reply_route(&mut stream, 7, 3).await;
+            given_up.await.unwrap();
+            wait_for_close(&mut stream).await
+        });
+        let client = VaultClient::with_timeout(&path, Duration::from_secs(1));
+        let result = client.state.call(vec![0; BODY]).await;
+        assert_eq!(result.unwrap_err(), ClientFailure::Transport);
+        gave_up.send(()).unwrap();
+        let taken = server.await.unwrap();
+        assert!(taken < BODY, "fixture: the write went through");
+        assert!(client.state.pending.lock().unwrap().is_empty());
+    }
+
+    /// The daemon answers the handshake only after the client gave up on it.
+    #[tokio::test]
+    async fn a_connection_that_opens_too_late_is_closed() {
+        let (listener, path, key, daemon_id, _dir) = loopback_listener("late-open").await;
+        let (gave_up, given_up) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            given_up.await.unwrap();
+            subc_transport::authenticate_server(
+                &mut stream,
+                &key,
+                &daemon_id,
+                "vault-loopback-test",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            wait_for_close(&mut stream).await
+        });
+        let client = VaultClient::with_timeout(&path, Duration::from_millis(300));
+        let result = client.get_scoped("oauth:test:late", 120_000).await;
+        assert_eq!(result.unwrap_err(), VaultGetError::Unreachable);
+        gave_up.send(()).unwrap();
+        assert_eq!(server.await.unwrap(), 0, "nothing is asked on it");
+    }
+
     #[tokio::test]
     async fn i9_public_client_connection_death_completes_waiters() {
         let (listener, path, key, daemon_id, _dir) = loopback_listener("connection-death").await;
@@ -3788,8 +3963,8 @@ mod tests {
         })
         .await
         .expect("connection-death waiters hung");
-        assert_eq!(first.unwrap_err(), VaultGetError::Transient);
-        assert_eq!(second.unwrap_err(), VaultGetError::Transient);
+        assert_eq!(first.unwrap_err(), VaultGetError::Unreachable);
+        assert_eq!(second.unwrap_err(), VaultGetError::Unreachable);
         assert!(client.state.pending.lock().unwrap().is_empty());
         server.await.unwrap();
     }
@@ -4026,6 +4201,7 @@ mod tests {
         let connection = Arc::new(LiveConnection {
             generation: 3,
             writer,
+            given_up: CancellationToken::new(),
         });
         *state.connection.lock().await = ConnectionState::Ready(Arc::clone(&connection));
         let old_lease = RouteLease {
@@ -4094,6 +4270,7 @@ mod tests {
         *state.connection.lock().await = ConnectionState::Ready(Arc::new(LiveConnection {
             generation: 2,
             writer,
+            given_up: CancellationToken::new(),
         }));
         state.invalidate_connection(1).await;
         assert!(matches!(
