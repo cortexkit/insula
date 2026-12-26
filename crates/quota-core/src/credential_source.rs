@@ -287,6 +287,9 @@ pub(crate) struct VaultRead {
     /// The last read got no answer about the credential, because the vault
     /// itself couldn't be read.
     pub(crate) unread: bool,
+    /// The last read brought no sign-in, for a reason that says nothing against
+    /// it: the vault is busy, silent, locked or away.
+    pub(crate) withheld: bool,
 }
 
 tokio::task_local! {
@@ -338,6 +341,13 @@ pub async fn get_vault_credential(
                         unread: matches!(
                             result,
                             Err(VaultGetError::Unreachable | VaultGetError::Unavailable)
+                        ),
+                        withheld: matches!(
+                            result,
+                            Err(VaultGetError::Transient
+                                | VaultGetError::Unreachable
+                                | VaultGetError::Locked
+                                | VaultGetError::Unavailable)
                         ),
                     });
                 }

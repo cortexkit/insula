@@ -75,6 +75,11 @@ impl CodexConfig {
         self.auto_use_resets > 0 && self.saved_resets.is_absent()
     }
 
+    /// Whether any setting, old or new, lets insula use a reset by itself.
+    fn uses_resets_by_itself(&self) -> bool {
+        self.is_enabled() || self.saved_resets.uses_resets_by_itself()
+    }
+
     pub fn account_wall_min_reset_secs(&self) -> u64 {
         self.redeem_on_account_wall_min_reset_secs.0.unwrap_or(0)
     }
@@ -96,6 +101,11 @@ impl ClaudeConfig {
     /// Whether the older setting uses saved resets.
     pub fn is_enabled(&self) -> bool {
         self.older_limit_secs() > 0
+    }
+
+    /// Whether any setting, old or new, lets insula use a reset by itself.
+    fn uses_resets_by_itself(&self) -> bool {
+        self.is_enabled() || self.saved_resets.uses_resets_by_itself()
     }
 
     /// `auto_use_resets` while it applies, else 0, which is off.
@@ -253,6 +263,9 @@ pub struct LiveConfigStatus {
     pub loaded_at: Option<DateTime<Utc>>,
     /// Why the latest view, file or field could not be used.
     pub last_error: Option<String>,
+    /// Automatic resets would be on, and only a person's settings file that
+    /// can't be read holds them back.
+    pub held_back_by_user_file: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,15 +274,38 @@ pub enum ConfigSource {
     Daemon,
 }
 
+/// Whether the person's own settings file can be read, or why not. A missing
+/// file can.
+pub type UserFileCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// What the live handle stores: the settings as delivered, and what the last
+/// check of the person's file found.
+#[derive(Debug)]
+struct Held {
+    delivered: LiveConfigStatus,
+    user_file_error: Option<String>,
+}
+
 /// The one shared copy of the configuration in force.
 ///
 /// Cloning shares it: every clone sees a reload. A consumer must read it at
 /// the moment it decides rather than keep a copy, or a reload never reaches
 /// that decision. Built from a plain [`QuotaConfig`] or [`CodexConfig`] when
 /// nothing will reload it (tests, examples).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveQuotaConfig {
-    inner: Arc<RwLock<LiveConfigStatus>>,
+    inner: Arc<RwLock<Held>>,
+    user_file: Option<UserFileCheck>,
+}
+
+impl std::fmt::Debug for LiveQuotaConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveQuotaConfig")
+            .field("inner", &self.inner)
+            .field("user_file", &self.user_file.is_some())
+            .finish()
+    }
 }
 
 impl LiveQuotaConfig {
@@ -284,26 +320,60 @@ impl LiveQuotaConfig {
 
     fn with_source(config: QuotaConfig, source: ConfigSource) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(LiveConfigStatus {
-                config,
-                source,
-                loaded_at: None,
-                last_error: None,
+            inner: Arc::new(RwLock::new(Held {
+                delivered: LiveConfigStatus {
+                    config,
+                    source,
+                    loaded_at: None,
+                    last_error: None,
+                    held_back_by_user_file: false,
+                },
+                user_file_error: None,
             })),
+            user_file: None,
         }
     }
 
+    /// Switch automatic resets off while `check` fails.
+    ///
+    /// The daemon goes on delivering the last approved settings when somebody
+    /// breaks the file by hand. That edit may have been meant to switch the
+    /// resets off, so nothing is used until the file can be read again.
+    pub fn with_user_file(mut self, check: UserFileCheck) -> Self {
+        self.user_file = Some(check);
+        self.check_user_file();
+        self
+    }
+
+    /// Look at the person's settings file now. Everything read from this handle
+    /// afterwards goes by the result, so call it just before a reset is used.
+    /// Without a file to look at it does nothing.
+    pub fn check_user_file(&self) {
+        let Some(check) = &self.user_file else { return };
+        let error = check().err();
+        let mut held = self.write();
+        if held.user_file_error == error {
+            return;
+        }
+        match &error {
+            Some(error) => eprintln!(
+                "{LOG_TAG} warning: {error}; no saved reset is used by itself until it's fixed"
+            ),
+            None => eprintln!("{LOG_TAG} the settings file can be read again"),
+        }
+        held.user_file_error = error;
+    }
+
     /// Replace the managed settings and status together. A refused view is not
-    /// authority to spend; serve defaults until another usable view arrives.
+    /// authority to spend, so it switches automatic resets off until a usable one
+    /// arrives. The other settings keep their last good values.
     pub fn apply_managed(&self, result: Result<QuotaConfig, String>) {
         match result {
             Ok(config) => {
                 self.apply(config, Utc::now(), None);
             }
             Err(reason) => {
-                let mut status = self.write();
-                status.config = QuotaConfig::default();
-                status.last_error = Some(reason);
+                self.record_error(&reason);
             }
         }
     }
@@ -316,18 +386,18 @@ impl LiveQuotaConfig {
 
     /// The Codex reset policy in force right now.
     pub fn codex(&self) -> CodexConfig {
-        self.read().config.codex.clone()
+        self.status().config.codex
     }
 
     /// The Claude saved-reset policy in force right now.
     pub fn claude(&self) -> ClaudeConfig {
-        self.read().config.claude.clone()
+        self.status().config.claude
     }
 
     /// Who decides about `provider`'s saved resets right now, and how. Read it
     /// at the moment of deciding.
     pub(crate) fn saved_reset_policy(&self, provider: &str) -> SavedResetPolicy {
-        let status = self.read();
+        let status = self.status();
         let choice = match provider {
             crate::codex::PROVIDER_NAME => status.config.codex.saved_resets,
             crate::anthropic::PROVIDER_NAME => status.config.claude.saved_resets,
@@ -362,7 +432,7 @@ impl LiveQuotaConfig {
         if self.saved_reset_policy(provider) == SavedResetPolicy::OlderSettings {
             return Vec::new();
         }
-        let status = self.read();
+        let status = self.status();
         let (codex, claude) = (&status.config.codex, &status.config.claude);
         let written = match provider {
             crate::codex::PROVIDER_NAME => vec![
@@ -376,29 +446,42 @@ impl LiveQuotaConfig {
     }
 
     pub fn muse(&self) -> MuseConfig {
-        self.read().config.muse.clone()
+        self.read().delivered.config.muse.clone()
     }
 
     pub fn litellm(&self) -> LiteLLMConfig {
-        self.read().config.litellm.clone()
+        self.read().delivered.config.litellm.clone()
     }
 
     /// The config in force, when it was loaded, and any pending load error.
     pub fn status(&self) -> LiveConfigStatus {
-        self.read().clone()
+        let held = self.read();
+        let mut status = held.delivered.clone();
+        if let Some(error) = &held.user_file_error {
+            let of = |config: &QuotaConfig| {
+                config.codex.uses_resets_by_itself() || config.claude.uses_resets_by_itself()
+            };
+            status.held_back_by_user_file = of(&status.config);
+            switch_resets_off(&mut status.config);
+            status.last_error = Some(match status.last_error {
+                Some(delivered) => format!("{delivered}; {error}"),
+                None => error.clone(),
+            });
+        }
+        status
     }
 
     // A poisoned lock means a writer panicked while holding it. Every write
     // here is a plain field assignment that cannot panic halfway, so the
     // status is still whole: keep serving it rather than taking every
     // provider down with the panicked task.
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, LiveConfigStatus> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Held> {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, LiveConfigStatus> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Held> {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -406,20 +489,29 @@ impl LiveQuotaConfig {
 
     /// Put `config` in force as loaded at `at`, returning the config it replaces.
     fn apply(&self, config: QuotaConfig, at: DateTime<Utc>, error: Option<String>) -> QuotaConfig {
-        let mut status = self.write();
+        let mut held = self.write();
+        let status = &mut held.delivered;
         status.loaded_at = Some(at);
         status.last_error = error;
         std::mem::replace(&mut status.config, config)
     }
 
-    /// An unreadable file cannot authorize spending. Keep unrelated settings.
+    /// Settings that can't be read or fetched cannot authorize spending. Keep
+    /// unrelated settings.
     /// Returns the Claude policy this turned off.
     fn record_error(&self, reason: &str) -> ClaudeConfig {
-        let mut status = self.write();
-        status.config.codex = CodexConfig::default();
+        let mut held = self.write();
+        let status = &mut held.delivered;
         status.last_error = Some(reason.to_string());
-        std::mem::take(&mut status.config.claude)
+        switch_resets_off(&mut status.config)
     }
+}
+
+/// Automatic use needs settings that can be read. Returns the Claude policy
+/// that this turned off.
+fn switch_resets_off(config: &mut QuotaConfig) -> ClaudeConfig {
+    config.codex = CodexConfig::default();
+    std::mem::take(&mut config.claude)
 }
 
 impl From<QuotaConfig> for LiveQuotaConfig {
@@ -435,6 +527,21 @@ impl From<CodexConfig> for LiveQuotaConfig {
             ..QuotaConfig::default()
         })
     }
+}
+
+/// A settings file that a test can break and repair with the flag.
+#[cfg(test)]
+pub(crate) fn breakable_file() -> (Arc<std::sync::atomic::AtomicBool>, UserFileCheck) {
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let file = Arc::clone(&broken);
+    let check = move || {
+        if file.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("the settings file is broken".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    (broken, Arc::new(check))
 }
 
 /// Turns the config file's text into a config, or says why it cannot.
@@ -1045,16 +1152,61 @@ mod tests {
         assert_eq!(live.claude().auto_use_resets, 0);
     }
 
+    /// The settings as delivered stay in force for everything else, and come back
+    /// as soon as the file can be read.
     #[test]
-    fn a_failed_managed_view_resets_all_providers_to_defaults() {
+    fn an_unreadable_user_file_holds_every_automatic_use_back() {
+        for (choice, on) in [
+            (r#"{"codex":{"auto_use_resets":3600}}"#, true),
+            (r#"{"claude":{"auto_use_resets":3600}}"#, true),
+            (r#"{"codex":{"saved_resets":"when_work_stops"}}"#, true),
+            (r#"{"claude":{"saved_resets":"before_expiry"}}"#, true),
+            (r#"{"claude":{"saved_resets":"by_hand"}}"#, false),
+        ] {
+            let (broken, check) = breakable_file();
+            let live = LiveQuotaConfig::daemon_managed().with_user_file(check);
+            let uses = |live: &LiveQuotaConfig| {
+                ["codex", "claude"].map(|provider| live.saved_reset_use(provider))
+            };
+            live.apply_managed(Ok(parse(choice)));
+            let before = uses(&live);
+            assert_eq!(before != [SavedResetUse::ByHand; 2], on, "{choice}");
+
+            broken.store(true, Ordering::SeqCst);
+            live.check_user_file();
+            // The daemon delivers the same approved settings again.
+            live.apply_managed(Ok(parse(choice)));
+            assert_eq!(uses(&live), [SavedResetUse::ByHand; 2], "{choice}");
+            assert!(!live.codex().is_enabled() && !live.claude().is_enabled());
+            let status = live.status();
+            assert_eq!(
+                status.last_error.as_deref(),
+                Some("the settings file is broken")
+            );
+            assert_eq!(status.held_back_by_user_file, on, "{choice}");
+
+            broken.store(false, Ordering::SeqCst);
+            live.check_user_file();
+            assert_eq!(uses(&live), before, "{choice}");
+            assert_eq!(live.status().last_error, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_managed_view_switches_resets_off_and_keeps_the_other_settings() {
         let live = LiveQuotaConfig::daemon_managed();
         let good = parse(
-            r#"{"codex":{"auto_use_resets":3600},"muse":{"team_id":"team"},"litellm":{"base_url":"https://proxy.example"}}"#,
+            r#"{"codex":{"auto_use_resets":3600},"claude":{"saved_resets":"before_expiry"},
+                "muse":{"team_id":"team"},"litellm":{"base_url":"https://proxy.example"}}"#,
         );
         live.apply_managed(Ok(good.clone()));
         assert_eq!(live.current(), good);
 
         live.apply_managed(Err("test refusal".into()));
-        assert_eq!(live.current(), QuotaConfig::default());
+        let kept = live.current();
+        assert_eq!((kept.muse, kept.litellm), (good.muse, good.litellm));
+        assert_eq!(kept.codex, CodexConfig::default());
+        assert_eq!(kept.claude, ClaudeConfig::default());
+        assert_eq!(live.status().last_error.as_deref(), Some("test refusal"));
     }
 }

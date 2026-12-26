@@ -30,6 +30,7 @@ fn window(kind: LimitKind, used_percent: f64, back_in: Option<f64>) -> LimitWind
     LimitWindow {
         kind,
         used_percent,
+        exact: true,
         resets_at: back_in.map(|h| now() + hours(h)),
     }
 }
@@ -273,6 +274,12 @@ fn claude_is_at_its_limit_at_100_and_not_before() {
             Ask::new(Provider::Claude, vec![lane("a", &account)]).work_word(),
             word
         );
+        // The same figure, rounded up by Claude, may be 99.1.
+        account.windows[1].exact = false;
+        assert_eq!(
+            Ask::new(Provider::Claude, vec![lane("a", &account)]).work_word(),
+            "account_has_room"
+        );
     }
 }
 
@@ -336,6 +343,19 @@ fn a_limit_without_a_time_prevents_the_use() {
         Ask::new(Provider::ChatGpt, vec![lane("a", &account)]).work_word(),
         "reset_time_unknown"
     );
+}
+
+/// OpenAI can say that the limit is reached while its only window reads 99%.
+#[test]
+fn chatgpts_only_window_is_the_limit_that_is_reached() {
+    let mut account = at_week(Provider::ChatGpt, "it", 30.0);
+    account.windows.remove(0);
+    account.windows[0].used_percent = 99.0;
+    let word =
+        |account: &LimitReading| Ask::new(Provider::ChatGpt, vec![lane("a", account)]).work_word();
+    assert_eq!(word(&account), "it");
+    account.limit_reached = Some(false);
+    assert_eq!(word(&account), "account_has_room");
 }
 
 /// Every row of the table: which kinds bring back which limits.

@@ -1925,14 +1925,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_get_is_unverified_and_clears_prior_observation() {
-        // Fail-closed regression: a failed `credential.get` means the account
-        // behind the handle is unverified this tick, so the slot clears any
-        // prior observation instead of stale-serving a window that may belong
-        // to a different account after a handle re-point. What the slot does
-        // with an unverified attempt is pinned in refresh.rs
-        // (`vault_get_transient_failure_fails_closed_instead_of_stale_serving`);
-        // this pins that this provider's failed get produces one.
+    async fn a_failed_get_leaves_the_account_unverified() {
+        // A failed `credential.get` doesn't say whose account is behind the
+        // handle now. The scheduler keeps the reading only if the vault's listing
+        // vouches for it, and for that the attempt has to say so.
         let (source, _) = source(Err(VaultGetError::Transient));
         let provider = test_provider(source, "http://unused.invalid".to_string());
         let attempt = provider

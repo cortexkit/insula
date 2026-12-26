@@ -79,7 +79,7 @@ impl RedemptionRecord {
             }
     }
 
-    fn selector(&self) -> Option<&str> {
+    pub(super) fn selector(&self) -> Option<&str> {
         self.codex_credit_id
             .as_deref()
             .or(self.claude_grant_id.as_ref().map(|grant| grant.0.as_str()))
@@ -155,7 +155,7 @@ impl RedemptionJournal {
         let claude = provider == CLAUDE_PROVIDER;
         // What is left here is over or can be taken up again. A request that
         // Claude declined used nothing: for the same grant it's asked again
-        // under its own id. A manual ChatGPT request names no credit. It's older
+        // under its own id. A ChatGPT request by hand can lack a name. It's older
         // than the bound, and if it had been carried out, a reading taken now
         // couldn't list this credit for an account that is still at its limit.
         for record in &mut records {

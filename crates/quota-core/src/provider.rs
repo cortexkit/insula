@@ -367,10 +367,10 @@ impl FetchAttempt {
                 FetchError::Decode("credential vault rejected the request".to_string())
             }
             // The credential module is not registered on the daemon. For a
-            // per-credential fetch that is retried like an outage: a vault that
-            // disappears mid-life (restarted, briefly removed from the config)
-            // must leave the lane stale-serving its last window and asking
-            // again, not degrade a credential nothing is wrong with.
+            // per-credential fetch that is retried like an outage: while a vault
+            // is away (restarted, briefly removed from the config), the scheduler
+            // keeps the last reading as stale if the last good listing shows the
+            // same sign-in.
             VaultGetError::Unavailable => FetchError::Upstream(
                 "credential vault is not registered on this daemon".to_string(),
             ),
@@ -608,7 +608,7 @@ pub trait UsageProvider: Send + Sync {
 ///
 /// Keep the distinction honest at each construction site: choose the variant by
 /// what was actually established there, not by which message reads best.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FetchError {
     /// No credential was found at all: the environment variable is unset, the
     /// file is absent, the browser holds no cookie. Nothing is broken and

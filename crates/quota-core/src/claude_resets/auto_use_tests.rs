@@ -1193,6 +1193,25 @@ async fn nothing_is_sent_when_the_settings_are_refused_during_the_lookup() {
     .await;
 }
 
+/// Nobody has looked at the file since it broke, so the use itself has to.
+#[tokio::test]
+async fn nothing_is_sent_while_the_settings_file_is_broken() {
+    let (end, _) = ends_in(10_800);
+    let weekly = mock::grant("grant-w", &end, json!({"type": "weekly"}));
+    let mut fixture = Fixture::new(usage(0.0, 40.0, 0.0, vec![weekly]), DAY).await;
+    let (broken, check) = crate::config::breakable_file();
+    fixture.live = fixture.live.clone().with_user_file(check);
+    fixture.restart();
+    broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    fixture.poll().await;
+    assert!(fixture.sent().is_empty());
+
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    fixture.live.check_user_file();
+    fixture.poll().await;
+    assert_eq!(fixture.sent().len(), 1);
+}
+
 /// Block this thread until `reached` is true. The runtime's other threads go on.
 fn block_until(what: &str, reached: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1624,7 +1643,7 @@ fn a_claude_use_holds_back_the_same_login_unless_both_name_other_organizations()
         let now = Utc::now();
         let reserve = |account, request| {
             journal
-                .reserve_manual_with_grant("claude", account, request, now, Some("grant-a"))
+                .reserve_manual_with_reset("claude", account, request, now, Some("grant-a"))
                 .unwrap()
         };
         reserve(used, "request-one");

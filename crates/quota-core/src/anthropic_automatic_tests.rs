@@ -29,7 +29,7 @@ fn ends_in(hours: i64) -> String {
 fn at_weekly_limit(grants: Vec<Value>, next: Option<&str>) -> String {
     json!({
         "five_hour": {"utilization": 10, "resets_at": ends_in(1)},
-        "seven_day": {"utilization": 100, "resets_at": ends_in(30)},
+        "seven_day": {"utilization": 100, "utilization_precise": 100.0, "resets_at": ends_in(30)},
         "cedar_ember": mock::eligible(grants, next),
     })
     .to_string()
@@ -110,6 +110,31 @@ async fn a_use_names_the_grant_that_ends_first_under_its_own_id() {
     assert_eq!(reply["result"]["credential_ref"], mock::CREDENTIAL_ID);
     assert_eq!(reply["result"]["remaining"], 1);
     assert!(!reply.to_string().contains("grant-first"));
+}
+
+/// Claude rounds up, so its whole 100 alone can stand for 99.1. Neither waiting
+/// work nor a reset that ends within two days uses one on that.
+#[tokio::test]
+async fn a_rounded_100_is_not_the_limit() {
+    for (precise, used) in [
+        (Value::Null, false),
+        (json!(99.1), false),
+        // Not this window's figure.
+        (json!(1.0), false),
+        (json!(100.0), true),
+    ] {
+        let usage = at_weekly_limit(vec![weekly("grant-w", 40)], None);
+        let mut usage: Value = serde_json::from_str(&usage).unwrap();
+        usage["seven_day"]["utilization_precise"] = precise.clone();
+        let fixture = Fixture::new(when_work_stops(), usage.to_string()).await;
+        fixture.registry.apply_saved_reset_rule("claude").await;
+        assert_eq!(fixture.sent().len(), usize::from(used), "{precise}");
+        if !used {
+            let answer = fixture.ask().await.to_reply();
+            assert_eq!(answer["result"]["reason"], "account_has_room", "{precise}");
+            assert!(fixture.sent().is_empty(), "{precise}");
+        }
+    }
 }
 
 /// Claude refuses every grant but the one it names next.

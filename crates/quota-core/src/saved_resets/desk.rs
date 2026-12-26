@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -531,6 +531,7 @@ impl Registry {
         let routing_called = Arc::clone(&self.saved_resets.routing_called);
         let name = provider.to_owned();
         let gate: Gate = Arc::new(move || {
+            config.check_user_file();
             let choice = config.saved_reset_policy(&name).rule().choice;
             let allowed = match needs {
                 SavedResetUse::WhenWorkStops => choice == SavedResetUse::WhenWorkStops,
@@ -638,20 +639,9 @@ impl Registry {
         if due.is_empty() {
             return;
         }
-        let listed_versions = self
-            .vault_handle_loader
-            .as_ref()
-            .filter(|loader| loader.enumeration_failure().is_none())
-            .and_then(|loader| loader.snapshot())
-            .map(|listing| {
-                let rows = listing.rows.iter();
-                rows.map(|row| (row.credential_id.clone(), row.record_version))
-                    .collect()
-            })
-            .unwrap_or_default();
         let stop = CancellationToken::new();
         let all = due.len();
-        let fetches = self.run_fetches(due, all, &listed_versions, &stop, refresh::FETCH_DEADLINE);
+        let fetches = self.run_fetches(due, all, &stop, refresh::FETCH_DEADLINE);
         tokio::pin!(fetches);
         if tokio::time::timeout(patience, &mut fetches).await.is_err() {
             stop.cancel();
@@ -974,7 +964,8 @@ impl Registry {
         again.then_some((index, needs, may_use_reset))
     }
 
-    /// Use the reset that ends first of those that would end unused.
+    /// Use the reset that ends first of those that would end unused. Of several
+    /// that end together, the one whose limit comes back last.
     async fn use_before_expiry<'a>(
         &self,
         provider: &str,
@@ -992,7 +983,7 @@ impl Registry {
             max_age: FRESH_FOR,
             now,
         };
-        let mut chosen: Option<(&Seat, super::HeldReset)> = None;
+        let mut chosen: Option<(&Seat, super::HeldReset, Option<DateTime<Utc>>)> = None;
         for seat in seats {
             let lane = seat.lane(FRESH_FOR, started);
             let decided = decide::decide_before_expiry(&terms, &lane, None);
@@ -1008,15 +999,19 @@ impl Registry {
                 journal.announce_withheld(key, line.as_deref());
             }
             if let Some(Ok(reset)) = decided {
-                if chosen
-                    .as_ref()
-                    .is_none_or(|(_, first)| reset.ends_at < first.ends_at)
-                {
-                    chosen = Some((seat, reset));
+                let back = decide::brought_back(terms.provider, seat.reading()?, &reset)
+                    .iter()
+                    .filter_map(|window| window.resets_at)
+                    .max();
+                if chosen.as_ref().is_none_or(|(_, first, first_back)| {
+                    reset.ends_at < first.ends_at
+                        || (reset.ends_at == first.ends_at && back > *first_back)
+                }) {
+                    chosen = Some((seat, reset, back));
                 }
             }
         }
-        let (seat, reset) = chosen?;
+        let (seat, reset, _) = chosen?;
         let windows = decide::brought_back(terms.provider, seat.reading()?, &reset);
         let age = seat.age(started).unwrap_or_default();
         let decided_on = grounds::describe(&reset, &windows, age);
@@ -1089,7 +1084,7 @@ fn bounds(
     journal: &ResetCoordinator,
     provider: &str,
     seats: &[Seat],
-    now: chrono::DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Option<Bounds> {
     let keys = seats.iter().filter_map(|seat| seat.key.as_deref());
     journal.automatic_bounds(provider, keys, now).ok()

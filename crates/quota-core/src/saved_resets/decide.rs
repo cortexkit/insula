@@ -16,7 +16,7 @@ use super::wire::{Reason, Refusal};
 use crate::codex_resets::{CREDIT_SAFETY_MARGIN_SECS, USED_FLOOR_PERCENT};
 use crate::model::saved_reset_kind;
 
-/// A window is at its limit from here. Claude states whole percents.
+/// A window is at its limit from here.
 const FULL_PERCENT: f64 = 100.0;
 
 /// The least wait that an answer names when a limit's stated time has passed
@@ -42,9 +42,12 @@ impl Provider {
     /// room.
     ///
     /// For ChatGPT only OpenAI's own statement counts, never a percent. The
-    /// percents only tell which window it is; when none is full the list is
-    /// empty, and then nobody knows when the account comes back. For Claude,
-    /// `models` are the model weeks that the waiting work counts against.
+    /// percents only tell which window it is. When none is full it's the only
+    /// one, and with several the list is empty, because then nobody knows when
+    /// the account comes back. For Claude,
+    /// `models` are the model weeks that the waiting work counts against, and a
+    /// 100 counts only as Claude's exact figure: rounded up it can still have
+    /// room, so the account counts as one with room.
     fn at_limit<'a>(
         self,
         reading: &'a LimitReading,
@@ -55,7 +58,13 @@ impl Provider {
             .iter()
             .filter(|window| window.used_percent >= FULL_PERCENT);
         match self {
-            Self::ChatGpt => (reading.limit_reached == Some(true)).then(|| full.collect()),
+            Self::ChatGpt => (reading.limit_reached == Some(true)).then(|| {
+                let full: Vec<_> = full.collect();
+                match reading.windows.as_slice() {
+                    [only] if full.is_empty() => vec![only],
+                    _ => full,
+                }
+            }),
             Self::Claude => {
                 let full: Vec<_> = full
                     .filter(|window| match &window.kind {
@@ -64,7 +73,7 @@ impl Provider {
                         LimitKind::Other => false,
                     })
                     .collect();
-                (!full.is_empty()).then_some(full)
+                (!full.is_empty() && full.iter().all(|window| window.exact)).then_some(full)
             }
         }
     }

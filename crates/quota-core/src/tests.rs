@@ -10947,6 +10947,10 @@ async fn assert_timeout_keeps_label(observed_version: u64) {
         Ok(timeout_test_listing(1)),
     )
     .await;
+    assert_timeout_keeps_label_in(&after);
+}
+
+fn assert_timeout_keeps_label_in(after: &crate::UsageSnapshot) {
     let entry = &after.entries[0];
     assert_eq!(entry.account.as_deref(), Some("test-account"));
     assert!(entry.usage.is_some());
@@ -10958,7 +10962,7 @@ async fn assert_timeout_keeps_label(observed_version: u64) {
             .and_then(|stale| stale.class.as_deref()),
         Some("upstream_failed")
     );
-    assert_eq!(complete_set(&after), vec!["claude"]);
+    assert_eq!(complete_set(after), vec!["claude"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -10993,14 +10997,14 @@ async fn timeout_without_vault_version_evidence_withholds_label() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn vault_timeout_with_retained_listing_withholds_label() {
+async fn vault_timeout_while_the_listing_fails_goes_by_the_last_good_one() {
     let after = timeout_after_listing(
         CredentialHandle::scoped(TIMEOUT_TEST_CREDENTIAL, "oauth"),
         Some(1),
         Err(VaultGetError::Transient),
     )
     .await;
-    assert_timeout_withholds_label(&after);
+    assert_timeout_keeps_label_in(&after);
 }
 
 fn defer_provider_slots(registry: &Registry, provider: &str, delay: Duration) {
@@ -12737,7 +12741,7 @@ impl Drop for CodexVaultAndLocalLogin {
 }
 
 #[tokio::test]
-async fn two_codex_vault_readings_fail_closed_to_the_healthy_local_login() {
+async fn without_the_vault_the_local_login_serves_its_account_and_the_other_stays_as_stale() {
     let fixture = CodexVaultAndLocalLogin::with_vault_accounts(
         "codex-two-vault-lanes-disconnected",
         "acct-a",
@@ -12771,12 +12775,15 @@ async fn two_codex_vault_readings_fail_closed_to_the_healthy_local_login() {
     tick(&fixture.registry).await;
     let unavailable = fixture.registry.get_usage(Some("codex")).await;
     assert_eq!(used(&unavailable, "acct-a"), Some(21.0));
-    assert!(!unavailable
-        .iter()
-        .any(|row| row.account.as_deref() == Some("acct-b")));
-    assert!(unavailable
-        .iter()
-        .any(|row| row.account.is_none() && row.error.is_some()));
+    assert_eq!(used(&unavailable, "acct-b"), Some(62.0));
+    let stale = |account| {
+        let row = unavailable
+            .iter()
+            .find(|row| row.account.as_deref() == Some(account));
+        row.is_some_and(|row| row.stale.is_some())
+    };
+    assert!(stale("acct-b") && !stale("acct-a"), "{unavailable:?}");
+    assert_eq!(unavailable.len(), 2, "{unavailable:?}");
 }
 
 /// A host that keeps every codex account in the vault and has no local login
@@ -14204,17 +14211,28 @@ fn live_config_codex_home(
 
 #[tokio::test]
 async fn codex_resets_automatic_consume_names_earliest_credit() {
-    let (body, _) = automatic_consume_with_two_credits().await;
+    let (body, _) = consume_with_two_credits(false).await;
     assert_eq!(body["credit_id"], "credit-early", "consume body: {body}");
 }
 
 #[tokio::test]
 async fn codex_resets_automatic_consume_leaves_later_credit() {
-    let (_, remaining) = automatic_consume_with_two_credits().await;
+    let (_, remaining) = consume_with_two_credits(false).await;
     assert_eq!(remaining, ["credit-late"], "remaining credit after consume");
 }
 
-async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'static str>) {
+/// Without a name OpenAI chooses, and the one that ends first can be lost.
+#[tokio::test]
+async fn a_press_for_a_chatgpt_reset_names_the_credit_that_ends_first() {
+    let (body, remaining) = consume_with_two_credits(true).await;
+    assert_eq!(
+        body,
+        serde_json::json!({"redeem_request_id": "phone-request-0001", "credit_id": "credit-early"})
+    );
+    assert_eq!(remaining, ["credit-late"]);
+}
+
+async fn consume_with_two_credits(by_hand: bool) -> (serde_json::Value, Vec<&'static str>) {
     let temp = ResetTempDir::new("automatic-credit-id");
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -14290,7 +14308,7 @@ async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'stati
     let journal = temp.journal();
     let provider = crate::codex::CodexProvider::new_for_test(
         crate::config::CodexConfig {
-            auto_use_resets: 3600,
+            auto_use_resets: if by_hand { 0 } else { 3600 },
             ..crate::config::CodexConfig::default()
         },
         None,
@@ -14303,6 +14321,18 @@ async fn automatic_consume_with_two_credits() -> (serde_json::Value, Vec<&'stati
     tokio::time::timeout(Duration::from_secs(15), tick(&registry))
         .await
         .expect("the automatic refresh must finish");
+    if by_hand {
+        registry
+            .use_saved_reset(
+                "codex",
+                "live-config-account",
+                None,
+                "phone-request-0001",
+                None,
+            )
+            .await
+            .unwrap();
+    }
     let result = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("one consume after the usage and credits reads")
@@ -14644,6 +14674,50 @@ async fn an_unreadable_config_file_never_arms_redemption() {
     tokio::time::timeout(Duration::from_secs(10), http_server)
         .await
         .expect("one usage read")
+        .unwrap();
+}
+
+/// The daemon goes on delivering the approved settings when somebody breaks the
+/// file by hand. Nobody has looked at the file since, so the tick has to.
+#[tokio::test]
+async fn a_broken_settings_file_stops_the_older_chatgpt_setting() {
+    let temp = ResetTempDir::new("managed-broken-file");
+    let (broken, check) = crate::config::breakable_file();
+    let live = crate::config::LiveQuotaConfig::daemon_managed().with_user_file(check);
+    let armed = serde_json::json!({"codex": {"auto_use_resets": 3600}});
+    live.apply_managed(Ok(serde_json::from_value(armed).unwrap()));
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let http_server = spawn_walled_usage_server(listener, 2);
+    let transport = Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
+        ConsumeOutcome::Reset,
+    )));
+    let reset_transport: Arc<dyn ResetTransport> = transport.clone();
+    let provider = crate::codex::CodexProvider::new_for_test(
+        live.clone(),
+        None,
+        reset_transport,
+        Arc::new(ResetCoordinator::new(temp.journal()).unwrap()),
+        VaultHandleLoader::default(),
+        live_config_codex_home(&temp, address),
+    );
+    let registry = Registry::new(vec![Box::new(provider)]);
+
+    broken.store(true, Ordering::SeqCst);
+    tick(&registry).await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+
+    broken.store(false, Ordering::SeqCst);
+    live.check_user_file();
+    force_due(&registry, "codex");
+    tick(&registry).await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(10), http_server)
+        .await
+        .expect("one usage read per tick")
         .unwrap();
 }
 

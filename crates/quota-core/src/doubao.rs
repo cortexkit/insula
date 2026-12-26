@@ -29,6 +29,7 @@
 //! `parseResetTime`), including which headers are enough to publish a window. Ark's
 //! request-rate pool maps to `primary` with no known `window_minutes`.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -79,6 +80,9 @@ const SIGNING_SERVICE: &str = "ark";
 const SIGNING_TERMINATOR: &str = "request";
 const SIGNED_HEADERS: &str = "content-type;host;x-content-sha256;x-date";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an answer to the Ark probe is used. The probe is a model request, so
+/// it can use up quota or cost money.
+const PROBE_INTERVAL_SECS: i64 = 15 * 60;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -706,8 +710,24 @@ fn headers_to_snapshot(response: &HttpResponse) -> DoubaoHeaderSnapshot {
     }
 }
 
+/// What the last answered Ark probe said, a failure to read it included.
+struct ArkAnswer {
+    api_key: String,
+    /// By the wall clock, so that a sleep of the computer counts.
+    asked_at: DateTime<Utc>,
+    usage: Result<Usage, FetchError>,
+}
+
+impl ArkAnswer {
+    fn holds_for(&self, api_key: &str, now: DateTime<Utc>) -> bool {
+        let age = (now - self.asked_at).num_seconds();
+        self.api_key == api_key && (0..PROBE_INTERVAL_SECS).contains(&age)
+    }
+}
+
 pub struct DoubaoProvider {
     http: reqwest::Client,
+    ark_answer: Mutex<Option<ArkAnswer>>,
     ark_url: String,
     coding_plan_url: String,
     agent_plan_url: String,
@@ -717,18 +737,23 @@ impl DoubaoProvider {
     pub fn new() -> Self {
         Self {
             http: crate::http::provider_client(),
+            ark_answer: Mutex::new(None),
             ark_url: API_URL.to_string(),
             coding_plan_url: CODING_PLAN_API_URL.to_string(),
             agent_plan_url: AGENT_PLAN_API_URL.to_string(),
         }
     }
 
-    async fn fetch_usage(&self, credentials: Credentials) -> Result<Usage, FetchError> {
+    /// The usage, and when it was asked for.
+    async fn fetch_usage(
+        &self,
+        credentials: Credentials,
+    ) -> Result<(Usage, DateTime<Utc>), FetchError> {
         match credentials {
             Credentials::SigningPair(pair, api_key) => {
                 self.fetch_plans(&pair, api_key.as_deref()).await
             }
-            Credentials::ArkKey(api_key) => self.fetch_ark_usage(&self.ark_url, &api_key).await,
+            Credentials::ArkKey(api_key) => self.ark_usage(&api_key).await,
         }
     }
 
@@ -740,14 +765,15 @@ impl DoubaoProvider {
         &self,
         pair: &SigningCredentials,
         api_key: Option<&str>,
-    ) -> Result<Usage, FetchError> {
+    ) -> Result<(Usage, DateTime<Utc>), FetchError> {
+        let asked_at = Utc::now();
         let (coding, agent) = tokio::join!(
             fetch_coding_plan(&self.http, &self.coding_plan_url, pair),
             fetch_agent_plan(&self.http, &self.agent_plan_url, pair),
         );
         let without_plans = match (coding, agent) {
             (Ok(coding), Ok(agent)) => match combine_plans(coding, agent) {
-                Some(usage) => return Ok(usage),
+                Some(usage) => return Ok((usage, asked_at)),
                 None => FetchError::NoQuotaReported(
                     "this Volcengine account has no active Coding Plan or Agent Plan".to_string(),
                 ),
@@ -764,23 +790,64 @@ impl DoubaoProvider {
             (Err(error), _) | (_, Err(error)) => error,
         };
         match api_key {
-            Some(api_key) => self.fetch_ark_usage(&self.ark_url, api_key).await,
+            Some(api_key) => self.ark_usage(api_key).await,
             None => Err(without_plans),
         }
     }
 
+    /// The Ark key's quota, from the last answer while that is recent enough.
+    async fn ark_usage(&self, api_key: &str) -> Result<(Usage, DateTime<Utc>), FetchError> {
+        let now = Utc::now();
+        let held = self
+            .ark_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|answer| answer.holds_for(api_key, now))
+            .map(|answer| answer.usage.clone().map(|usage| (usage, answer.asked_at)));
+        match held {
+            Some(answer) => answer,
+            None => {
+                let usage = self.fetch_ark_usage(&self.ark_url, api_key).await?;
+                Ok((usage, now))
+            }
+        }
+    }
+
+    /// Hold what a probe said that Ark answered as a model request. One that
+    /// failed before that is asked again after the usual pause.
+    fn hold_ark_answer(
+        &self,
+        api_key: &str,
+        asked_at: DateTime<Utc>,
+        usage: Result<Usage, FetchError>,
+    ) -> Result<Usage, FetchError> {
+        let answer = ArkAnswer {
+            api_key: api_key.to_string(),
+            asked_at,
+            usage: usage.clone(),
+        };
+        *self
+            .ark_answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        usage
+    }
+
     async fn fetch_ark_usage(&self, api_url: &str, api_key: &str) -> Result<Usage, FetchError> {
+        let asked_at = Utc::now();
         let mut last_error: Option<FetchError> = None;
         for model in PROBE_MODELS {
             match probe_model(&self.http, api_url, api_key, model).await {
                 Ok(response) => {
                     let headers = headers_to_snapshot(&response);
-                    if response.status == 200 && headers.states_none_left() {
-                        return self
-                            .recheck_none_left(api_url, api_key, model, &headers)
-                            .await;
-                    }
-                    return normalize_usage(&headers, response.status);
+                    let usage = if response.status == 200 && headers.states_none_left() {
+                        self.recheck_none_left(api_url, api_key, model, &headers)
+                            .await
+                    } else {
+                        normalize_usage(&headers, response.status)
+                    };
+                    return self.hold_ark_answer(api_key, asked_at, usage);
                 }
                 Err(err) => {
                     if let FetchError::Upstream(ref msg) = err {
@@ -842,13 +909,18 @@ impl UsageProvider for DoubaoProvider {
     }
 
     async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
-        let result: Result<ProviderUsage, FetchError> = async {
+        let result = async {
             let credentials = configured_credentials(|key| std::env::var_os(key))?;
-            let usage = self.fetch_usage(credentials).await?;
-            Ok(ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage))
+            self.fetch_usage(credentials).await
         }
         .await;
-        FetchAttempt::from_provider_usage(result)
+        match result {
+            Ok((usage, asked_at)) => {
+                let entry = ProviderUsage::healthy(PROVIDER_NAME, None, "api", usage);
+                FetchAttempt::from_provider_usage(Ok(entry)).with_value_observed_at(asked_at)
+            }
+            Err(error) => FetchAttempt::from_provider_usage(Err(error)),
+        }
     }
 }
 
@@ -1314,6 +1386,65 @@ mod tests {
         }
     }
 
+    /// The probe is a model request, so its answer is used for 15 minutes, with
+    /// the time it was asked at. That also holds for an answer without a quota.
+    #[tokio::test]
+    async fn an_answered_probe_is_not_repeated_for_fifteen_minutes() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let some_left = NONE_LEFT.replace("requests: 0", "requests: 750");
+        for headers in [some_left, String::new()] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let mut provider = DoubaoProvider::new();
+            provider.ark_url = format!("http://{}/", listener.local_addr().unwrap());
+            let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = std::sync::Arc::clone(&probes);
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    crate::loopback::read_request(&mut stream).await;
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let sent = || probes.load(std::sync::atomic::Ordering::SeqCst);
+            let ask = |key: &str| provider.fetch_usage(Credentials::ArkKey(key.to_string()));
+            let age = |minutes: i64| {
+                let mut held = provider.ark_answer.lock().unwrap();
+                held.as_mut().unwrap().asked_at -= chrono::Duration::minutes(minutes);
+            };
+
+            let first = ask("fixture-key").await;
+            assert_eq!(sent(), 1);
+            age(14);
+            let second = ask("fixture-key").await;
+            assert_eq!(sent(), 1, "the answer is 14 minutes old");
+            match (first, second) {
+                (Ok((first, asked)), Ok((second, again))) => {
+                    assert_eq!(first, second);
+                    // It keeps the time of its request, here set back by 14 minutes.
+                    assert!(asked - again > chrono::Duration::minutes(13));
+                }
+                (Err(first), Err(second)) => {
+                    assert_eq!(first.error_class(), "decode_failed");
+                    assert_eq!(second.error_class(), "decode_failed");
+                }
+                other => panic!("{other:?}"),
+            }
+            age(1);
+            let _ = ask("fixture-key").await;
+            assert_eq!(sent(), 2, "the answer is 15 minutes old");
+            let _ = ask("another-key").await;
+            assert_eq!(sent(), 3, "another key has its own quota");
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn the_recheck_asks_the_model_that_answered() {
         let (_, models) = ark_answers(&[(404, ""), (200, NONE_LEFT), (429, "")]).await;
@@ -1519,7 +1650,7 @@ mod tests {
             ) => result.expect("both plans must be asked at the same time"),
             () = server => unreachable!("the server never finishes"),
         };
-        (result, ark_asked)
+        (result.map(|(usage, _)| usage), ark_asked)
     }
 
     #[tokio::test]

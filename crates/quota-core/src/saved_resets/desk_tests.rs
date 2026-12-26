@@ -94,6 +94,7 @@ impl UsageProvider for Shared {
             windows: vec![LimitWindow {
                 kind: LimitKind::Week,
                 used_percent: account.week_used,
+                exact: true,
                 resets_at: Some(
                     Utc::now() + chrono::Duration::seconds((account.back_in_hours * 3600.0) as i64),
                 ),
@@ -124,7 +125,8 @@ impl UsageProvider for Shared {
                 account_id,
                 request_id,
                 Utc::now(),
-                Some("by-hand"),
+                // As for ChatGPT when the list couldn't be read.
+                (stand.provider == "claude").then_some("by-hand"),
                 |request_id, reset| async move {
                     let reset = reset.unwrap_or_default();
                     stand
@@ -484,6 +486,7 @@ fn the_log_names_every_window_that_decided_and_no_id() {
     let window = |kind, resets_at| LimitWindow {
         kind,
         used_percent: 100.0,
+        exact: true,
         resets_at,
     };
     let mut reset = held("claude", "secret-id", 1);
@@ -930,6 +933,37 @@ async fn switched_to_by_hand_after_the_decision_nothing_is_sent() {
     }
 }
 
+/// The file breaks after the decision, and nobody has looked at it since.
+#[tokio::test(start_paused = true)]
+async fn a_settings_file_broken_after_the_decision_stops_the_use() {
+    for provider in PROVIDERS {
+        let mut account = at_limit(provider, "ra");
+        account.resets = vec![held(provider, "ra", 1)];
+        let mut fixture = Fixture::new(provider, "when_work_stops", &[(A, account)]).await;
+        let (broken, check) = crate::config::breakable_file();
+        fixture.config = fixture.config.clone().with_user_file(check);
+        fixture.start().await;
+        let break_it = || {
+            let broken = Arc::clone(&broken);
+            let change = move || broken.store(true, Ordering::SeqCst);
+            *lock(&fixture.stand.before_sending) = Some(Box::new(change));
+        };
+        break_it();
+        assert_eq!(fixture.word().await, "switched_off", "{provider}");
+        broken.store(false, Ordering::SeqCst);
+        fixture.config.check_user_file();
+        break_it();
+        fixture.registry.apply_saved_reset_rule(provider).await;
+        assert!(lock(&fixture.stand.before_sending).is_none());
+        assert!(fixture.sent().is_empty(), "{provider}");
+        assert!(fixture.journal().is_empty(), "{provider}");
+
+        broken.store(false, Ordering::SeqCst);
+        fixture.config.check_user_file();
+        assert_eq!(fixture.word().await, "used", "{provider}");
+    }
+}
+
 /// Routing calls for the first time just after insula has decided by itself.
 #[tokio::test(start_paused = true)]
 async fn when_routing_calls_after_insulas_own_decision_nothing_is_sent() {
@@ -1261,8 +1295,8 @@ async fn repeats_become_rarer() {
     }
 }
 
-/// A manual ChatGPT press names no credit, so insula can't repeat it. It holds
-/// back for its half hour and then no longer.
+/// A ChatGPT press that named no credit, because the list couldn't be read, can't
+/// be repeated by insula. It holds back for its half hour and then no longer.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_manual_press_does_not_block_the_account_for_good() {
     let accounts = [(A, at_limit("codex", "ra"))];
@@ -1390,6 +1424,32 @@ async fn a_reset_that_ends_soon_is_used_whether_others_have_room_or_not() {
         let fixture = Fixture::new(provider, "by_hand", &[(A, account)]).await;
         fixture.next_turn().await;
         assert!(fixture.sent().is_empty(), "{provider} by hand");
+    }
+}
+
+/// Of two resets that end at the same moment, the one goes first whose account's
+/// limit comes back later, in whichever order the accounts are listed.
+#[tokio::test(start_paused = true)]
+async fn of_resets_that_end_together_the_longest_wait_goes_first() {
+    for provider in PROVIDERS {
+        let first = held(provider, "short", 1);
+        let mut second = held(provider, "long", 1);
+        second.ends_at = first.ends_at;
+        let ending = |reset, back_in_hours| {
+            let mut account = with_room();
+            account.back_in_hours = back_in_hours;
+            account.resets = vec![reset];
+            account
+        };
+        let (short, long) = (ending(first, 20.0), ending(second, 90.0));
+        for accounts in [
+            [(A, short.clone()), (B, long.clone())],
+            [(A, long.clone()), (B, short.clone())],
+        ] {
+            let fixture = Fixture::new(provider, "before_expiry", &accounts).await;
+            fixture.next_turn().await;
+            assert_eq!(fixture.resets_sent(), ["long"], "{provider}");
+        }
     }
 }
 

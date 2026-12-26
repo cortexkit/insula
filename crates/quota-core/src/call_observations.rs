@@ -218,6 +218,7 @@ impl Registry {
             // `five_hour: null`, and a 5-hour header on a model call must not
             // bring back a window that limit no longer has.
             let mut matched = false;
+            let (mut new_period, mut full) = (false, false);
             for (index, held) in [&mut usage.primary, &mut usage.secondary]
                 .into_iter()
                 .enumerate()
@@ -227,7 +228,13 @@ impl Registry {
                         matching_window(&windows, held, index, &observation.provider)
                     {
                         let poll_used_percent = &mut next.poll_window_used_percent[index];
+                        let polled = *poll_used_percent;
                         take_reply(held, update, incoming, poll_used_percent)?;
+                        if polled.is_some() && poll_used_percent.is_none() {
+                            new_period = true;
+                        } else if polled.is_some_and(|polled| polled < 100.0) {
+                            full |= update.used_percent >= 100.0;
+                        }
                         next.window_replied_at[index] = Some(incoming);
                         matched = true;
                     }
@@ -235,6 +242,15 @@ impl Registry {
             }
             if !matched {
                 continue;
+            }
+            if new_period {
+                next.full_reply = refresh::FullReply::Unseen;
+            }
+            if full
+                && observation.provider == "claude"
+                && next.full_reply == refresh::FullReply::Unseen
+            {
+                next.full_reply = refresh::FullReply::WaitsForPoll;
             }
             // A full reply revokes the poll's promise of spare capacity. Only
             // a poll may decide a saved reset will lift the wall; a report can
@@ -609,6 +625,57 @@ mod tests {
         ] {
             assert_eq!(only_rounded(held, update), repeats, "{held} then {update}");
         }
+    }
+
+    /// The poll says 99.1 and a reply 100, which is that figure rounded up. The
+    /// next poll then comes at the ordinary pace, and only that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_reply_is_checked_by_one_poll_at_the_ordinary_pace() {
+        struct AlmostFull(
+            std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+            tokio::time::Instant,
+        );
+        #[async_trait::async_trait]
+        impl UsageProvider for AlmostFull {
+            fn name(&self) -> &str {
+                "claude"
+            }
+            fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
+                Ok(vec![CredentialHandle::scoped(
+                    "oauth:claude:synthetic",
+                    "oauth",
+                )])
+            }
+            async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
+                let minute = self.1.elapsed().as_secs() as i64 / 60;
+                self.0.lock().unwrap().push(minute);
+                let mut entry = poll_entry();
+                let usage = entry.usage.as_mut().unwrap();
+                let five_hours = usage.primary.as_mut().unwrap();
+                five_hours.used_percent = 20.4;
+                five_hours.resets_at = Some("2026-09-26T03:40:00Z".into());
+                let week = usage.secondary.as_mut().unwrap();
+                week.used_percent = 99.1;
+                week.resets_at = Some("2026-09-30T04:00:00Z".into());
+                let at = DateTime::from_timestamp_millis(STAMP + minute * 60_000 - 500).unwrap();
+                FetchAttempt::from_provider_usage(Ok(entry)).with_value_observed_at(at)
+            }
+        }
+        let polls = std::sync::Arc::default();
+        let registry = Registry::new(vec![Box::new(AlmostFull(
+            std::sync::Arc::clone(&polls),
+            tokio::time::Instant::now(),
+        ))]);
+        for minute in 0..19 {
+            registry.refresh_tick(&CancellationToken::new()).await;
+            let reply = observation(STAMP + minute * 60_000);
+            let result = registry.observe_calls(ObservationWriter::Broca, vec![reply]);
+            assert_eq!(result.accepted, 1, "minute {minute}: {:?}", result.ignored);
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        // The one for the full reply comes after three minutes, the next one 15
+        // minutes later, although each reply says 100 again.
+        assert_eq!(*polls.lock().unwrap(), [0, 3, 18]);
     }
 
     /// Between two polls that say 20.4, a reply's 0.21 must not show as 21.

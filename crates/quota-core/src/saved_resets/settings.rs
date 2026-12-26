@@ -56,6 +56,10 @@ impl SavedResetChoice {
         self == Self::Absent
     }
 
+    pub(crate) fn uses_resets_by_itself(self) -> bool {
+        matches!(self, Self::Set(choice) if choice.before_expiry())
+    }
+
     /// The choice as log lines show it.
     pub(crate) fn word(self) -> &'static str {
         match self {

@@ -342,11 +342,13 @@ async fn a_use_by_hand_wakes_the_refresher() {
     refresher.await.unwrap();
 }
 
-/// A vault with one Claude sign-in. Its list always answers; a read answers as
-/// the test says.
+/// A vault with one Claude sign-in. A read answers as the test says, and so does
+/// the list.
 #[derive(Default)]
 struct OneSignIn {
     fails_with: Mutex<Option<VaultGetError>>,
+    /// The answer to a listing, when it isn't the ordinary one.
+    listing: Mutex<Option<Result<ScopedSnapshot, VaultGetError>>>,
     reads: AtomicUsize,
 }
 
@@ -373,10 +375,13 @@ impl CredentialSource for OneSignIn {
     }
 
     async fn list_scoped(&self) -> Result<ScopedSnapshot, VaultGetError> {
-        Ok(scoped_snapshot(
-            1,
-            vec![scoped_row(Self::ID, "oauth", 1, "active")],
-        ))
+        let listing = self.listing.lock().unwrap().clone();
+        listing.unwrap_or_else(|| {
+            Ok(scoped_snapshot(
+                1,
+                vec![scoped_row(Self::ID, "oauth", 1, "active")],
+            ))
+        })
     }
 }
 
@@ -449,6 +454,65 @@ async fn a_vault_that_could_not_be_read_is_asked_again_within_seconds() {
             let rows = registry.get_usage(None).await;
             assert!(rows[0].usage.is_some(), "{error:?} {round}");
         }
+    }
+}
+
+/// A vault that is busy, silent, locked or away says nothing against the sign-in,
+/// so its account stays, marked as stale. That goes by the listing: the record has
+/// the version that was read, or a newer one of the same account, as after a
+/// renewed token. A verdict on the sign-in and another account end it.
+#[tokio::test(start_paused = true)]
+async fn an_account_stays_as_stale_while_the_vault_withholds_its_sign_in() {
+    use VaultGetError::*;
+    let same = scoped_row_for_account(OneSignIn::ID, "oauth", "acct-1");
+    let renewed = ScopedRowState {
+        record_version: 2,
+        ..same.clone()
+    };
+    let replaced = ScopedRowState {
+        record_version: 2,
+        ..scoped_row_for_account(OneSignIn::ID, "oauth", "acct-2")
+    };
+    let unnamed = scoped_row(OneSignIn::ID, "oauth", 2, "active");
+    let listed = |row: &ScopedRowState| Ok(scoped_snapshot(1, vec![row.clone()]));
+    let cases = [
+        (Transient, listed(&same), true),
+        (Unreachable, listed(&same), true),
+        (Locked, listed(&same), true),
+        (Unavailable, listed(&same), true),
+        (Transient, listed(&renewed), true),
+        // The vault can't be listed either: its last good listing counts.
+        (Unreachable, Err(Unreachable), true),
+        (Locked, Err(Locked), true),
+        (Transient, listed(&replaced), false),
+        (Transient, listed(&unnamed), false),
+        (Corrupt, listed(&same), false),
+        (AuthRequired, listed(&same), false),
+    ];
+    for (error, listing, stays) in cases {
+        let case = format!("{error:?} {listing:?}");
+        let vault = Arc::new(OneSignIn::default());
+        *vault.listing.lock().unwrap() = Some(listed(&same));
+        let source: Arc<dyn CredentialSource> = vault.clone();
+        let loader = Arc::new(VaultHandleLoader::default());
+        let provider = ReadsVault {
+            source: Arc::clone(&source),
+            loader: Arc::clone(&loader),
+        };
+        let registry = scoped_registry(vec![Box::new(provider)], loader, source);
+        tick(&registry).await;
+        assert!(registry.get_usage(None).await[0].stale.is_none(), "{case}");
+
+        *vault.fails_with.lock().unwrap() = Some(error);
+        *vault.listing.lock().unwrap() = Some(listing);
+        tokio::time::advance(Duration::from_secs(180)).await;
+        tick(&registry).await;
+        let rows = registry.get_usage(None).await;
+        assert_eq!(rows.len(), 1, "{case}");
+        let row = &rows[0];
+        assert_eq!(row.usage.is_some(), stays, "{case}");
+        assert_eq!(row.stale.is_some(), stays, "{case}");
+        assert_eq!(row.account.as_deref(), stays.then_some("acct-1"), "{case}");
     }
 }
 

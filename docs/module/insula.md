@@ -1,6 +1,6 @@
 # Usage Limits
 
-Usage Limits shows how much of each AI plan you have used, when each limit resets, and how much prepaid credit is left, for every account you use with CortexKit. It asks the providers in the background, so the apps, the command line and the other modules get an answer at once. If Doubao is configured with only an Ark API key, Usage Limits reads the quota from the headers of a tiny model request that asks for one output token.
+Usage Limits shows how much of each AI plan you have used, when each limit resets, and how much prepaid credit is left, for every account you use with CortexKit. It asks the providers in the background, so the apps, the command line and the other modules get an answer at once. If Doubao is configured with only an Ark API key, Usage Limits reads the quota every 15 minutes from the headers of a tiny model request that asks for one output token. Doubao can count or charge that request like any other.
 
 ## What it does
 
@@ -67,7 +67,7 @@ Not every sign-in in the vault is read. The [list of ids](https://github.com/cor
 
 ## Settings
 
-Change them on the **Usage Limits** page in Settings in Alfonso Desktop. A change applies at once, without a restart. If the settings can't be read, automatic resets are off.
+Change them on the **Usage Limits** page in Settings in Alfonso Desktop. The ones marked "only in the settings file" are in `~/.config/cortexkit/insula.jsonc` (on Windows, `%APPDATA%\cortexkit\insula.jsonc`). A change applies at once, without a restart. If the settings or their file can't be read, automatic resets are off.
 
 ### `/codex/saved_resets`
 
@@ -83,7 +83,7 @@ Once this is set, `/codex/auto_use_resets` and `/codex/redeem_on_account_wall_mi
 
 ### `/claude/saved_resets`
 
-The same choice for Claude, with the same rules. A Claude reset must also bring back the limit that is reached: a weekly or a full reset for the week, a full one for the week and the five hours together, and a session reset for the five hours alone. Claude must say that the reset can be used now.
+The same choice for Claude, with the same rules. A Claude reset must also bring back the limit that is reached: a weekly or a full reset for the week, a full one for the week and the five hours together, and a session reset for the five hours alone. Claude must say that the reset can be used now, and 100% counts as the limit only when Claude states the exact figure.
 
 Once this is set, `/claude/auto_use_resets` has no effect. Default: not set, and that setting works as before.
 
@@ -101,7 +101,7 @@ Only in the settings file. No saved reset is used for a limit that comes back so
 
 ### `/codex/auto_use_resets`
 
-An older setting. It has no effect once `/codex/saved_resets` is set. Lets Usage Limits use a saved ChatGPT reset by itself. The value is a number of seconds, from `0` to `2592000` (30 days). With a value above 0, a reset is used in two cases:
+An older setting, only in the settings file. It has no effect once `/codex/saved_resets` is set. Lets Usage Limits use a saved ChatGPT reset by itself. The value is a number of seconds, from `0` to `2592000` (30 days). With a value above 0, a reset is used in two cases:
 
 - It would expire within that time, and some of the limit is used.
 - Every ChatGPT account has reached its limit. Then the account whose limit would come back last gets the reset.
@@ -110,11 +110,11 @@ At most one reset is used in 10 minutes. Default: `0`, which never uses one.
 
 ### `/codex/redeem_on_account_wall_min_reset_secs`
 
-An older setting. It has no effect once `/codex/saved_resets` is set. Lets an account that has reached its limit use a saved reset even though another account still has room, if its own limit comes back only after at least this many seconds. It works only when `/codex/auto_use_resets` is above 0. Default: `0`, which is off.
+An older setting, only in the settings file. It has no effect once `/codex/saved_resets` is set. Lets an account that has reached its limit use a saved reset even though another account still has room, if its own limit comes back only after at least this many seconds. It works only when `/codex/auto_use_resets` is above 0. Default: `0`, which is off.
 
 ### `/claude/auto_use_resets`
 
-An older setting. It has no effect once `/claude/saved_resets` is set. Lets Usage Limits use a saved Claude reset by itself shortly before it ends. The value is a number of seconds, from `0` to `2592000` (30 days). A reset is used when it ends within that time, Claude says that it can be used now, and some of the limit it restores is used. The account doesn't have to be at its limit.
+An older setting, only in the settings file. It has no effect once `/claude/saved_resets` is set. Lets Usage Limits use a saved Claude reset by itself shortly before it ends. The value is a number of seconds, from `0` to `2592000` (30 days). A reset is used when it ends within that time, Claude says that it can be used now, and some of the limit it restores is used. The account doesn't have to be at its limit.
 
 Claude is sometimes read only every 15 minutes, so set at least `3600` (one hour). `7200` is a good value. A larger one uses resets earlier, not better. Default: `0`, which never uses one.
 
