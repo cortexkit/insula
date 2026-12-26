@@ -86,8 +86,27 @@ pub fn whole_count(value: f64) -> Option<f64> {
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value)
 }
 
-/// Drop any window whose percent is not a number, from every entry about to be
+/// Show use beyond the limit as a full window, in every entry about to be
 /// published.
+///
+/// `usedPercent` is 0 to 100 on the wire, and several providers state overage
+/// as more than 100. `rawUsedPercent` keeps the figure it was given.
+pub fn cap_overage(entries: &mut [ProviderUsage]) {
+    for usage in entries.iter_mut().filter_map(|entry| entry.usage.as_mut()) {
+        for window in windows_mut(usage) {
+            window.used_percent = window.used_percent.min(100.0);
+        }
+    }
+}
+
+/// Whether a used percentage is a reading. Below zero it is an upstream's
+/// marker or a computing error, never a measured use.
+fn is_reading(percent: f64) -> bool {
+    percent.is_finite() && percent >= 0.0
+}
+
+/// Drop any window whose percent is not a number or is below zero, from every
+/// entry about to be published.
 ///
 /// `usedPercent` is a plain `f64` on the wire, and a non-finite one serializes
 /// as `null`. A consumer decoding into a typed struct then fails on the WHOLE
@@ -99,9 +118,9 @@ pub fn whole_count(value: f64) -> Option<f64> {
 /// alternative of substituting a number would state a capacity nobody measured,
 /// and zero in particular would read as an idle account.
 ///
-/// Every division that computes a percent guards its denominator today, so this
-/// is a backstop rather than a live fix. It is here because those guards are one
-/// correct decision per site and this is one decision for all of them, and
+/// Every division that computes a percent guards its denominator today, so for
+/// non-finite percents this is a backstop. It is here because those guards are
+/// one correct decision per site and this is one decision for all of them, and
 /// because the cost of a single missed guard is not a wrong number but a
 /// response no typed consumer can read.
 ///
@@ -111,13 +130,12 @@ pub fn whole_count(value: f64) -> Option<f64> {
 /// dropped one biases that reading DOWNWARD -- an account is reported as having
 /// more headroom than it has, which is the expensive direction.
 ///
-/// Nothing here can currently reach that state, since a non-finite percent needs
-/// a missed denominator guard upstream. The alternative -- an additional wire
-/// field marking the entry as assembled from an incomplete window set -- is a
-/// change to a published shared type with several consumers, and adding a field
-/// that no provider can populate today would be a signal that is almost always
-/// absent. Documented for consumers in `docs/consumer-contract.md` instead, and
-/// worth building the moment this path becomes reachable.
+/// A non-finite percent needs a missed denominator guard, and a negative one a
+/// provider that sends it. The alternative -- an additional wire field marking
+/// the entry as assembled from an incomplete window set -- is a change to a
+/// published shared type with several consumers, for a signal that is almost
+/// always absent. Documented for consumers in `docs/consumer-contract.md`
+/// instead.
 pub fn drop_uncomputable_windows(entries: &mut [ProviderUsage]) {
     for entry in entries {
         let Some(usage) = entry.usage.as_mut() else {
@@ -133,7 +151,7 @@ pub fn drop_uncomputable_windows(entries: &mut [ProviderUsage]) {
         } = usage;
 
         for slot in [primary, secondary, tertiary] {
-            if slot.as_ref().is_some_and(|w| !w.used_percent.is_finite()) {
+            if slot.as_ref().is_some_and(|w| !is_reading(w.used_percent)) {
                 *slot = None;
             }
         }
@@ -142,7 +160,7 @@ pub fn drop_uncomputable_windows(entries: &mut [ProviderUsage]) {
                 if extra
                     .window
                     .as_ref()
-                    .is_some_and(|w| !w.used_percent.is_finite())
+                    .is_some_and(|w| !is_reading(w.used_percent))
                 {
                     extra.window = None;
                 }
@@ -363,6 +381,33 @@ mod tests {
             assert_eq!(window_counts(used, total), expected, "{used} of {total}");
         }
     }
+
+    /// Overage is published as a full window. Where a saved reset already makes
+    /// the published figure 0, `rawUsedPercent` keeps what the provider reported.
+    #[test]
+    fn overage_is_capped_and_the_raw_figure_is_kept() {
+        let mut relaxed = window(0.0);
+        relaxed.raw_used_percent = Some(110.0);
+        let mut entries = vec![ProviderUsage::healthy(
+            "codex",
+            None,
+            "oauth",
+            Usage {
+                primary: Some(window(110.0)),
+                secondary: Some(relaxed),
+                tertiary: Some(window(99.5)),
+                ..Usage::default()
+            },
+        )];
+
+        cap_overage(&mut entries);
+
+        let read: Vec<_> = windows(entries[0].usage.as_ref().unwrap())
+            .map(|window| (window.used_percent, window.raw_used_percent))
+            .collect();
+        assert_eq!(read, [(100.0, None), (0.0, Some(110.0)), (99.5, None)]);
+    }
+
     /// `accountInfo`'s emitted key set is CLOSED, in both directions.
     ///
     /// This type lives in the shared `cortexkit-provider-usage` crate, so a field
@@ -455,7 +500,7 @@ mod tests {
     /// entry lost with it.
     #[test]
     fn a_window_whose_percent_is_not_a_number_is_dropped_alone() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
             let mut entries = vec![
                 ProviderUsage::healthy(
                     "broken",

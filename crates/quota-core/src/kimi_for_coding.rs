@@ -375,22 +375,10 @@ fn parse_reset(value: &str) -> Option<String> {
 }
 
 /// Build a `RateWindow` from a `KimiUsageDetail` (used/limit/remaining + reset).
-/// Returns `None` when the detail has no parseable limit or neither used nor
-/// remaining.
-#[allow(clippy::question_mark)]
+/// Returns `None` when the detail has no parseable limit or neither a usable
+/// used nor a usable remaining.
 fn window_from_detail(detail: &KimiUsageDetail, window_minutes: Option<i64>) -> Option<RateWindow> {
-    let limit = string_or_number(detail.limit.as_ref())?;
-    if limit <= 0 {
-        return None;
-    }
-    let used_percent = if let Some(used) = string_or_number(detail.used.as_ref()) {
-        round_2dp((used as f64 / limit as f64) * 100.0)
-    } else if let Some(remaining) = string_or_number(detail.remaining.as_ref()) {
-        let used = (limit - remaining).max(0);
-        round_2dp((used as f64 / limit as f64) * 100.0)
-    } else {
-        return None;
-    };
+    let used_percent = round_2dp(reliable_count_percent(detail)?);
     let resets_at = pick_reset_field(detail).and_then(parse_reset);
     Some(RateWindow {
         window_kind: None,
@@ -1536,6 +1524,26 @@ mod tests {
                     .used_percent,
                 expected
             );
+        }
+    }
+
+    /// The counters alone follow the same rule: a number below zero is no reading,
+    /// and use beyond the limit is a full window.
+    #[test]
+    fn a_counter_without_a_ratio_is_never_outside_the_range() {
+        let percent = |counts: &str| {
+            let body = format!(r#"{{"usage":{{"limit":100,{counts}}}}}"#);
+            normalize_usage(body.as_bytes()).map(|usage| usage.primary.unwrap().used_percent)
+        };
+        assert_eq!(percent(r#""used":-1,"remaining":20"#).unwrap(), 80.0);
+        assert_eq!(percent(r#""used":150"#).unwrap(), 100.0);
+        for unusable in [
+            r#""used":-1"#,
+            r#""remaining":101"#,
+            r#""remaining":-9223372036854775808"#,
+        ] {
+            let error = percent(unusable).unwrap_err();
+            assert_eq!(error.error_class(), "decode_failed", "{unusable}");
         }
     }
 

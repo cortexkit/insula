@@ -85,7 +85,7 @@ fn window(
     let used_percent = plan
         .get(percent_key)
         .and_then(Value::as_f64)
-        .filter(|percent| percent.is_finite())
+        .filter(|percent| percent.is_finite() && *percent >= 0.0)
         .ok_or_else(|| FetchError::Decode(format!("langdock: invalid {percent_key}")))?;
     let resets_at = match plan.get(reset_key) {
         None | Some(Value::Null) => None,
@@ -434,6 +434,7 @@ mod tests {
             r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":true,"weeklyUsagePercent":4}}}}}]"#,
             r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":true,"sessionUsagePercent":"5","weeklyUsagePercent":4}}}}}]"#,
             r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":false,"weeklyUsagePercent":"4"}}}}}]"#,
+            r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":false,"weeklyUsagePercent":-1}}}}}]"#,
             r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":false,"weeklyUsagePercent":4,"weeklyResetsAt":"tomorrow"}}}}}]"#,
             r#"[{"result":{"data":{"json":{"planUsage":{"sessionUsageLimitsEnabled":false,"weeklyUsagePercent":4,"weeklyResetsAt":100}}}}}]"#,
         ] {

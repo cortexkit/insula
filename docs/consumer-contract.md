@@ -533,7 +533,8 @@ Reply: `{"result":{"accepted":1,"ignored":[]}}`. Ignored rows carry `reason` and
 | `vouch_mismatch` | missing/wrong Claustrum vouch, or any vouch from another writer |
 
 Claude parses `anthropic-ratelimit-unified-5h-*` and `7d-*`: finite utilization
-fractions become clamped percentages, and epoch-second resets become RFC 3339 Z.
+fractions become percentages of at most 100, one below zero is no reading, and
+epoch-second resets become RFC 3339 Z.
 Its headers state whole percents and its poll states tenths. A whole percent below
 100 that is less than one point from a held tenth keeps the held figure and
 advances only the reading's time.
@@ -1020,10 +1021,11 @@ exactly like a genuine reading. Two kinds of absence exist:
 
 - **not reported by the upstream**: the account has no such limit, or the
   provider does not expose it. Nothing is lost;
-- **reported but unusable**: a window whose percent cannot be represented is
-  dropped rather than published, because a non-finite number serializes as
-  `null` and would fail a typed decode of the whole array. This requires an
-  unguarded division upstream of the check and is not reachable today.
+- **reported but unusable**: a window whose percent is no reading is dropped
+  rather than published. That is a non-finite number, which serializes as
+  `null` and would fail a typed decode of the whole array, or one below zero.
+  Use beyond a limit is a reading: it is published as 100, and no
+  `rawUsedPercent` is added to state the excess.
 
 The same applies to a consumer's own decoder: one that discards a window it
 cannot parse turns *unreadable* into *absent* and reports a smaller number.
