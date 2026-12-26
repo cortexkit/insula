@@ -1306,6 +1306,8 @@ used to read the plan.
 - **`kimi-for-coding`** publishes a weekly window only when the plan has one. Kimi
   still sends an old weekly counter at 0% for a plan without it, and that isn't
   published: `primary` is then absent, and the 5-hour window stays in `secondary`.
+  The vault's `apikey:kimi-code-plan-cn` key reads these same windows when neither
+  of the older Kimi coding key families is listed. The Kimi OAuth login is not used.
 - **`kimi-for-coding`** and **`kimi`** publish the membership's monthly total as
   the named extra `kimi-monthly`, with `windowKind: "monthly"` and no
   `windowMinutes`, whether an API key or a web session supplied it. For

@@ -10652,6 +10652,7 @@ async fn healthy_and_local_slots_issue_no_status_call() {
 fn the_vaults_canonical_credential_ids_route_to_a_provider() {
     for id in [
         "apikey:kimi-for-coding",
+        "apikey:kimi-code-plan-cn",
         "kimi-for-coding",
         "oauth:anthropic",
         "oauth:anthropic:ufuk2",

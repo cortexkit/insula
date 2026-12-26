@@ -101,6 +101,18 @@ const ENUMERATED_UNSUPPORTED: &[(&str, &str)] = &[
         "apikey:zhipuai",
         "the personal balance host is not listed for this key",
     ),
+    (
+        "oauth:kimi",
+        "quota endpoint support for the OAuth token is not established",
+    ),
+    (
+        "apikey:moonshot",
+        "an inference key is not a Kimi Coding Plan key",
+    ),
+    (
+        "apikey:moonshotai-cn",
+        "an inference key is not a Kimi Coding Plan key",
+    ),
 ];
 
 #[path = "support/connection.rs"]
@@ -801,6 +813,19 @@ mod tests {
             ENUMERATED_UNSUPPORTED,
         );
         assert_eq!(control.exit_code, 1, "{control:?}");
+    }
+
+    #[test]
+    fn the_catalogue_kimi_plan_key_routes_to_the_coding_reader() {
+        let report = evaluate(
+            granted(&["apikey:kimi-code-plan-cn:fixture"]),
+            usage(vec![healthy("kimi-for-coding", "vault")]),
+            quota_core::vault_handles::CREDENTIAL_FAMILIES,
+            DUAL_LANE,
+            ENUMERATED_UNSUPPORTED,
+        );
+        assert_eq!(report.exit_code, 0, "{report:?}");
+        assert_eq!(report.counts.unwrap().expected, 1);
     }
 
     #[test]

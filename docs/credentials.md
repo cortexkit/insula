@@ -48,7 +48,7 @@ next. Records are matched to providers by their id prefix (the "family"):
 | `cookie:platform.claude.com` | `claude-console` |
 | `oauth:xai` | `grok` |
 | `antigravity:google` | `antigravity` |
-| `kimi-for-coding`, `apikey:kimi-for-coding` | `kimi-for-coding` |
+| `kimi-for-coding`, `apikey:kimi-for-coding`, `apikey:kimi-code-plan-cn` | `kimi-for-coding` (either older family takes precedence over `apikey:kimi-code-plan-cn`) |
 | `cookie:kimi.com` | `kimi-for-coding` (subscription extras only) |
 | `oauth:cursor`, `cookie:cursor.com` | `cursor` |
 | `cookie:ampcode.com` | `amp` |

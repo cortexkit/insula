@@ -32,6 +32,7 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("antigravity:google", "antigravity"),
     ("kimi-for-coding", "kimi-for-coding"),
     ("apikey:kimi-for-coding", "kimi-for-coding"),
+    ("apikey:kimi-code-plan-cn", "kimi-for-coding"),
     ("cookie:ampcode.com", "amp"),
     ("oauth:cursor", "cursor"),
     ("cookie:cursor.com", "cursor"),
@@ -123,6 +124,11 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// families named last. A deposit that is listed but can't be used still counts:
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    (
+        "apikey:kimi-code-plan-cn",
+        "kimi-for-coding",
+        &["apikey:kimi-for-coding", "kimi-for-coding"],
+    ),
     ("apikey:zhipu-coding-plan", "zai", &["apikey:zai"]),
     (
         "apikey:minimax-code",

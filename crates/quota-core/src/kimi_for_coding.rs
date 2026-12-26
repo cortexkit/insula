@@ -73,6 +73,7 @@ use crate::{
 };
 
 pub const PROVIDER_NAME: &str = "kimi-for-coding";
+const CHINA_PLAN_FAMILY: &str = "apikey:kimi-code-plan-cn";
 const USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
 const SUBSCRIPTION_STATS_URL: &str =
     "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats";
@@ -777,10 +778,9 @@ fn web_cookie_deposit<'a>(snapshot: &'a ScopedSnapshot, key_id: Option<&str>) ->
         _ => {}
     }
     let key_name = key_id.and_then(|id| {
-        id.strip_prefix("apikey:")
-            .unwrap_or(id)
-            .strip_prefix(PROVIDER_NAME)?
-            .strip_prefix(':')
+        [CHINA_PLAN_FAMILY, "apikey:kimi-for-coding", PROVIDER_NAME]
+            .into_iter()
+            .find_map(|family| id.strip_prefix(family)?.strip_prefix(':'))
     });
     logins
         .into_iter()
@@ -858,7 +858,10 @@ impl KimiForCodingProvider {
         let (usage, refusals) = normalize_with_pool_refusals(body, Utc::now())?;
         if self.update_pool_refusals(handle_id, &refusals) {
             for field in refusals {
-                eprintln!("{} warning: kimi-for-coding optional pool unreadable ({handle_id}): {field}; pool skipped", crate::LOG_TAG);
+                eprintln!(
+                    "{} warning: kimi-for-coding optional pool unreadable: {field}; pool skipped",
+                    crate::LOG_TAG
+                );
             }
         }
         Ok(usage)
@@ -987,8 +990,22 @@ impl KimiForCodingProvider {
         let result = usage_request(&self.usage_url, &bearer)
             .send_provider_status_first(&self.http, PROVIDER_NAME)
             .await
+            .map_err(|error| match error {
+                FetchError::ProviderStatus(status, _) => {
+                    FetchError::ProviderStatus(status, String::new())
+                }
+                other => other,
+            })
             .map(|response| response.body)
-            .and_then(|body| self.normalize_for_handle(handle.stable_id(), &body));
+            .and_then(|body| {
+                self.normalize_for_handle(handle.stable_id(), &body)
+                    .map_err(|error| match error {
+                        FetchError::Decode(_) => {
+                            FetchError::Decode("Kimi quota reply was not usable".to_string())
+                        }
+                        other => other,
+                    })
+            });
         if let Err(error) = &result {
             crate::credential_source::report_vault_auth_failure(
                 self.credential_source.as_ref(),
@@ -1925,6 +1942,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_catalogue_kimi_plan_key_reads_usage_only_without_an_existing_family() {
+        let id = "apikey:kimi-code-plan-cn:fixture";
+        let body = br#"{"usage":{"limit":"100","used":"30","remaining":"70","resetTime":"2026-07-01T12:00:00Z"}}"#;
+        let (base, request) = crate::loopback::serve_once(200, body.to_vec()).await;
+        let (source, _) = source(Ok(credential(b"stored-kimi-plan-key", 4)));
+        let provider = test_provider(source, format!("{base}/coding/v1/usages"));
+        provider
+            .handle_loader
+            .install_rows_for_test(&[(id, "apikey")]);
+        let handles = provider.handles().unwrap();
+        assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+        let attempt = provider.fetch_handle(&handles[0]).await;
+        assert_eq!(attempt.source.as_deref(), Some("vault"));
+        assert_eq!(attempt.usage.unwrap().primary.unwrap().used_percent, 30.0);
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /coding/v1/usages "));
+        assert!(request.contains("authorization: bearer stored-kimi-plan-key"));
+
+        for existing in ["kimi-for-coding", "apikey:kimi-for-coding"] {
+            provider
+                .handle_loader
+                .install_rows_for_test(&[(id, "apikey"), (existing, "apikey")]);
+            assert_eq!(
+                provider.handles().unwrap(),
+                [CredentialHandle::scoped(existing, "apikey")]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_get_leaves_the_account_unverified() {
         // A failed `credential.get` doesn't say whose account is behind the
         // handle now. The scheduler keeps the reading only if the vault's listing
@@ -2064,7 +2111,11 @@ mod tests {
         let usage_body = br#"{"usage":{"limit":"100","used":"30"}}"#;
         let stats_body =
             br#"{"subscriptionBalance":{"amountUsedRatio":1},"ratelimitCode7d":{"ratio":0.1}}"#;
-        for key in ["apikey:kimi-for-coding:work", "kimi-for-coding:work"] {
+        for key in [
+            "apikey:kimi-for-coding:work",
+            "kimi-for-coding:work",
+            "apikey:kimi-code-plan-cn:work",
+        ] {
             for logins in [[HOME, WORK], [WORK, HOME]] {
                 let (mut provider, source) = enrichment_provider(&[
                     (key, "apikey"),

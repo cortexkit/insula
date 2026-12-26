@@ -69,6 +69,9 @@ DELIBERATELY_UNCLAIMED = {
     "apikey:minimax-code-cn": "the catalogue and quota reader name different mainland hosts",
     "apikey:zai-api": "a standard inference key is not a Coding Plan key",
     "apikey:zhipuai": "the personal balance host is not listed for this key",
+    "oauth:kimi": "quota endpoint support for the OAuth token is not established",
+    "apikey:moonshot": "an inference key is not a Kimi Coding Plan key",
+    "apikey:moonshotai-cn": "an inference key is not a Kimi Coding Plan key",
 }
 
 
@@ -247,6 +250,9 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:zai:fixture", "apikey:zhipu-coding-plan", "apikey:zai-api")]
     [['zai'], ['zai'], []]
+
+    >>> [claims(cid, fams) for cid in ("apikey:kimi-code-plan-cn:fixture", "oauth:kimi")]
+    [['kimi-for-coding'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 
