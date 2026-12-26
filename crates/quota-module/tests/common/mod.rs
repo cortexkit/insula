@@ -26,8 +26,8 @@ use tokio::{
 };
 
 // The library's constants rather than a second copy, which would drift the
-// moment this module is renamed and leave the suite exercising an id nothing
-// uses -- which passes.
+// moment insula or the vault is renamed and leave the suite exercising an id
+// nothing uses -- which passes.
 #[allow(unused_imports)] // each consumer of this file uses a different subset
 pub use quota_module::ids::{
     CREDENTIALS_MODULE_ID as VAULT_MODULE_ID, DEFAULT_MODULE_ID as MODULE_ID,

@@ -44,7 +44,7 @@ struct Sample {
 
 #[derive(Default)]
 struct Pending {
-    /// The number of the last snapshot taken over.
+    /// The number of the newest snapshot that `offer` accepted.
     newest: u64,
     queue: VecDeque<Sample>,
     current: BTreeMap<Key, Value>,
