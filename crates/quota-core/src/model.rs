@@ -101,7 +101,7 @@ pub fn cap_overage(entries: &mut [ProviderUsage]) {
 
 /// Whether a used percentage is a reading. Below zero it is an upstream's
 /// marker or a computing error, never a measured use.
-fn is_reading(percent: f64) -> bool {
+pub(crate) fn is_reading(percent: f64) -> bool {
     percent.is_finite() && percent >= 0.0
 }
 

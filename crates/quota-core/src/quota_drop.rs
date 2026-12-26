@@ -371,11 +371,13 @@ fn consider(before: Option<&RateWindow>, after: Option<&RateWindow>, largest: &m
     // it disarms -- neither of which is quota returning.
     let before_percent = before.raw_used_percent.unwrap_or(before.used_percent);
     let after_percent = after.raw_used_percent.unwrap_or(after.used_percent);
-    if !before_percent.is_finite() || !after_percent.is_finite() {
+    if !crate::model::is_reading(before_percent) || !crate::model::is_reading(after_percent) {
         return;
     }
 
-    let decrease = before_percent - after_percent;
+    // Use beyond the limit is published as 100, so less of it is no drop that
+    // anybody could see.
+    let decrease = before_percent.min(100.0) - after_percent.min(100.0);
     if decrease > 0.0 && largest.is_none_or(|current| decrease > current) {
         *largest = Some(decrease);
     }
@@ -437,6 +439,29 @@ mod tests {
         slot.last_success_wall =
             Some(chrono::Utc::now() - chrono::Duration::from_std(age).unwrap());
         slot
+    }
+
+    /// A drop is one between two published figures: overage is shown as 100, and a
+    /// number below zero isn't shown at all.
+    #[test]
+    fn only_a_decrease_that_is_published_is_a_drop() {
+        let now = Instant::now();
+        for (before, after, dropped) in [
+            (110.0, 105.0, None),
+            (110.0, 90.0, Some(10.0)),
+            (5.0, -1.0, None),
+        ] {
+            let prev = slot_at(now, usage(Some(window(before))), BASE);
+            let next = usage(Some(window(after)));
+            let seen = detect(&prev, &next, Some(chrono::Utc::now()), false, now, BASE);
+            match dropped {
+                Some(magnitude) => assert_eq!(expect_drop(seen).magnitude, magnitude),
+                None => assert!(
+                    matches!(seen, DropObservation::NoDrop),
+                    "{before} then {after}: {seen:?}"
+                ),
+            }
+        }
     }
 
     /// Cursor's slot shows the week, or the month when the week can't be read for

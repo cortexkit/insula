@@ -3440,6 +3440,7 @@ These do not count as drops:
   regeneration (Synthetic's weekly credit pool returns in steps, and each step
   lowers the reading);
 - a decrease under one percentage point;
+- less use beyond a limit, where both readings are published as 100;
 - a reading whose `fetchedAt` is earlier than the previous one.
 
 **`observedContinuously: false`** means the readings either side were taken
