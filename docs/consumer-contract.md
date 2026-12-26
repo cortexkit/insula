@@ -279,7 +279,8 @@ saved reset:
 - The workspace has rows for two or more people and `person_id` is missing:
   `person_required`, nothing is spent.
 - `person_id` names a person the account's rows don't carry, or the account is
-  one row without `personId`: `unknown_account`, nothing is spent. A named
+  one row without `personId`: `unknown_account` once every sign-in of the provider
+  is known, `provider_unavailable` before that; nothing is spent. A named
   person is never widened to the whole workspace.
 - `person_id` is omitted and the account is one row (with or without
   `personId`): as before.
@@ -291,8 +292,8 @@ Of that account's grants of that kind that Claude's latest poll stated as usable
 now, the module spends Claude's next grant when it is one of them (Claude
 refuses any other), otherwise the one expiring soonest. With none, the reply is
 `nothing_to_reset` and nothing is sent. The grants are held in memory from the
-latest poll, so right after a restart a Claude spend answers `nothing_to_reset`
-until that account has been polled once.
+latest poll, so right after a restart a new Claude spend answers
+`provider_unavailable` until that account has been polled once.
 
 Two kinds of route may call this operation:
 
@@ -314,8 +315,8 @@ goodbye.
 Generate one `request_id` per deliberate press: 8–128 ASCII letters, digits or
 hyphens (`[A-Za-z0-9-]`), and at most 64 for Claude. Persist it on the phone until the reply is known. **Resend
 the same id after a lost reply**, including after either side restarts. The durable
-journal returns a resolved id's stored outcome without another consume POST; a
-pending id resumes the provider's redemption with that exact request id. Manual
+journal returns a resolved id's stored outcome without another consume POST, also
+when no sign-in for the account has been read since a start; a pending id resumes the provider's redemption with that exact request id. Manual
 results remain in the journal beyond automatic record retention. A recent resolved
 redemption blocks any consuming POST for that account for 30 minutes, regardless
 of outcome, including a retry of another pending id. A fresh id is also refused
@@ -399,11 +400,11 @@ Error frame body (`code`, `message`, optional `detail`, the `subc_protocol::Erro
 | `invalid_request` | malformed request, missing fields, invalid `request_id`, or a Claude spend without a known `kind` |
 | `forbidden` | route is not an attested callosum phone route |
 | `unsupported_provider` | provider is not `codex` or `claude` |
-| `unknown_account` | no current slot/credential of that provider matches that row's account, or `person_id` names no current seat of it |
+| `unknown_account` | every sign-in of that provider is known and none is this account's, or `person_id` names no current seat of it. The request can be dropped |
 | `person_required` | the Codex account has rows for two or more people and the request has no `person_id` |
 | `recently_reset` | a different reservation is inside the 30-minute bound; `detail.last_reset_at` is its RFC 3339 timestamp (latest attempt, or creation if unattempted). For Claude also Anthropic's own `cooldown` answer, with `detail.cooldown_until` when Anthropic gave it |
 | `provider_refused` | the provider refused the redemption or returned an unrecognized outcome; `detail.excerpt` contains a scrubbed excerpt of at most 200 characters. Claude's `ineligible` and `unavailable` answers instead carry `detail.result` and `detail.reason` (Claude's reason code, such as `tier` or `paused`, or `unrecognized`) |
-| `provider_unavailable` | timeout, transport failure, 429, 5xx, or unavailable journal/credential/organization; retry the same id |
+| `provider_unavailable` | timeout, transport failure, 429, 5xx, or unavailable journal/credential/organization; also while the account can't be read, or while it isn't known yet whose every sign-in of the provider is (after a start, or while the vault doesn't answer). Retry the same id |
 
 An unsuccessful provider attempt leaves the record pending rather than guessing
 whether a credit was spent. For example:

@@ -1200,21 +1200,26 @@ impl CodexProvider {
             .await
             .map_err(|_| SavedResetError::ProviderUnavailable("credential unavailable".into()))?;
             (
-                ServedCodexContext::vault(handle.clone(), credential)
-                    .map_err(|_| SavedResetError::UnknownAccount)?,
+                ServedCodexContext::vault(handle.clone(), credential).map_err(|_| {
+                    SavedResetError::ProviderUnavailable("credential unreadable".into())
+                })?,
                 self.vault_base(),
             )
         } else {
-            let home = self
-                .resolved_codex_home()
-                .ok_or(SavedResetError::UnknownAccount)?;
+            // Without the file nobody is signed in. One that can't be read says
+            // nothing about whose it is.
+            let refused = |error: FetchError| match error.error_class() {
+                "credential_absent" => SavedResetError::UnknownAccount,
+                _ => SavedResetError::ProviderUnavailable("credential unreadable".into()),
+            };
+            let home = self.resolved_codex_home().ok_or_else(|| {
+                SavedResetError::ProviderUnavailable("no home folder to look in".into())
+            })?;
             let data = crate::env::read_credential_file(&home.join("auth.json"), "codex auth.json")
-                .map_err(|_| SavedResetError::UnknownAccount)?;
+                .map_err(refused)?;
             let config_toml = std::fs::read_to_string(home.join("config.toml")).ok();
             (
-                ServedCodexContext::local(
-                    parse_credentials(&data).map_err(|_| SavedResetError::UnknownAccount)?,
-                ),
+                ServedCodexContext::local(parse_credentials(&data).map_err(refused)?),
                 resolve_base_url(config_toml.as_deref()),
             )
         };
