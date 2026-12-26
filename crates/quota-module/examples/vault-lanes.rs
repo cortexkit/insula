@@ -93,6 +93,14 @@ const ENUMERATED_UNSUPPORTED: &[(&str, &str)] = &[
         "apikey:minimax-code-cn",
         "the catalogue and quota reader name different mainland hosts",
     ),
+    (
+        "apikey:zai-api",
+        "a standard inference key is not a Coding Plan key",
+    ),
+    (
+        "apikey:zhipuai",
+        "the personal balance host is not listed for this key",
+    ),
 ];
 
 #[path = "support/connection.rs"]
@@ -1272,6 +1280,21 @@ mod tests {
                 ENUMERATED_UNSUPPORTED,
             );
             assert_eq!(report.exit_code, exit, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn both_regional_zai_plan_names_route_to_zai() {
+        for id in ["apikey:zai:fixture", "apikey:zhipu-coding-plan:fixture"] {
+            let report = evaluate(
+                granted(&[id]),
+                usage(vec![healthy("zai", "vault")]),
+                quota_core::vault_handles::CREDENTIAL_FAMILIES,
+                DUAL_LANE,
+                ENUMERATED_UNSUPPORTED,
+            );
+            assert_eq!(report.exit_code, 0, "{report:?}");
+            assert_eq!(report.counts.unwrap().expected, 1);
         }
     }
 

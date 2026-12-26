@@ -63,6 +63,8 @@ pub const CREDENTIAL_FAMILIES: &[(&str, &str)] = &[
     ("cookie:cloud.siliconflow.cn", "siliconflow-cn"),
     ("apikey:synthetic", "synthetic"),
     ("apikey:neuralwatt", "neuralwatt"),
+    ("apikey:zai", "zai"),
+    ("apikey:zhipu-coding-plan", "zai"),
     ("apikey:openrouter", "openrouter"),
     // Browser session keys can act on the whole organization: exact grants only,
     // never a shared category. Ordinary and Admin API keys cannot read billing.
@@ -121,6 +123,7 @@ pub const ENRICHMENT_FAMILIES: &[(&str, &str)] = &[
 /// families named last. A deposit that is listed but can't be used still counts:
 /// the lower lane could show another account in its place.
 const OUTRANKED_FAMILIES: &[(&str, &str, &[&str])] = &[
+    ("apikey:zhipu-coding-plan", "zai", &["apikey:zai"]),
     (
         "apikey:minimax-code",
         "minimax",
@@ -288,6 +291,7 @@ enum ProviderKind {
     SiliconFlowCn,
     Synthetic,
     NeuralWatt,
+    Zai,
     OpenRouter,
     OpenAIPlatform,
     MiniMax,
@@ -826,6 +830,10 @@ impl VaultHandleLoader {
         self.provider_handles(ProviderKind::NeuralWatt)
     }
 
+    pub fn zai_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.provider_handles(ProviderKind::Zai)
+    }
+
     pub fn openai_platform_handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
         self.provider_handles(ProviderKind::OpenAIPlatform)
     }
@@ -999,6 +1007,7 @@ fn provider_kind(name: &str) -> Option<ProviderKind> {
         "siliconflow-cn" => Some(ProviderKind::SiliconFlowCn),
         "synthetic" => Some(ProviderKind::Synthetic),
         "neuralwatt" => Some(ProviderKind::NeuralWatt),
+        "zai" => Some(ProviderKind::Zai),
         "openrouter" => Some(ProviderKind::OpenRouter),
         "openai-platform" => Some(ProviderKind::OpenAIPlatform),
         "minimax" => Some(ProviderKind::MiniMax),

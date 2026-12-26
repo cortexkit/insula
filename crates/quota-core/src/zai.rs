@@ -1,4 +1,4 @@
-//! Zai usage fetcher — credential from an environment variable.
+//! Zai usage fetcher — Coding Plan key from the vault or the environment.
 //!
 //! VERIFICATION: fixture-verified (CodexBar-sourced), NOT live-verified — no
 //! Z_AI_API_KEY available. Endpoint, headers, optional success message, team scope,
@@ -28,9 +28,11 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
-use crate::provider::{CredentialHandle, FetchAttempt};
+use crate::credential_source::{self, CredentialSource, VaultGetError};
+use crate::provider::{CredentialHandle, FetchAttempt, HandlesError};
+use crate::vault_handles::{handle_id_names_family, VaultHandleLoader};
 use crate::{
     env,
     http::{Header, JsonRequest},
@@ -43,6 +45,9 @@ const API_KEY_ENV: &[&str] = &["Z_AI_API_KEY"];
 const BIGMODEL_ORGANIZATION_ENV: &str = "Z_AI_BIGMODEL_ORGANIZATION";
 const BIGMODEL_PROJECT_ENV: &str = "Z_AI_BIGMODEL_PROJECT";
 const DEFAULT_BASE: &str = "https://api.z.ai";
+const CHINA_QUOTA_BASE: &str = "https://open.bigmodel.cn";
+const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
+const CHINA_PLAN_FAMILY: &str = "apikey:zhipu-coding-plan";
 const BALANCE_URL: &str = "https://www.bigmodel.cn/api/biz/account/query-customer-account-report";
 
 #[derive(Debug, Deserialize)]
@@ -363,16 +368,16 @@ fn resolve_quota_url() -> String {
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             if let Ok(url) = reqwest::Url::parse(trimmed) {
                 if url.path() == "" || url.path() == "/" {
-                    return format!("{}/api/monitor/usage/quota/limit", trimmed);
+                    return format!("{trimmed}{QUOTA_PATH}");
                 }
                 return trimmed.to_string();
             }
             return trimmed.to_string();
         } else {
-            return format!("https://{}/api/monitor/usage/quota/limit", trimmed);
+            return format!("https://{trimmed}{QUOTA_PATH}");
         }
     }
-    format!("{}/api/monitor/usage/quota/limit", DEFAULT_BASE)
+    format!("{DEFAULT_BASE}{QUOTA_PATH}")
 }
 
 fn team_context_from_env() -> Option<ZaiTeamContext> {
@@ -540,12 +545,90 @@ where
 /// The Zai usage provider.
 pub struct ZaiProvider {
     http: reqwest::Client,
+    credential_source: Option<Arc<dyn CredentialSource>>,
+    handle_loader: Arc<VaultHandleLoader>,
+    global_base: String,
+    china_base: String,
 }
 
 impl ZaiProvider {
     pub fn new() -> Self {
+        Self::new_with_handle_loader(None, Arc::new(VaultHandleLoader::default()))
+    }
+
+    pub(crate) fn new_with_handle_loader(
+        credential_source: Option<Arc<dyn CredentialSource>>,
+        handle_loader: Arc<VaultHandleLoader>,
+    ) -> Self {
         Self {
             http: crate::http::provider_client(),
+            credential_source,
+            handle_loader,
+            global_base: DEFAULT_BASE.to_string(),
+            china_base: CHINA_QUOTA_BASE.to_string(),
+        }
+    }
+
+    async fn fetch_vault(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let Some(source) = self.credential_source.as_ref() else {
+            return FetchAttempt::unverified_vault_failure(VaultGetError::Permanent);
+        };
+        let mut credential = match credential_source::get_vault_credential(
+            source,
+            handle,
+            credential_source::VAULT_READ_MIN_TTL_MS,
+        )
+        .await
+        {
+            Ok(credential) => credential,
+            Err(error) => return FetchAttempt::unverified_vault_failure(error),
+        };
+        let api_key = match credential_source::take_utf8_payload(&mut credential.payload) {
+            Ok(key) => key,
+            Err(error) => return FetchAttempt::failure(None, Some("vault".to_string()), error),
+        };
+        // The catalogue keys name a region, not a local team or proxy. The
+        // personal balance endpoint at another host is only for local keys.
+        let base = if handle
+            .vault_credential_id()
+            .is_some_and(|id| handle_id_names_family(id, CHINA_PLAN_FAMILY))
+        {
+            &self.china_base
+        } else {
+            &self.global_base
+        };
+        let result = JsonRequest::get(format!("{base}{QUOTA_PATH}"))
+            .bearer(&api_key)
+            .send_provider_status_first(&self.http, PROVIDER_NAME)
+            .await
+            .map_err(|error| match error {
+                FetchError::ProviderStatus(status, _) => {
+                    FetchError::ProviderStatus(status, String::new())
+                }
+                other => other,
+            })
+            .and_then(|response| {
+                normalize_usage(&response.body).map_err(|error| match error {
+                    FetchError::Upstream(_) => {
+                        FetchError::Upstream("Z.AI quota endpoint refused the request".to_string())
+                    }
+                    FetchError::Decode(_) => {
+                        FetchError::Decode("Z.AI quota reply was not usable".to_string())
+                    }
+                    other => other,
+                })
+            });
+        match result {
+            Ok(usage) => FetchAttempt::success(None, "vault", usage),
+            Err(error) => {
+                credential_source::report_vault_auth_failure(
+                    Some(source),
+                    handle,
+                    credential.record_version,
+                    &error,
+                );
+                FetchAttempt::failure(None, Some("vault".to_string()), error)
+            }
         }
     }
 }
@@ -562,7 +645,20 @@ impl UsageProvider for ZaiProvider {
         PROVIDER_NAME
     }
 
-    async fn fetch_handle(&self, _handle: &CredentialHandle) -> FetchAttempt {
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        if self.credential_source.is_some() {
+            let handles = self.handle_loader.zai_handles()?;
+            if !handles.is_empty() {
+                return Ok(handles);
+            }
+        }
+        Ok(vec![CredentialHandle::implicit()])
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        if handle.is_vault() {
+            return self.fetch_vault(handle).await;
+        }
         let result: Result<ProviderUsage, FetchError> = async {
             let api_key = env::first_env(API_KEY_ENV)
                 .ok_or_else(|| FetchError::NoSession(format!("none of {API_KEY_ENV:?} is set")))?;
@@ -583,6 +679,47 @@ impl UsageProvider for ZaiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stored_zai_plan_keys_use_their_own_region_and_the_global_key_wins() {
+        use crate::credential_source::testkit::{credential, fixed_read};
+
+        let global = "apikey:zai:fixture";
+        let china = "apikey:zhipu-coding-plan:fixture";
+        for id in [global, china] {
+            let body = br#"{"success":true,"code":200,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":25}]}}"#;
+            let (base, request) = crate::loopback::serve_once(200, body.to_vec()).await;
+            let loader = Arc::new(VaultHandleLoader::default());
+            loader.install_rows_for_test(&[(id, "apikey")]);
+            let (source, _) = fixed_read(Ok(credential(b"stored-plan-key", 4)));
+            let mut provider =
+                ZaiProvider::new_with_handle_loader(Some(source), Arc::clone(&loader));
+            if id == global {
+                provider.global_base = base;
+                provider.china_base = "http://127.0.0.1:9".to_string();
+            } else {
+                provider.china_base = base;
+                provider.global_base = "http://127.0.0.1:9".to_string();
+            }
+            let handles = provider.handles().unwrap();
+            assert_eq!(handles, [CredentialHandle::scoped(id, "apikey")]);
+            let attempt = provider.fetch_handle(&handles[0]).await;
+            assert!(attempt.usage.is_ok());
+            assert_eq!(attempt.source.as_deref(), Some("vault"));
+            let request = request.await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /api/monitor/usage/quota/limit "));
+            assert!(request.contains("authorization: bearer stored-plan-key"));
+            assert!(
+                !request.contains("bigmodel-organization") && !request.contains("bigmodel-project")
+            );
+
+            loader.install_rows_for_test(&[(china, "apikey"), (global, "apikey")]);
+            assert_eq!(
+                provider.handles().unwrap(),
+                [CredentialHandle::scoped(global, "apikey")]
+            );
+        }
+    }
 
     // Fixture bodies from CodexBar v0.83.0, TestsPlugin/ZaiPluginBalanceTests.swift
     // (null fallback, prepaid-only success, and unavailable balance).

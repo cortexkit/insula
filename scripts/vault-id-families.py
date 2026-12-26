@@ -67,6 +67,8 @@ DELIBERATELY_UNCLAIMED = {
     "apikey:minimax": "an inference key is not a Token Plan key",
     "apikey:minimax-cn": "an inference key is not a Token Plan key",
     "apikey:minimax-code-cn": "the catalogue and quota reader name different mainland hosts",
+    "apikey:zai-api": "a standard inference key is not a Coding Plan key",
+    "apikey:zhipuai": "the personal balance host is not listed for this key",
 }
 
 
@@ -242,6 +244,9 @@ def claims(cid, fams):
 
     >>> claims("apikey:neuralwatt:fixture", fams)
     ['neuralwatt']
+
+    >>> [claims(cid, fams) for cid in ("apikey:zai:fixture", "apikey:zhipu-coding-plan", "apikey:zai-api")]
+    [['zai'], ['zai'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

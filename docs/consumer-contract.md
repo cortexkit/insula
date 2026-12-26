@@ -1296,6 +1296,10 @@ used to read the plan.
   as `secondary`, or as `primary` when it is the only kind. Any further limit is
   a named extra whose id is made of its kind and length in minutes, such as
   `tokens-1440m` or `tools-1440m`.
+  The vault's `apikey:zai` and `apikey:zhipu-coding-plan` keys are read only at
+  their respective international and mainland quota endpoints. If both families
+  are listed, the international key takes precedence. URL and team overrides and
+  the separate personal balance request apply only to the environment key.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
