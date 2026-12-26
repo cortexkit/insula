@@ -1101,7 +1101,7 @@ fn health_report(
         ))
     } else if snapshot.vault_locked() {
         Some(
-            "The Credential Vault is locked, so limits are missing. Run `ck auth unlock`."
+            "The Credential Vault is locked, so limits are missing or old. Run `ck auth unlock`."
                 .to_string(),
         )
     } else if snapshot.vault_silent {
@@ -3565,6 +3565,8 @@ mod tests {
         let (status, detail) = report(Some(quota_core::vault_handles::VAULT_LOCKED));
         assert_eq!(status, HealthStatus::Degraded);
         assert!(detail.contains("`ck auth unlock`"), "{detail}");
+        // What was read before it was locked still shows, marked as old.
+        assert!(detail.contains("missing or old"), "{detail}");
         let mut starting = healthy_snapshot();
         starting.vault_enumeration_failure =
             Some(quota_core::vault_handles::NOT_GRANTED.to_string());
