@@ -4,7 +4,7 @@
 use super::saved_reset_tests::{bind, call, callosum};
 use super::*;
 use quota_core::codex_resets::{
-    seat_key, CreditsHttpResponse, RedemptionJournal, ResetCoordinator, ResetRequest,
+    seat_key, CreditsHttpResponse, Press, RedemptionJournal, ResetCoordinator, ResetRequest,
     ResetTransport, SavedResetResult, CONSUME_TIMEOUT,
 };
 use quota_core::credential_source::{ScopedRowState, ScopedSnapshot};
@@ -124,7 +124,10 @@ impl UsageProvider for SeatLanes {
         self.coordinator
             .use_saved_reset(
                 &seat_key(account_id, person_id),
-                request_id,
+                Press {
+                    request_id,
+                    credit_id: None,
+                },
                 PRESSED_AT.parse().unwrap(),
                 self.transport.as_ref(),
                 &request,
