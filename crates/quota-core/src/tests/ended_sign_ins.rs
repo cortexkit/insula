@@ -139,3 +139,50 @@ async fn an_ended_sign_in_without_a_listed_account_is_shown_once_without_a_label
     }
     assert_eq!(failures[0], failures[1]);
 }
+
+/// One Antigravity sign-in, which the vault lists as ended.
+struct EndedAntigravity;
+
+#[async_trait]
+impl UsageProvider for EndedAntigravity {
+    fn name(&self) -> &str {
+        "antigravity"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok(vec![CredentialHandle::scoped(
+            "antigravity:google",
+            "oauth",
+        )])
+    }
+
+    async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
+        FetchAttempt::failure(None, None, FetchError::NoSession("not reached".into()))
+    }
+}
+
+/// Antigravity's readings name an account by its address in lower case, so its
+/// ended sign-in must as well.
+#[tokio::test]
+async fn an_ended_antigravity_sign_in_is_named_like_its_readings() {
+    let source = ScriptedScopedSource::new(vec![Ok(scoped_snapshot(
+        1,
+        vec![ScopedRowState {
+            account_id: Some("Paid@Example.Test".into()),
+            ..scoped_row("antigravity:google", "oauth", 1, "needs_reauth")
+        }],
+    ))]);
+    let registry = scoped_registry(
+        vec![Box::new(EndedAntigravity)],
+        Arc::new(VaultHandleLoader::default()),
+        Arc::new(source),
+    );
+    tick(&registry).await;
+    let entries = registry.get_usage(None).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].error_class.as_deref(),
+        Some("credential_unusable")
+    );
+    assert_eq!(entries[0].account.as_deref(), Some("paid@example.test"));
+}
