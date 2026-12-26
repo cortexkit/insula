@@ -521,6 +521,11 @@ Unix-millisecond value time, not delivery time. `headers` is an optional lowerca
 string map; `frame` is an optional JSON object. Rows are decoded independently and
 capped at 16 KiB when serialized. Bad rows do not refuse siblings.
 
+After the identity behind a credential id changes, a reply without `account`
+is ignored for 15 minutes. A reply whose value time is at or before the change
+is still ignored after those 15 minutes. For a ChatGPT workspace with several
+people, the same rule applies even with `account`, which names only the workspace.
+
 Claustrum must supply `vouched: {"principal":"enrolled:synthetic",
 "credentialId":"chatgpt:openai:synthetic"}`. The vouched credential must equal
 the row's key. No other writer may carry `vouched`. The vouched principal is
@@ -535,7 +540,7 @@ Reply: `{"result":{"accepted":1,"ignored":[]}}`. Ignored rows carry `reason` and
 | `invalid_observation` | malformed row, timestamp, frame, missing key, or row over 16 KiB |
 | `unsupported_provider` | no parser; only `claude` and `codex` are supported |
 | `unknown_credential` | no matching vault slot for this provider/key |
-| `account_mismatch` | supplied account differs from the slot's resolved account |
+| `account_mismatch` | supplied account differs from the slot's resolved account, or the reply cannot distinguish identities after a replacement |
 | `no_poll_reading_yet` | no successful usable poll with resolved identity |
 | `future_reading` | value time is more than 60 seconds ahead of insula's clock |
 | `older_than_held` | value time is older than or equal to the held reading |

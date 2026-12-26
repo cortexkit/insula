@@ -1,10 +1,60 @@
 //! Reply readings update only quota windows already established by a poll.
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{anthropic, refresh, scheduler_now, Registry};
+
+const REPLACEMENT_QUIET: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub(crate) struct ReplyIdentity {
+    account: String,
+    person: Option<String>,
+    version: Option<u64>,
+    changed: Option<crate::moment::Moment>,
+}
+
+impl ReplyIdentity {
+    pub(crate) fn note(
+        &mut self,
+        account: String,
+        person: Option<String>,
+        version: Option<u64>,
+        at: crate::moment::Moment,
+    ) {
+        if self
+            .version
+            .is_some_and(|known| version.is_none_or(|version| version < known))
+        {
+            return;
+        }
+        let switched_account = self.account != account;
+        let switched_person = person
+            .as_ref()
+            .zip(self.person.as_ref())
+            .is_some_and(|(new, old)| new != old);
+        if !self.account.is_empty() && (switched_account || switched_person) {
+            self.changed = Some(at);
+        }
+        self.account = account;
+        if switched_account || person.is_some() {
+            self.person = person;
+        }
+        self.version = version;
+    }
+
+    fn ambiguous_at(&self, incoming: DateTime<Utc>, now: Instant) -> bool {
+        self.changed.is_some_and(|changed| {
+            now.saturating_duration_since(changed.steady) < REPLACEMENT_QUIET
+                || incoming.timestamp_millis() <= changed.wall.timestamp_millis()
+        })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +223,21 @@ impl Registry {
                 .iter()
                 .any(|(_, slot)| slot.account_id().is_some_and(|held| held != account))
         }) {
+            return Err("account_mismatch");
+        }
+        let account_is_ambiguous = observation.account.is_none()
+            || (observation.provider == "codex"
+                && observation.account.as_deref().is_some_and(|account| {
+                    self.vault_handle_loader
+                        .as_ref()
+                        .is_some_and(|loader| loader.codex_has_multiple_people(account))
+                }));
+        if account_is_ambiguous
+            && store
+                .reply_identities
+                .get(&observation.credential_id)
+                .is_some_and(|identity| identity.ambiguous_at(incoming, now))
+        {
             return Err("account_mismatch");
         }
         let eligible: Vec<_> = slots
@@ -510,6 +575,64 @@ mod tests {
         let registry = Registry::new(vec![Box::new(Poll)]);
         registry.refresh_tick(&CancellationToken::new()).await;
         registry
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anonymous_replies_are_fenced_after_the_replacement_accounts_poll() {
+        let registry = registry().await;
+        let key = SlotKey::new(
+            "claude",
+            CredentialHandle::scoped("oauth:claude:synthetic", "oauth"),
+        );
+        let changed_at = {
+            let mut store = registry.store.lock().unwrap();
+            let prev = store.get(&key).unwrap().clone();
+            let mut replacement = poll_entry();
+            replacement.account = Some("b".into());
+            let now = scheduler_now();
+            let next = crate::next_slot_after_attempt(
+                &prev,
+                "claude",
+                FetchAttempt::from_provider_usage(Ok(replacement))
+                    .with_value_observed_at(DateTime::from_timestamp_millis(STAMP - 500).unwrap()),
+                now,
+                now,
+            );
+            registry.publish_reading(&mut store, &key, &prev, next, now);
+            // A second poll confirms the label if the first left it in flux.
+            let prev = store.get(&key).unwrap().clone();
+            let mut next = prev.clone();
+            next.label_in_flux = false;
+            store.publish_if_current(&key, prev.incarnation, prev.attempt_sequence, next);
+            store.reply_identities["oauth:claude:synthetic"]
+                .changed
+                .unwrap()
+                .wall
+                .timestamp_millis()
+        };
+        let submit = |at| {
+            let mut anonymous = observation(at);
+            anonymous.as_object_mut().unwrap().remove("account");
+            registry.observe_calls(ObservationWriter::Broca, vec![anonymous])
+        };
+        let early = submit(changed_at + 1);
+        assert_eq!(early.ignored[0].reason, "account_mismatch");
+        assert_eq!(
+            registry.get_usage(None).await[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            90.0
+        );
+
+        tokio::time::advance(REPLACEMENT_QUIET).await;
+        let delayed = submit(changed_at - 1);
+        assert_eq!(delayed.ignored[0].reason, "account_mismatch");
+        assert_eq!(submit(changed_at + 1).accepted, 1);
     }
 
     #[test]

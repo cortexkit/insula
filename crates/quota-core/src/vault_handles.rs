@@ -744,6 +744,18 @@ impl VaultHandleLoader {
         workspace_people(&rows)
     }
 
+    pub(crate) fn codex_has_multiple_people(&self, account_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = codex_workspace_rows(&state, account_id);
+        let mut people = rows
+            .iter()
+            .filter_map(|row| row.person_id.as_deref())
+            .filter(|id| !id.is_empty());
+        people
+            .next()
+            .is_some_and(|first| people.any(|person| person != first))
+    }
+
     /// The person the Codex vault credential `credential_id` speaks for, when
     /// its workspace `account_id` is known (see [`Self::codex_workspace_people`]).
     ///

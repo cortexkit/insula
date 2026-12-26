@@ -2198,6 +2198,34 @@ impl Registry {
             store.vault_listing_generation = listing
                 .as_ref()
                 .map_or(0, VaultHandleLoader::listing_generation);
+            if let Some(listing) = listing.as_ref() {
+                let listed_at = moment::Moment::now();
+                for (provider, handles) in [
+                    ("codex", listing.codex_handles()),
+                    ("claude", listing.anthropic_handles()),
+                ] {
+                    for handle in handles.into_iter().flatten() {
+                        let Some(id) = handle.vault_credential_id() else {
+                            continue;
+                        };
+                        let Some(row) = listed_rows.get(id) else {
+                            continue;
+                        };
+                        if let Some(account) = listed_account_id(provider, row) {
+                            store
+                                .reply_identities
+                                .entry(id.to_owned())
+                                .or_default()
+                                .note(
+                                    account,
+                                    row.person_id.clone().filter(|_| provider == "codex"),
+                                    Some(row.record_version),
+                                    listed_at,
+                                );
+                        }
+                    }
+                }
+            }
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
             }
@@ -2669,7 +2697,29 @@ impl Registry {
                 store.record_not_comparable(reason)
             }
         }
-        store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next);
+        let reply_identity = if matches!(key.provider.as_str(), "claude" | "codex") {
+            key.handle
+                .vault_credential_id()
+                .zip(next.observation.clone())
+        } else {
+            None
+        };
+        if store.publish_if_current(key, prev.incarnation, prev.attempt_sequence, next) {
+            if let Some((id, observed)) = reply_identity {
+                if let Some(account) = observed.account_id {
+                    store
+                        .reply_identities
+                        .entry(id.to_owned())
+                        .or_default()
+                        .note(
+                            account,
+                            observed.person_id,
+                            observed.record_version,
+                            moment::Moment::now(),
+                        );
+                }
+            }
+        }
     }
 
     fn report_slot_failure(

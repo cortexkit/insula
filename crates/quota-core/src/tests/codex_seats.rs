@@ -202,6 +202,62 @@ async fn a_usage_reply_keeps_one_vault_view_and_does_not_certify_an_unreconciled
     assert!(complete);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_workspace_name_does_not_identify_a_replaced_codex_seat() {
+    let loader = listed(vec![
+        seat_row(ORIGINAL, Some(FIRST), "active"),
+        seat_row(OTHER_SEAT, Some(SECOND), "active"),
+    ]);
+    let registry = seat_registry(SeatProvider::new(loader.clone()));
+    tick(&registry).await;
+
+    let mut replacement = seat_row(ORIGINAL, Some("person-synthetic-third"), "active");
+    replacement.record_version = 2;
+    loader.install_snapshot(
+        scoped_snapshot(
+            1,
+            vec![replacement, seat_row(OTHER_SEAT, Some(SECOND), "active")],
+        ),
+        scheduler_now(),
+    );
+    for _ in 0..2 {
+        registry
+            .store
+            .lock()
+            .unwrap()
+            .mark_account_due("codex", WORKSPACE, scheduler_now());
+        tick(&registry).await;
+    }
+    let snapshot = registry.usage_snapshot(Some("codex")).await;
+    let current = snapshot
+        .entries
+        .iter()
+        .find(|row| row.person_id.as_deref() == Some("person-synthetic-third"))
+        .unwrap();
+    assert_eq!(
+        current
+            .usage
+            .as_ref()
+            .unwrap()
+            .primary
+            .as_ref()
+            .unwrap()
+            .used_percent,
+        50.0
+    );
+
+    let reply = serde_json::json!({
+        "provider": "codex", "credentialId": ORIGINAL, "account": WORKSPACE,
+        "observedAtMs": Utc::now().timestamp_millis(),
+        "headers": {"x-codex-primary-used-percent": "80", "x-codex-primary-window-minutes": "300"},
+    });
+    let result = registry.observe_calls(
+        crate::call_observations::ObservationWriter::Broca,
+        vec![reply],
+    );
+    assert_eq!(result.ignored[0].reason, "account_mismatch");
+}
+
 #[tokio::test]
 async fn two_seats_named_by_their_people_publish_one_row_each() {
     let loader = listed(vec![
