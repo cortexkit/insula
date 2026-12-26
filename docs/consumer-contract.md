@@ -2954,9 +2954,10 @@ Neither credential names an account, so a key replaces the cookie instead of
 adding a second row, and `account` is always absent. There is no fallback: a
 refused or unusable key, or a deposit the vault cannot serve, is published as
 that failure and the billing page is not read. Several `apikey:sakana` deposits
-on one host are refused together: no row is published, vault health names the
-family, and neither environment credential is used. An unfinished vault
-enumeration is not credential absence.
+on one host are refused together: none is read, one `credential_unusable` entry
+says so ([9.2](#a-provider-can-leave-the-array-entirely-and-that-is-not-a-fault)),
+vault health names the family, and neither environment credential is used. An
+unfinished vault enumeration is not credential absence.
 
 **Key lane.**
 
@@ -3249,14 +3250,14 @@ be named in `completeProviders`.
 **Several stored keys that can't be told apart are not an empty vault.** Most API
 keys and web sessions don't say whose they are, so with two of one family insula
 reads neither, and no local or environment key steps in. While that lasts, the
-provider is not named in `completeProviders`, health counts it as `degraded`, and
-one entry says why: `credential_unusable`, no `account`, no `credentialRef`, and
-an `error` that asks to keep one of them. **Retain, do not prune** here too.
-Readings of a provider's other families stay beside it. A reading without an
-`account` takes the entry's place, because a provider has at most one unlabelled
-entry. As soon as one key is left, it is read at once. A provider is only affected
-where the refused family would be read: two `cookie:opencode.ai` sessions stop
-`opencode`, but not an `opencodego` that has a key.
+provider is not named in `completeProviders`, and one entry says why:
+`credential_unusable`, no `account`, no `credentialRef`, and an `error` that asks to
+keep one of them. Health counts it as `degraded`, unless a reading of another of its
+families serves beside that entry. **Retain, do not prune** here too. A reading
+without an `account` takes the entry's place, because a provider has at most one
+unlabelled entry. As soon as one key is left, it is read at once. A provider is only
+affected where the refused family would be read: two `cookie:opencode.ai` sessions
+stop `opencode`, but not an `opencodego` that has a key.
 
 **Proven by:** `an_error_before_any_install_preserves_an_existing_vault_slot`,
 `known_handles_from_a_failed_enumeration_serve_without_claiming_completeness`,
