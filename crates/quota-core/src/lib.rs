@@ -610,6 +610,8 @@ pub struct Registry {
     store: Mutex<SlotStore>,
     call_metrics: Mutex<call_observations::CallObservationMetrics>,
     last_admitted_provider: Mutex<Option<usize>>,
+    /// When the last turn started, on both clocks: they disagree after a sleep.
+    last_turn: Mutex<Option<moment::Moment>>,
     /// Credential ids suppressed by the last turn's vault snapshot. Their due
     /// times cannot wake the loop, but bounded discovery still checks for login.
     latched_vault_ids: Mutex<HashSet<String>>,
@@ -701,6 +703,7 @@ impl Registry {
             store: Mutex::new(SlotStore::new(scheduler_now())),
             call_metrics: Mutex::new(Default::default()),
             last_admitted_provider: Mutex::new(None),
+            last_turn: Mutex::new(None),
             latched_vault_ids: Mutex::new(HashSet::new()),
             dedup_winner: Mutex::new(std::collections::HashMap::new()),
             dedup_winners_seen: Mutex::new(std::collections::HashMap::new()),
@@ -1787,7 +1790,14 @@ impl Registry {
         cancel: &CancellationToken,
         fetch_deadline: Duration,
     ) {
-        let turn_start = scheduler_now();
+        let turn = moment::Moment::now();
+        let turn_start = turn.steady;
+        let slept = self
+            .last_turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(turn)
+            .is_some_and(|before| turn.unseen_since(before) >= refresh::SLEPT);
         let existing_vault: HashMap<String, Vec<CredentialHandle>> = {
             let store = self
                 .store
@@ -1891,6 +1901,9 @@ impl Registry {
             store.reconcile_batch(&authoritative, turn_start);
             for (provider, handles) in &partial {
                 store.insert_known(provider, handles, turn_start);
+            }
+            if slept {
+                store.mark_healthy_due(turn_start);
             }
             for provider in &self.providers {
                 for account in provider.fetcher.take_redeemed_accounts() {

@@ -27,6 +27,14 @@ impl Moment {
         let wall = (now.wall - self.wall).to_std().ok()?;
         Some(wall.max(now.steady.saturating_duration_since(self.steady)))
     }
+
+    /// How much further the wall clock moved since `earlier` than the steady
+    /// one: for how long the computer slept, or how far somebody set the clock
+    /// forward. Zero when it was set back.
+    pub(crate) fn unseen_since(self, earlier: Self) -> Duration {
+        let wall = (self.wall - earlier.wall).to_std().unwrap_or_default();
+        wall.saturating_sub(self.steady.saturating_duration_since(earlier.steady))
+    }
 }
 
 /// A moment that only the steady clock dated. No sleep since then is assumed.

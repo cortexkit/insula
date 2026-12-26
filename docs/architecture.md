@@ -150,6 +150,11 @@ retrying cannot fix, or an exponential backoff capped at
 back at a higher `record_version`, or is reactivated, makes its slot due
 immediately; a row in `needs_reauth` is not fetched at all.
 
+These times count on a clock that can stand still while the computer sleeps. So
+each turn compares both clocks with the turn before. When the wall clock moved at
+least 60 s further, every slot without a failure becomes due once. Slots that wait
+after a failure and the 15-minute balances keep their times.
+
 A vault-backed slot in non-transient backoff polls credential status once per
 minute, even with an open watch and a reported 401. The vault may refresh a
 reported credential instead of latching `needs_reauth`; refreshing or replacing

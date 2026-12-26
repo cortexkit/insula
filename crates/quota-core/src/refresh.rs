@@ -70,6 +70,17 @@ pub fn poll_interval(provider: &str) -> Duration {
         _ => BASE_INTERVAL,
     }
 }
+
+/// Whether this provider is polled slowly because it states a prepaid balance.
+/// Such a balance is no reason for an extra request after a sleep.
+pub(crate) fn is_billing_poll(provider: &str) -> bool {
+    matches!(provider, "claude-console" | "openai-platform")
+}
+
+/// From this difference between the clocks on, a turn takes it that the computer
+/// slept since the turn before. Small corrections of the wall clock stay below.
+pub(crate) const SLEPT: Duration = Duration::from_secs(60);
+
 /// A served window is `fresh` while its last success is within this horizon.
 ///
 /// **Must exceed [`BASE_INTERVAL`] + [`FETCH_DEADLINE`].** A healthy unit falls
