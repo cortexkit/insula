@@ -43,6 +43,7 @@ use std::time::Duration;
 use crate::credential_source::CredentialSource;
 use crate::http::{Header, JsonRequest};
 use crate::model::{AccountInfo, RateWindow, Usage};
+use crate::moment::Moment;
 use crate::provider::{
     AccountObservation, CredentialHandle, FetchAttempt, FetchError, HandlesError, UsageProvider,
 };
@@ -58,6 +59,10 @@ const AUTH_PATH_ENV: &str = "MUSE_AUTH_PATH";
 const DEVICE_TOKEN_PREFIX: &str = "dca:";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WEEKLY_MINUTES: i64 = 7 * 24 * 60;
+/// How long the polls of an account may pause before its remembered week no
+/// longer counts. An idle answer only says that the 5-hour window is idle now:
+/// after a longer pause, another device may have used the plan in between.
+const MEMORY_GAP: Duration = Duration::from_secs(600);
 
 type EnvLookup = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
@@ -225,12 +230,13 @@ fn parse(body: &[u8]) -> Result<Reading, FetchError> {
 /// idle, built from the account's last full reading.
 ///
 /// Both windows are known without being sent. The 5-hour window is idle, so it
-/// is 0% with no reset pending. The weekly figure can't have moved since the
-/// last full reading: any request would have opened a new 5-hour window, and an
-/// open window makes Meta send `subs_usage` again. So the last weekly figure is
-/// still the current one, until its own reset passes, after which it's 0% with
-/// the next reset unknown. With no earlier full reading (just after a restart)
-/// there's nothing to build from, so the caller may try the deposited web session.
+/// is 0% with no reset pending. The weekly figure can't have moved while polls
+/// followed each other without a gap: any request would have opened a new 5-hour
+/// window, and an open window makes Meta send `subs_usage` again. So the last
+/// weekly figure is still the current one, until its own reset passes, after which
+/// it's 0% with the next reset unknown. With no earlier full reading (just after a
+/// restart, or after [`MEMORY_GAP`]) there's nothing to build from, so the caller
+/// may try the deposited web session.
 fn idle_usage(last: &Usage, now: chrono::DateTime<chrono::Utc>) -> Option<Usage> {
     let short = last.primary.as_ref()?;
     let weekly = last.secondary.as_ref()?;
@@ -305,6 +311,22 @@ struct MetaLogin {
     storage: Option<String>,
 }
 
+/// An account's last full reading.
+struct Remembered {
+    usage: Usage,
+    /// Set when the reading is a team's quota from dev.meta.ai.
+    web: Option<WebOrigin>,
+    /// The account's last answered poll, whether it sent usage or was idle.
+    seen: Moment,
+}
+
+/// The team a web reading came from, and what selected it.
+struct WebOrigin {
+    selected: String,
+    plan: Option<String>,
+    team: String,
+}
+
 pub struct MuseProvider {
     url: String,
     http: reqwest::Client,
@@ -313,7 +335,7 @@ pub struct MuseProvider {
     env: EnvLookup,
     /// Each account's last full reading, keyed by Meta's `user_email`, so an
     /// idle answer can be filled in (see [`idle_usage`]). Process memory only.
-    last_full: std::sync::Mutex<std::collections::HashMap<String, Usage>>,
+    last_full: std::sync::Mutex<std::collections::HashMap<String, Remembered>>,
     web: web::TeamQuota,
 }
 
@@ -334,10 +356,64 @@ impl MuseProvider {
         }
     }
 
-    fn remember(&self, email: &str, usage: &Usage) {
+    fn remember(&self, email: &str, reading: Remembered) {
         if let Ok(mut last) = self.last_full.lock() {
-            last.insert(email.to_string(), usage.clone());
+            last.insert(email.to_string(), reading);
         }
+    }
+
+    /// The usage behind an idle answer, and the allowance it's for: the
+    /// remembered reading while that still holds, otherwise the web session's.
+    /// Without usage, an allowance says that the figures shown so far are another
+    /// team's and must go.
+    async fn idle_reading(
+        &self,
+        email: Option<&str>,
+        plan: Option<&str>,
+    ) -> (Option<Usage>, Option<String>) {
+        let Some(email) = email else {
+            return (None, None);
+        };
+        let now = Moment::now();
+        let selected = self.web.selection();
+        let held = self
+            .last_full
+            .lock()
+            .ok()
+            .and_then(|mut last| last.remove(email));
+        let reselected = held
+            .as_ref()
+            .and_then(|held| held.web.as_ref())
+            .is_some_and(|web| web.selected != selected || web.plan.as_deref() != plan);
+        let still_holds = held
+            .filter(|held| !reselected && held.seen.age(now).is_some_and(|gap| gap <= MEMORY_GAP));
+        if let Some(held) = still_holds {
+            if let Some(usage) = idle_usage(&held.usage, now.wall) {
+                let team = held.web.as_ref().map(|web| web.team.clone());
+                self.remember(email, Remembered { seen: now, ..held });
+                return (Some(usage), team);
+            }
+        }
+        let Some(web::TeamReading { team, usage }) = self.web.fetch(email, plan, &selected).await
+        else {
+            return (None, reselected.then_some(selected));
+        };
+        // A verified team reading is a full reading: with it, the next idle answer
+        // doesn't have to call dev.meta.ai again.
+        let origin = WebOrigin {
+            selected,
+            plan: plan.map(str::to_string),
+            team: team.clone(),
+        };
+        self.remember(
+            email,
+            Remembered {
+                usage: usage.clone(),
+                web: Some(origin),
+                seen: now,
+            },
+        );
+        (Some(usage), Some(team))
     }
 
     fn auth_path(&self) -> Result<PathBuf, FetchError> {
@@ -453,31 +529,23 @@ impl MuseProvider {
                     subscription_renews_at: None,
                     subscription_ends_at: None,
                 });
-                let usage = match (reading.usage, reading.email.as_deref()) {
+                let (usage, allowance) = match (reading.usage, reading.email.as_deref()) {
                     (Some(usage), email) => {
                         if let Some(email) = email {
-                            self.remember(email, &usage);
+                            self.remember(
+                                email,
+                                Remembered {
+                                    usage: usage.clone(),
+                                    web: None,
+                                    seen: Moment::now(),
+                                },
+                            );
                         }
-                        usage
+                        (usage, None)
                     }
                     (None, email) => {
-                        let idle = email.and_then(|email| {
-                            let last = self.last_full.lock().ok()?.get(email).cloned()?;
-                            idle_usage(&last, chrono::Utc::now())
-                        });
-                        let idle = match idle {
-                            Some(idle) => Some(idle),
-                            None => {
-                                let web = self.web.fetch(email, reading.plan.as_deref()).await;
-                                // A verified team reading is a full reading: remember
-                                // it, so the next idle answer fills from memory
-                                // instead of calling dev.meta.ai again every minute.
-                                if let (Some(email), Some(usage)) = (email, web.as_ref()) {
-                                    self.remember(email, usage);
-                                }
-                                web
-                            }
-                        };
+                        let (idle, allowance) =
+                            self.idle_reading(email, reading.plan.as_deref()).await;
                         let Some(idle) = idle else {
                             // Nothing to build from, so keep the last served
                             // reading (if any) with a transient class, rather
@@ -490,15 +558,18 @@ impl MuseProvider {
                             );
                             return (
                                 FetchAttempt::failure(observed, Some(source.to_string()), error)
-                                    .with_account_info(info),
+                                    .with_account_info(info)
+                                    .with_allowance(allowance),
                                 None,
                             );
                         };
-                        idle
+                        (idle, allowance)
                     }
                 };
                 (
-                    FetchAttempt::success(observed, source, usage).with_account_info(info),
+                    FetchAttempt::success(observed, source, usage)
+                        .with_account_info(info)
+                        .with_allowance(allowance),
                     None,
                 )
             }

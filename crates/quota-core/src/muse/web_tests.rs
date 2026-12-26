@@ -446,6 +446,99 @@ async fn a_web_reading_is_remembered_so_the_next_idle_answer_costs_no_web_reques
     assert!((usage.secondary.unwrap().used_percent - 15.07297103).abs() < 0.00001);
 }
 
+fn team_config(team: &str) -> QuotaConfig {
+    QuotaConfig {
+        muse: MuseConfig {
+            team_id: Some(team.to_string()),
+        },
+        ..QuotaConfig::default()
+    }
+}
+
+/// A second visible team, with half of its week used.
+fn two_teams() -> Vec<(&'static str, u16, String)> {
+    let teams = r#"{"teams":[{"team_id":424242424242,"team_name":"My Team"},{"team_id":777,"team_name":"Work"}]}"#;
+    let mut work = quota();
+    work["subscription_quota"]["weekly_weighted_used"] = "30000000000".into();
+    vec![
+        ("/api/portal/teams", 200, teams.into()),
+        (
+            "/api/portal/teams/777/subscription-quota",
+            200,
+            work.to_string(),
+        ),
+    ]
+}
+
+/// The week in memory belongs to the team that was read. Another choice is read
+/// at once, and an unchanged one costs no further web request.
+#[tokio::test]
+async fn another_team_is_read_anew_and_only_once() {
+    let mut f = Fixture::new(Some(TEAM), two_teams()).await;
+    let live = LiveQuotaConfig::new(team_config(TEAM));
+    f.provider.web.config = live.clone();
+    assert!(f.fetch().await.usage.is_ok());
+
+    live.apply_managed(Ok(team_config("777")));
+    let before = f.web.paths().len();
+    for poll in ["first", "second"] {
+        let attempt = f.fetch().await;
+        let weekly = attempt.usage.unwrap().secondary.unwrap();
+        assert_eq!(weekly.used_percent, 50.0, "{poll} poll");
+        assert_eq!(attempt.allowance.as_deref(), Some("777"), "{poll} poll");
+        assert_eq!(f.web.paths().len(), before + 3, "{poll} poll");
+    }
+}
+
+/// When the new choice can't be verified, the old team's figures go too, also in
+/// the published row.
+#[tokio::test]
+async fn an_unverified_team_shows_no_figures_of_the_team_before() {
+    let mut f = Fixture::new(Some(TEAM), two_teams()).await;
+    let live = LiveQuotaConfig::new(team_config(TEAM));
+    f.provider.web.config = live.clone();
+    let registry = crate::Registry::new(vec![Box::new(f.provider)]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    registry.refresh_tick(&cancel).await;
+    assert!(registry.get_usage(None).await[0].usage.is_some());
+
+    live.apply_managed(Ok(team_config("123")));
+    crate::tests::force_due(&registry, "muse");
+    registry.refresh_tick(&cancel).await;
+    let entry = registry.get_usage(None).await.remove(0);
+    assert!(entry.usage.is_none(), "{entry:?}");
+    assert_eq!(entry.error_class.as_deref(), Some("upstream_failed"));
+    assert_eq!(entry.account.as_deref(), Some("ada@example.com"));
+}
+
+/// After a pause, another device may have used the plan and gone idle again, so
+/// the week is read anew. The scheduler's clock can stand still in a sleep, so
+/// here only the wall clock shows the pause.
+#[tokio::test]
+async fn a_pause_between_polls_ends_the_remembered_week() {
+    let f = Fixture::new(Some(TEAM), vec![]).await;
+    assert!(f.fetch().await.usage.is_ok());
+    for (minutes, web_requests) in [(9, 3), (11, 6), (0, 6)] {
+        for held in f.provider.last_full.lock().unwrap().values_mut() {
+            held.seen.wall -= chrono::Duration::minutes(minutes);
+        }
+        assert!(f.fetch().await.usage.is_ok());
+        assert_eq!(
+            f.web.paths().len(),
+            web_requests,
+            "after a pause of {minutes} minutes"
+        );
+    }
+
+    // Without a web session nothing says what happened during the pause.
+    f.loader
+        .install_rows_for_test(&[("apikey:muse:ada", "apikey")]);
+    for held in f.provider.last_full.lock().unwrap().values_mut() {
+        held.seen.wall -= chrono::Duration::minutes(11);
+    }
+    f.withheld().await;
+}
+
 #[tokio::test]
 async fn idle_or_expired_five_hour_window_has_no_usage_or_reset() {
     for expired in [false, true] {

@@ -2328,7 +2328,11 @@ impl Registry {
                 // The time the new reading describes. For a cache-backed lane or
                 // a forwarded call reading, that isn't when it reached insula.
                 next.last_success_wall,
-                refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref()),
+                refresh::observations_differ(prev.observation.as_ref(), next.observation.as_ref())
+                    || refresh::allowances_differ(
+                        prev.allowance.as_deref(),
+                        next.allowance.as_deref(),
+                    ),
                 completed_at,
                 refresh::poll_interval(&key.provider),
             ),

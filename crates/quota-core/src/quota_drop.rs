@@ -149,8 +149,8 @@ pub enum DropObservation {
 /// it, so the count and the decision cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotComparable {
-    /// The credential now serves a different account, so the two readings do not
-    /// describe one series.
+    /// The credential now serves a different account, or another allowance of the
+    /// same one, so the two readings do not describe one series.
     AccountChanged,
     /// Nothing to compare against: a cold slot, or an entry carrying no usage.
     NoPriorReading,

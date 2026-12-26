@@ -340,6 +340,9 @@ pub struct ProviderSlot {
     /// Cadence bookkeeping for the poll, not serving state. A failed poll still
     /// stamps it so a vault that cannot answer is not asked every tick.
     pub last_status_poll_at: Option<Instant>,
+    /// The allowance that the last reading was for, or the one that a failed
+    /// attempt asked for since. See [`FetchAttempt::allowance`].
+    pub(crate) allowance: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +381,7 @@ impl ProviderSlot {
             retry_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
+            allowance: None,
         }
     }
 
@@ -653,6 +657,12 @@ pub fn observations_differ(
     }
 }
 
+/// Whether two readings of one account are known to describe two allowances. A
+/// side that names none says nothing about a change.
+pub(crate) fn allowances_differ(before: Option<&str>, after: Option<&str>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if before != after)
+}
+
 /// Name the vault record that a fetch read, when its provider didn't.
 ///
 /// Without the version a replaced key looks unchanged, so a failing fetch would
@@ -799,6 +809,7 @@ fn next_slot_after_attempt_inner(
             retry_count: prev.retry_count,
             last_failure_class: prev.last_failure_class,
             last_status_poll_at: None,
+            allowance: None,
         };
     }
 
@@ -806,6 +817,8 @@ fn next_slot_after_attempt_inner(
         observations_differ(prev.observation.as_ref(), attempt.observed.as_ref());
     let identity_may_have_changed = identity_unverified && prev.observation.is_some();
     let account_changed = observed_account_changed || identity_may_have_changed;
+    let allowance_changed =
+        allowances_differ(prev.allowance.as_deref(), attempt.allowance.as_deref());
     let observation = attempt
         .observed
         .clone()
@@ -834,8 +847,9 @@ fn next_slot_after_attempt_inner(
     // Scoped to the same account: an identity change legitimately resets the wall
     // time to None, and a new account's first reading has nothing to be older
     // than.
-    let supersedes =
-        account_changed || value_time_supersedes(value_observed_at, prev.last_success_wall, false);
+    let supersedes = account_changed
+        || allowance_changed
+        || value_time_supersedes(value_observed_at, prev.last_success_wall, false);
     if attempt.usage.is_ok() && !supersedes {
         // DISCLOSED, because the consumer-facing situation is the one `stale`
         // already describes: the reading served was not obtained by the latest
@@ -981,9 +995,12 @@ fn next_slot_after_attempt_inner(
             retry_count: 0,
             last_failure_class: None,
             last_status_poll_at: None,
+            allowance: attempt.allowance,
         },
         Err(error) => {
-            let retry_base = if account_changed {
+            // Another allowance of the same account ends the held reading as a new
+            // account does, but the name stays: it is still the same account.
+            let retry_base = if account_changed || allowance_changed {
                 ProviderSlot::due_now(completed, prev.incarnation)
             } else {
                 prev.clone()
@@ -1015,7 +1032,7 @@ fn next_slot_after_attempt_inner(
                     SlotStatus::Degraded,
                 ),
             };
-            let label_in_flux = account_changed || retry_base.label_in_flux;
+            let label_in_flux = account_changed || prev.label_in_flux;
             ProviderSlot {
                 // The FIRST failure of this run, not the latest. Preserved
                 // across retries so an hour-long outage reports an hour rather
@@ -1118,6 +1135,11 @@ fn next_slot_after_attempt_inner(
                 retry_count,
                 last_failure_class: Some(class),
                 last_status_poll_at: None,
+                allowance: if account_changed {
+                    attempt.allowance
+                } else {
+                    attempt.allowance.or_else(|| prev.allowance.clone())
+                },
                 last_accelerated_listed_version: prev.last_accelerated_listed_version,
             }
         }
@@ -1662,6 +1684,7 @@ mod tests {
             rate_limited: None,
             limit_reading: None,
             sign_in_rejected: false,
+            allowance: None,
         }
     }
 

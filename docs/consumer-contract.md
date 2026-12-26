@@ -3397,7 +3397,9 @@ a goodwill grant, a plan change and an upstream correction look the same.
 
 These do not count as drops:
 
-- a decrease across an account change (two accounts are not one series);
+- a decrease across an account change (two accounts are not one series), or
+  across a change of the team whose allowance is read (`vercel-budget`, and
+  `muse` readings from a dev.meta.ai team);
 - a lower figure in a slot that now holds another allowance, shown by another
   `modelScope` (a `doubao` slot when a Coding Plan starts or ends) or by a
   `windowMinutes` of another kind (a week in place of a month, for `cursor`; months
@@ -3429,7 +3431,9 @@ because two identity-less credentials cannot be shown to be one account.
 `the_same_decrease_across_a_gap_is_not_observed_continuously`,
 `a_suspend_shaped_clock_disagreement_is_not_observed_continuously`,
 `a_switch_to_an_older_source_is_a_drop_without_confidence`,
-`a_changed_account_is_never_a_drop`, `ordinary_consumption_is_not_a_drop`,
+`a_changed_account_is_never_a_drop`,
+`a_change_of_team_is_no_drop_and_keeps_no_figure_of_the_other_team`,
+`ordinary_consumption_is_not_a_drop`,
 `a_plan_that_starts_or_ends_is_not_a_quota_drop`,
 `a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop`,
 `relaxation_engaging_is_not_a_drop`,
@@ -3884,7 +3888,10 @@ Muse's `POST https://api.meta.ai/muse-code/key` omits `subs_usage` while the
 5-hour window is idle, even when weekly usage is nonzero. A remembered full
 reading for the mint response's `user_email` wins: 5h becomes 0% without a reset,
 and the weekly figure stays unchanged until its reset passes (then 0% without
-a known next reset). This memory is per process, not durable.
+a known next reset). This memory is per process, not durable. It counts only
+while polls follow each other: an idle answer says that the 5-hour window is idle
+now, not that nothing was used since. After more than 10 minutes without an
+answered poll, for example a sleep, the reading is no longer remembered.
 
 Without a remembered reading, a deposited dev.meta.ai session can supply the
 quota of the team that holds the login's subscription. With no team configured,
@@ -3898,7 +3905,10 @@ explicitly, set the optional string `muse.team_id` in the quota config, for
 example `{"muse":{"team_id":"424242424242"}}`; it reloads live on the same
 schedule as `codex.auto_use_resets`, and then only that team is read. A web
 reading that serves is remembered like a full one, so later idle answers cost
-no further requests.
+no further requests. It is remembered for that choice of team: when
+`muse.team_id` or the login's plan changes, the next idle answer reads the web
+again. If the newly chosen team can't be verified, the figures of the team before
+are withheld too.
 
 The web lane follows CodexBar v0.79.0:
 
@@ -3940,7 +3950,10 @@ rows of their own.
 `email_mismatch_withholds_web_reading`, `tier_mismatch_withholds_web_reading`,
 `remembered_reading_wins_without_any_web_requests`,
 `web_never_receives_device_token`, `mint_never_receives_cookie`,
-`team_selection_reloads_on_the_existing_provider` (`muse/web_tests.rs`).
+`team_selection_reloads_on_the_existing_provider`,
+`another_team_is_read_anew_and_only_once`,
+`an_unverified_team_shows_no_figures_of_the_team_before`,
+`a_pause_between_polls_ends_the_remembered_week` (`muse/web_tests.rs`).
 
 **Anthropic five-hour windows reset at a boundary; they do not slide.** Polling
 one account repeatedly within an active window shows its `resetsAt` constant

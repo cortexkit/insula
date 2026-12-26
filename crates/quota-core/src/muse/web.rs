@@ -41,6 +41,13 @@ pub(super) struct TeamQuota {
     state: Mutex<State>,
 }
 
+/// A team's quota, and which team it is.
+#[derive(Debug, PartialEq)]
+pub(super) struct TeamReading {
+    pub(super) team: String,
+    pub(super) usage: Usage,
+}
+
 #[derive(Debug, PartialEq)]
 enum Unavailable {
     Expired,
@@ -102,7 +109,7 @@ impl TeamQuota {
         &self,
         handle: &CredentialHandle,
         version: u64,
-        result: &Result<Option<Usage>, Unavailable>,
+        result: &Result<Option<TeamReading>, Unavailable>,
     ) {
         let Some(id) = handle.vault_credential_id() else {
             return;
@@ -151,18 +158,27 @@ impl TeamQuota {
         None
     }
 
-    pub(super) async fn fetch(&self, email: Option<&str>, plan: Option<&str>) -> Option<Usage> {
-        let email = email?.trim().to_lowercase();
-        if email.is_empty() {
-            return None;
-        }
-        let selected = self
-            .config
+    /// The team chosen in the settings, or an empty string when insula chooses.
+    pub(super) fn selection(&self) -> String {
+        self.config
             .muse()
             .team_id
             .unwrap_or_default()
             .trim()
-            .to_string();
+            .to_string()
+    }
+
+    /// Read the quota of the team that `selected` names (see [`Self::selection`]).
+    pub(super) async fn fetch(
+        &self,
+        email: &str,
+        plan: Option<&str>,
+        selected: &str,
+    ) -> Option<TeamReading> {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() {
+            return None;
+        }
         let mut budget = 5;
         let mut unverified = Vec::new();
         for handle in self.vault.enrichment_deposits() {
@@ -198,7 +214,7 @@ impl TeamQuota {
                 continue;
             }
             let result = self
-                .team_quota(&cookie, &email, plan, &selected, None, &mut budget)
+                .team_quota(&cookie, &email, plan, selected, None, &mut budget)
                 .await;
             self.note_session(&handle, version, &result);
             if let Ok(quota) = result {
@@ -209,7 +225,7 @@ impl TeamQuota {
         // request to prove ownership, and all deposits share a five-request cap.
         for (handle, cookie, version, user) in unverified {
             let result = self
-                .team_quota(&cookie, &email, plan, &selected, Some(&user), &mut budget)
+                .team_quota(&cookie, &email, plan, selected, Some(&user), &mut budget)
                 .await;
             self.note_session(&handle, version, &result);
             if let Ok(quota) = result {
@@ -227,7 +243,7 @@ impl TeamQuota {
         selected: &str,
         user: Option<&str>,
         budget: &mut usize,
-    ) -> Result<Option<Usage>, Unavailable> {
+    ) -> Result<Option<TeamReading>, Unavailable> {
         let response = self.get(cookie, "/api/portal/teams", false, budget).await?;
         let listed = response["teams"].as_array().ok_or(Unavailable::Other)?;
         let teams: Vec<_> = listed
@@ -279,7 +295,7 @@ impl TeamQuota {
             if quota["tier"].as_str().map(str::trim) != Some(plan) {
                 return Ok(None);
             }
-            return Ok(parse_quota(&quota, chrono::Utc::now().timestamp() as f64));
+            return Ok(team_reading(team, &quota));
         }
         // No team configured: pick the team whose subscription is on the
         // login's plan, when exactly one is. The session is already proven to
@@ -313,7 +329,7 @@ impl TeamQuota {
         }
         let (team, quota) = matches.pop().expect("exactly one match");
         self.note_chosen(email, &team);
-        Ok(parse_quota(&quota, chrono::Utc::now().timestamp() as f64))
+        Ok(team_reading(&team, &quota))
     }
 
     async fn subscription_quota(
@@ -372,6 +388,14 @@ fn amount(value: &Value) -> Option<f64> {
         _ => return None,
     };
     (number.is_finite() && number >= 0.0).then_some(number)
+}
+
+fn team_reading(team: &Team, quota: &Value) -> Option<TeamReading> {
+    let usage = parse_quota(quota, chrono::Utc::now().timestamp() as f64)?;
+    Some(TeamReading {
+        team: team.id.clone(),
+        usage,
+    })
 }
 
 fn parse_quota(quota: &Value, now: f64) -> Option<Usage> {
