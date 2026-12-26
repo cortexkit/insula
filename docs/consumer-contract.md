@@ -1651,6 +1651,9 @@ accounts have:
 - a reset ends within 2 hours, and a limit that it brings back is at least 1% used.
   For ChatGPT that is the week.
 
+Of several accounts the one whose reset ends first is served first, and if they end
+together, the one whose limit comes back last.
+
 **Bounds.** At most one use in 10 minutes per provider and in 30 minutes per
 account. Every request counts, also a manual one and one that used nothing. A
 person's own press isn't held back by the 10 minutes.

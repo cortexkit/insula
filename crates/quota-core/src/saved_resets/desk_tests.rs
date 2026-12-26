@@ -1427,6 +1427,32 @@ async fn a_reset_that_ends_soon_is_used_whether_others_have_room_or_not() {
     }
 }
 
+/// Of two that end at the same moment, the account that would wait longer gets
+/// its reset first, in whichever order the accounts are listed.
+#[tokio::test(start_paused = true)]
+async fn of_resets_that_end_together_the_longest_wait_goes_first() {
+    for provider in PROVIDERS {
+        let first = held(provider, "short", 1);
+        let mut second = held(provider, "long", 1);
+        second.ends_at = first.ends_at;
+        let ending = |reset, back_in_hours| {
+            let mut account = with_room();
+            account.back_in_hours = back_in_hours;
+            account.resets = vec![reset];
+            account
+        };
+        let (short, long) = (ending(first, 20.0), ending(second, 90.0));
+        for accounts in [
+            [(A, short.clone()), (B, long.clone())],
+            [(A, long.clone()), (B, short.clone())],
+        ] {
+            let fixture = Fixture::new(provider, "before_expiry", &accounts).await;
+            fixture.next_turn().await;
+            assert_eq!(fixture.resets_sent(), ["long"], "{provider}");
+        }
+    }
+}
+
 /// Two resets that end soon on two accounts: ten minutes apart.
 #[tokio::test(start_paused = true)]
 async fn resets_that_end_soon_are_used_one_at_a_time() {

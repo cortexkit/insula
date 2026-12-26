@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -964,7 +964,8 @@ impl Registry {
         again.then_some((index, needs, may_use_reset))
     }
 
-    /// Use the reset that ends first of those that would end unused.
+    /// Use the reset that ends first of those that would end unused. Of several
+    /// that end together, the one whose limit comes back last.
     async fn use_before_expiry<'a>(
         &self,
         provider: &str,
@@ -982,7 +983,7 @@ impl Registry {
             max_age: FRESH_FOR,
             now,
         };
-        let mut chosen: Option<(&Seat, super::HeldReset)> = None;
+        let mut chosen: Option<(&Seat, super::HeldReset, Option<DateTime<Utc>>)> = None;
         for seat in seats {
             let lane = seat.lane(FRESH_FOR, started);
             let decided = decide::decide_before_expiry(&terms, &lane, None);
@@ -998,15 +999,19 @@ impl Registry {
                 journal.announce_withheld(key, line.as_deref());
             }
             if let Some(Ok(reset)) = decided {
-                if chosen
-                    .as_ref()
-                    .is_none_or(|(_, first)| reset.ends_at < first.ends_at)
-                {
-                    chosen = Some((seat, reset));
+                let back = decide::brought_back(terms.provider, seat.reading()?, &reset)
+                    .iter()
+                    .filter_map(|window| window.resets_at)
+                    .max();
+                if chosen.as_ref().is_none_or(|(_, first, first_back)| {
+                    reset.ends_at < first.ends_at
+                        || (reset.ends_at == first.ends_at && back > *first_back)
+                }) {
+                    chosen = Some((seat, reset, back));
                 }
             }
         }
-        let (seat, reset) = chosen?;
+        let (seat, reset, _) = chosen?;
         let windows = decide::brought_back(terms.provider, seat.reading()?, &reset);
         let age = seat.age(started).unwrap_or_default();
         let decided_on = grounds::describe(&reset, &windows, age);
@@ -1079,7 +1084,7 @@ fn bounds(
     journal: &ResetCoordinator,
     provider: &str,
     seats: &[Seat],
-    now: chrono::DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Option<Bounds> {
     let keys = seats.iter().filter_map(|seat| seat.key.as_deref());
     journal.automatic_bounds(provider, keys, now).ok()
