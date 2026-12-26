@@ -1257,6 +1257,11 @@ unchanged and do not carry `modelScope`.
   Any other reply, a trial, a reset already past, or a failed read publishes
   the monthly window exactly as before, and never changes the entry's error
   class.
+- **`zai`** publishes its longest token or credit limit as `primary`, the
+  shortest of several as `tertiary`, and its limit for tools such as web search
+  as `secondary`, or as `primary` when it is the only kind. Any further limit is
+  a named extra whose id is made of its kind and length in minutes, such as
+  `tokens-1440m` or `tools-1440m`.
 - **`vercel`** publishes one `primary` window, the Token Pass 5-hour window, only
   for a team whose pass has one. A full window is not always a stop; see
   [7.13](#vercel-and-vercel-budget-the-team-balance-and-a-personal-budget).
