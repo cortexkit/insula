@@ -608,7 +608,7 @@ pub trait UsageProvider: Send + Sync {
 ///
 /// Keep the distinction honest at each construction site: choose the variant by
 /// what was actually established there, not by which message reads best.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FetchError {
     /// No credential was found at all: the environment variable is unset, the
     /// file is absent, the browser holds no cookie. Nothing is broken and

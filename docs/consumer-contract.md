@@ -1345,7 +1345,10 @@ unchanged and do not carry `modelScope`.
   otherwise the entry is `no_quota_reported`. The daily Agent Plan quota Ark also
   states is not published. Fixture-verified only.
 - **`doubao`** Ark key lane: `primary` comes from the `x-ratelimit-*-requests`
-  response headers, on HTTP 200 and 429. It needs a readable limit above
+  response headers of a tiny model request, on HTTP 200 and 429. That request can
+  use up quota or cost money, so its answer is used for 15 minutes, a missing or
+  unreadable quota included. `fetchedAt` stays the time of the request. A restart or
+  another key asks anew. It needs a readable limit above
   zero and a readable remaining count; a 429 with a limit and no readable
   remaining count is 100% used. Anything less is `decode_failed`, never an
   invented 0% or 100%. An HTTP 200 with 0 requests left is not believed on its
