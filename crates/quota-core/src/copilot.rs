@@ -609,7 +609,7 @@ mod tests {
         store.publish_if_current(&local, initial.incarnation, seq, next);
 
         let after_wake = now + crate::refresh::AFTER_SLEEP;
-        store.mark_healthy_due(now, after_wake, false);
+        store.mark_healthy_due(now, after_wake, false, |_| false);
         assert_eq!(store.get(&local).unwrap().next_due_at, after_wake);
         assert!(store
             .snapshot()

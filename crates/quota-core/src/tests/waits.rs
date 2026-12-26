@@ -302,6 +302,30 @@ async fn a_poll_that_started_before_the_use_is_followed_by_another_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_sleep_during_a_healthy_poll_keeps_one_wake_poll_due() {
+    let account = WithReset::new();
+    let registry = Registry::new(vec![Box::new(account.clone())]);
+    tick(&registry).await;
+    tokio::time::advance(refresh::CLAUDE_INTERVAL).await;
+    let closed = account.gate.acquire().await.unwrap();
+    tokio::join!(tick(&registry), async {
+        while account.polls() < 2 {
+            tokio::task::yield_now().await;
+        }
+        shift_wall_clock(&registry, chrono::Duration::hours(2));
+        tick(&registry).await;
+        assert_eq!(account.polls(), 2);
+        tokio::time::advance(refresh::AFTER_SLEEP).await;
+        drop(closed);
+    });
+
+    for _ in 0..2 {
+        tick(&registry).await;
+        assert_eq!(account.polls(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_poll_after_a_used_reset_keeps_its_backoff() {
     let account = WithReset::new();
     let registry = Registry::new(vec![Box::new(account.clone())]);

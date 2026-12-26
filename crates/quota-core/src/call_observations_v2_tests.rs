@@ -347,12 +347,13 @@ async fn codex_cadence_exception_tracks_live_config() {
     let last = slot.last_poll_completed_at.unwrap();
     let now = last + std::time::Duration::from_secs(60);
     let due = || {
-        crate::select_due_round_robin(
+        crate::requests::select_due_round_robin(
             &registry.providers,
             vec![(key.clone(), slot.clone())],
             now,
             None,
             registry.codex_resets_armed(),
+            crate::refresh::CONCURRENCY_CAP,
         )
         .0
         .len()
@@ -491,7 +492,7 @@ async fn a_replaced_record_is_polled_although_replies_keep_arriving() {
     let now = scheduler_now();
     let mut slot = registry.store.lock().unwrap().get(&key).unwrap().clone();
     slot.last_accelerated_listed_version = Some(3);
-    slot.next_due_at = now;
+    slot.wish_for_poll_at(now);
     slot.last_call_observation_at = Some(now);
     assert_eq!(slot.poll_due_at("claude", now, false), now);
 }

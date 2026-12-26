@@ -434,7 +434,7 @@ impl SlotStore {
                     .and_then(|o| o.account_id.as_deref())
                     == Some(account_id)
             {
-                slot.next_due_at = slot.rate_limited_until.map_or(now, |until| until.max(now));
+                slot.wish_for_poll_at(now);
                 slot.reset_used_at = Some(now);
             }
         }
@@ -453,23 +453,24 @@ impl SlotStore {
         now: Instant,
         due: Instant,
         codex_resets_armed: bool,
+        running: impl Fn(&SlotKey) -> bool,
     ) {
         for (key, slot) in &mut self.slots {
             let keeps_its_time = crate::refresh::is_billing_poll(&key.provider)
                 || (key.provider == crate::copilot::PROVIDER_NAME && key.handle.is_vault());
             if !keeps_its_time
                 && slot.last_failure_class.is_none()
-                && slot.poll_due_at(&key.provider, now, codex_resets_armed) > due
+                && (running(key) || slot.poll_due_at(&key.provider, now, codex_resets_armed) > due)
             {
-                slot.next_due_at = due;
+                slot.wish_for_poll_at(due);
                 // A reply from before the sleep doesn't put the poll off.
                 slot.last_call_observation_at = None;
             }
         }
     }
 
-    /// Reserve an ordered attempt for an active incarnation. Concurrent attempts
-    /// may overlap, but only the newest reservation is allowed to publish.
+    /// Reserve an ordered attempt for an active incarnation. Only the newest
+    /// reservation is allowed to publish.
     pub fn admit(
         &mut self,
         key: &SlotKey,
@@ -482,6 +483,8 @@ impl SlotStore {
         self.next_attempt_sequence = self.next_attempt_sequence.wrapping_add(1);
         let current = self.slots.get_mut(key)?;
         current.attempt_sequence = sequence;
+        // A wish made after this reservation belongs to a later poll.
+        current.poll_wish_at = None;
         // Admission means the previous relaxation proof is no longer current:
         // serve its raw usage while the next upstream observation is in flight.
         current.relax_eligible = false;

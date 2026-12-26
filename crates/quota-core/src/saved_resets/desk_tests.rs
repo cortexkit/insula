@@ -103,7 +103,13 @@ impl UsageProvider for Shared {
         let version = self.0.record_version.load(Ordering::SeqCst);
         let observed = Some(AccountObservation::new(Some(owner), Some(version)));
         if let Some(fails) = account.fails {
-            return FetchAttempt::failure(observed, None, fails());
+            let error = fails();
+            let rate_limited = matches!(error, FetchError::ProviderStatus(429, _)).then_some(
+                crate::provider::RateLimited {
+                    retry_after_secs: Some(600),
+                },
+            );
+            return FetchAttempt::failure(observed, None, error).with_rate_limited(rate_limited);
         }
         let count = account.resets.len() as u32;
         let reading = LimitReading {
@@ -634,6 +640,188 @@ async fn a_question_polls_what_is_older_than_a_minute_at_once_and_waits_15_secon
         .all(|(_, slot)| slot.last_failure_class.is_none()));
 
     assert_eq!(fixture.word().await, "used");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_joins_a_running_poll_even_when_it_reports_a_rate_limit() {
+    for (failure, expected) in [
+        (None, "account_has_room"),
+        (
+            Some((|| FetchError::ProviderStatus(429, String::new())) as Fails),
+            "reading_unknown",
+        ),
+    ] {
+        let fixture = Fixture::new("claude", "when_work_stops", &[(A, with_room())]).await;
+        let polls = || fixture.stand.poll_count.load(Ordering::SeqCst);
+        lock(&fixture.stand.accounts)[0].1.fails = failure;
+        tokio::time::advance(refresh::CLAUDE_INTERVAL).await;
+        let held = fixture.stand.polls.lock().await;
+        let tick = tokio::spawn({
+            let registry = Arc::clone(&fixture.registry);
+            async move { registry.refresh_tick(&CancellationToken::new()).await }
+        });
+        until("the normal poll", || polls() == 2).await;
+        let question = fixture.question(&[A]);
+        let wanted = Wanted {
+            question: Some(&question),
+            provider: "claude",
+        };
+        let mut answer = std::pin::pin!(fixture.registry.decide_and_send(&wanted, Moment::now()));
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        if failure.is_some() {
+            lock(&fixture.registry.store).mark_account_due("claude", A, scheduler_now());
+        }
+        drop(held);
+        let (answer, _) = answer.await;
+        assert_eq!(word(&answer), expected);
+        tick.await.unwrap();
+        assert_eq!(
+            polls(),
+            2,
+            "the question and the normal turn share the poll"
+        );
+        assert!(lock(&fixture.stand.sent).is_empty());
+
+        if failure.is_some() {
+            let (_, slot) = lock(&fixture.registry.store).snapshot().pop().unwrap();
+            let until = slot
+                .rate_limited_until
+                .expect("the joined 429 set the wait");
+            assert!(until >= scheduler_now() + Duration::from_secs(599));
+            tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+            assert_eq!(word(&fixture.ask(&[A]).await), expected);
+            fixture.poll().await;
+            assert_eq!(polls(), 2, "neither caller cuts the wait short");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_times_out_but_its_poll_is_published_without_another_question() {
+    let fixture = Fixture::new("claude", "when_work_stops", &[(A, with_room())]).await;
+    tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+    let cancel = fixture.registry.request_shutdown_token();
+    let refresher = tokio::spawn({
+        let (registry, cancel) = (Arc::clone(&fixture.registry), cancel.clone());
+        async move { registry.refresh_loop(cancel).await }
+    });
+    let held = fixture.stand.polls.lock().await;
+    let asked = scheduler_now();
+    assert_eq!(word(&fixture.ask(&[A]).await), "reading_unknown");
+    assert_eq!(scheduler_now() - asked, POLL_PATIENCE);
+    assert_eq!(fixture.stand.poll_count.load(Ordering::SeqCst), 2);
+    drop(held);
+
+    until("the detached poll to be published", || {
+        lock(&fixture.registry.store).snapshot()[0]
+            .1
+            .last_poll_completed_at
+            .is_some_and(|completed| completed >= asked + POLL_PATIENCE)
+    })
+    .await;
+    cancel.cancel();
+    refresher.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_began_before_the_reset_cannot_satisfy_read_again() {
+    let fixture = Fixture::new(
+        "claude",
+        "when_work_stops",
+        &[(A, at_limit("claude", "ra"))],
+    )
+    .await;
+    let held = fixture.stand.polls.lock().await;
+    {
+        let mut store = lock(&fixture.registry.store);
+        let (key, mut slot) = store.snapshot().pop().unwrap();
+        slot.next_due_at = scheduler_now();
+        assert!(store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot));
+    }
+    let tick = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        async move { registry.refresh_tick(&CancellationToken::new()).await }
+    });
+    let count = || fixture.stand.poll_count.load(Ordering::SeqCst);
+    until("the pre-use poll", || count() == 2).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let before_use = scheduler_now();
+    assert_eq!(word(&fixture.ask(&[A]).await), "used");
+    until("the account marked due", || {
+        lock(&fixture.registry.store).snapshot()[0]
+            .1
+            .reset_used_at
+            .is_some()
+    })
+    .await;
+    assert_eq!(count(), 2, "the reread cannot overlap the older request");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(held);
+    tick.await.unwrap();
+
+    until("the post-use reading", || {
+        lock(&fixture.registry.saved_resets.polls)
+            .values()
+            .any(|poll| poll.at.steady > before_use)
+    })
+    .await;
+    fixture.poll().await;
+    assert_eq!(count(), 3, "one post-use request, despite the due mark");
+}
+
+struct FullRound {
+    starts: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl UsageProvider for FullRound {
+    fn name(&self) -> &str {
+        "stuck"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok((0..8)
+            .map(|id| CredentialHandle::new(format!("account-{id}")))
+            .collect())
+    }
+
+    async fn fetch_handle(&self, _: &CredentialHandle) -> FetchAttempt {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_starts_a_poll_with_all_eight_normal_places_busy() {
+    let mut fixture = Fixture::new("claude", "when_work_stops", &[(A, with_room())]).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::get_mut(&mut fixture.registry).expect("no other registry owners");
+    registry.providers.push(crate::RegisteredProvider {
+        name: "stuck".to_owned(),
+        cookie_based: false,
+        fetcher: Arc::new(FullRound {
+            starts: Arc::clone(&starts),
+        }),
+    });
+    tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+    let stop = registry.request_shutdown_token();
+    let refresher = tokio::spawn({
+        let (registry, cancel) = (Arc::clone(&fixture.registry), stop.clone());
+        async move { registry.refresh_loop(cancel).await }
+    });
+    until("the eight normal polls", || {
+        starts.load(Ordering::SeqCst) == 8
+    })
+    .await;
+
+    let answer = tokio::time::timeout(Duration::from_secs(1), fixture.ask(&[A]))
+        .await
+        .expect("the saved-reset poll does not wait for a normal place");
+    assert_eq!(word(&answer), "account_has_room");
+    assert_eq!(fixture.stand.poll_count.load(Ordering::SeqCst), 2);
+
+    stop.cancel();
+    refresher.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
