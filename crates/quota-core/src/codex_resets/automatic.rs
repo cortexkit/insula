@@ -64,7 +64,7 @@ enum Reserved {
 }
 
 impl RedemptionRecord {
-    fn undecided(&self) -> bool {
+    pub(super) fn undecided(&self) -> bool {
         self.status == JournalStatus::Pending && !self.claude_declined
     }
 

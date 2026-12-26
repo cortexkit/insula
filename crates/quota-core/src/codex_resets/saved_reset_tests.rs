@@ -386,6 +386,32 @@ async fn after_a_refusal_the_next_press_names_the_credit_that_ends_first_then() 
     );
 }
 
+/// A refused press has no answer to fetch. `codex.auto_use_resets` must not send it
+/// again on every poll, and after 30 minutes it uses the credit that is listed then.
+#[tokio::test]
+async fn the_older_setting_does_not_repeat_a_press_that_was_refused() {
+    for (minutes_ago, sends) in [(5, false), (31, true)] {
+        let (_temp, journal) = journal();
+        let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+        let refusing = Server::new(400, "no such credit").await;
+        let at = Utc::now() - chrono::Duration::minutes(minutes_ago);
+        let refused = press(&coordinator, &refusing, ID, Some("credit-a"), at).await;
+        assert!(refused.result.is_err());
+
+        let accepting = Server::new(200, r#"{"code":"reset"}"#).await;
+        automatic_credit_tick(&coordinator, &accepting, "credit-b").await;
+        assert_eq!(accepting.count(), usize::from(sends), "{minutes_ago}");
+        if sends {
+            let payload = accepting.only_payload();
+            assert_eq!(payload["credit_id"], "credit-b");
+            assert_ne!(payload["redeem_request_id"], ID);
+            let pending = JournalStatus::Pending;
+            let records = journal.records().unwrap();
+            assert!(records.iter().all(|record| record.status != pending));
+        }
+    }
+}
+
 #[tokio::test]
 async fn codex_reset_credit_id_is_omitted_when_empty() {
     let server = Server::new(200, r#"{"code":"reset"}"#).await;
