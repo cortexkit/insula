@@ -540,12 +540,12 @@ mod tests {
         }
     }
 
-    struct SilentVault;
+    struct SilentVault(VaultGetError);
 
     #[async_trait]
     impl CredentialSource for SilentVault {
         async fn copilot_usage(&self, _: &str) -> Result<CopilotUsage, CopilotUsageError> {
-            Err(CopilotUsageError::Vault(VaultGetError::Transient))
+            Err(CopilotUsageError::Vault(self.0))
         }
     }
 
@@ -553,19 +553,27 @@ mod tests {
     /// be missing for the next fifteen minutes.
     #[tokio::test]
     async fn a_vault_that_does_not_answer_is_asked_again_soon() {
-        let provider = CopilotProvider::new_with_handle_loader(
-            Some(Arc::new(SilentVault)),
-            loader([None, None]),
-        );
-        let registry = crate::Registry::new(vec![Box::new(provider)]);
-        registry
-            .refresh_tick(&tokio_util::sync::CancellationToken::new())
-            .await;
-        let now = Instant::now();
-        let slots = registry.slot_store().lock().unwrap().snapshot();
-        assert_eq!(slots.len(), 2);
-        for (_, slot) in slots {
-            assert!(slot.poll_due_at(PROVIDER_NAME, now, false) <= now + Duration::from_secs(10));
+        for (error, longest_wait) in [
+            (VaultGetError::Unreachable, 5),
+            (VaultGetError::Unavailable, 5),
+            // This one is an answer, so it waits like any other failure.
+            (VaultGetError::Transient, 60),
+        ] {
+            let provider = CopilotProvider::new_with_handle_loader(
+                Some(Arc::new(SilentVault(error))),
+                loader([None, None]),
+            );
+            let registry = crate::Registry::new(vec![Box::new(provider)]);
+            registry
+                .refresh_tick(&tokio_util::sync::CancellationToken::new())
+                .await;
+            let now = Instant::now();
+            let slots = registry.slot_store().lock().unwrap().snapshot();
+            assert_eq!(slots.len(), 2);
+            for (_, slot) in slots {
+                let due = slot.poll_due_at(PROVIDER_NAME, now, false);
+                assert!(due <= now + Duration::from_secs(longest_wait), "{error:?}");
+            }
         }
     }
 
