@@ -465,7 +465,7 @@ doesn't allow that.
 | `account_has_room` | an account of the provider isn't at its limit, or Claude states only a rounded 100% for it |
 | `reading_unknown` | an account couldn't be read, so it may have room |
 | `comes_back_soon` | a limit comes back in less than 3 hours; `retry_after_ms` says when |
-| `reset_time_unknown` | a limit doesn't say when it comes back |
+| `reset_time_unknown` | a limit doesn't say when it comes back, or OpenAI reports a limit and none of several windows is at 100% |
 | `no_fitting_reset` | no listed account has a saved reset that brings back all its used-up limits |
 | `recently_used` | one was used less than 10 minutes ago for this provider, or 30 minutes for this account; `retry_after_ms` says how long to wait |
 | `declined` | the provider didn't accept it; nothing was used |
@@ -1681,6 +1681,7 @@ brings back. The line has no reset id.
 **Proven by:** `only_a_reset_that_brings_back_every_limit_fits`,
 `an_account_with_room_that_is_not_listed_prevents_the_use`,
 `chatgpt_at_100_percent_without_openais_word_has_room`,
+`chatgpts_only_window_is_the_limit_that_is_reached`,
 `a_rounded_100_is_not_the_limit`,
 `the_account_that_comes_back_last_uses_the_reset_that_ends_first`,
 `one_use_in_ten_minutes_per_provider_and_in_thirty_per_account`,

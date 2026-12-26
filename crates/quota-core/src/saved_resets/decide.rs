@@ -42,8 +42,9 @@ impl Provider {
     /// room.
     ///
     /// For ChatGPT only OpenAI's own statement counts, never a percent. The
-    /// percents only tell which window it is; when none is full the list is
-    /// empty, and then nobody knows when the account comes back. For Claude,
+    /// percents only tell which window it is. When none is full it's the only
+    /// one, and with several the list is empty, because then nobody knows when
+    /// the account comes back. For Claude,
     /// `models` are the model weeks that the waiting work counts against, and a
     /// 100 counts only as Claude's exact figure: rounded up it can still have
     /// room, so the account counts as one with room.
@@ -57,7 +58,13 @@ impl Provider {
             .iter()
             .filter(|window| window.used_percent >= FULL_PERCENT);
         match self {
-            Self::ChatGpt => (reading.limit_reached == Some(true)).then(|| full.collect()),
+            Self::ChatGpt => (reading.limit_reached == Some(true)).then(|| {
+                let full: Vec<_> = full.collect();
+                match reading.windows.as_slice() {
+                    [only] if full.is_empty() => vec![only],
+                    _ => full,
+                }
+            }),
             Self::Claude => {
                 let full: Vec<_> = full
                     .filter(|window| match &window.kind {

@@ -345,6 +345,19 @@ fn a_limit_without_a_time_prevents_the_use() {
     );
 }
 
+/// OpenAI can say that the limit is reached while its only window reads 99%.
+#[test]
+fn chatgpts_only_window_is_the_limit_that_is_reached() {
+    let mut account = at_week(Provider::ChatGpt, "it", 30.0);
+    account.windows.remove(0);
+    account.windows[0].used_percent = 99.0;
+    let word =
+        |account: &LimitReading| Ask::new(Provider::ChatGpt, vec![lane("a", account)]).work_word();
+    assert_eq!(word(&account), "it");
+    account.limit_reached = Some(false);
+    assert_eq!(word(&account), "account_has_room");
+}
+
 /// Every row of the table: which kinds bring back which limits.
 #[test]
 fn only_a_reset_that_brings_back_every_limit_fits() {
