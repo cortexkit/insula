@@ -243,9 +243,9 @@ fn detail_used_percent(detail: &KimiUsageDetail) -> Option<f64> {
     let used = if let Some(u) = detail.used.as_deref().and_then(parse_i64) {
         u
     } else if let Some(rem) = detail.remaining.as_deref().and_then(parse_i64) {
-        (limit - rem).max(0)
+        limit - rem.clamp(0, limit)
     } else {
-        0
+        return None;
     };
     let used_clamped = used.clamp(0, limit);
     Some((used_clamped as f64 / limit as f64) * 100.0)
@@ -848,6 +848,31 @@ pub(crate) mod tests {
         let usage = normalize_usage(body).unwrap();
         let primary = usage.primary.unwrap();
         assert_eq!(primary.used_percent, 70.0);
+        assert!(usage.secondary.is_none());
+    }
+
+    #[test]
+    fn coding_limits_require_readable_usage_or_remaining() {
+        let body = br#"{
+            "usages": [{
+                "scope": "FEATURE_CODING",
+                "detail": {"limit": "100", "used": "unknown", "remaining": "unknown"},
+                "limits": [{"detail": {"limit": "100", "used": "0"}}]
+            }]
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        assert!(usage.primary.is_none());
+        assert_eq!(usage.secondary.unwrap().used_percent, 0.0);
+
+        let body = br#"{
+            "usages": [{
+                "scope": "FEATURE_CODING",
+                "detail": {"limit": "100", "remaining": "75"},
+                "limits": [{"detail": {"limit": "100"}}]
+            }]
+        }"#;
+        let usage = normalize_usage(body).unwrap();
+        assert_eq!(usage.primary.unwrap().used_percent, 25.0);
         assert!(usage.secondary.is_none());
     }
 

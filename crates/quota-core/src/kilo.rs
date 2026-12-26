@@ -304,7 +304,7 @@ fn pass_window(pass: &PassFields) -> Option<RateWindow> {
     let total = pass.total?;
     let used = pass
         .used
-        .unwrap_or_else(|| pass.remaining.map(|r| (total - r).max(0.0)).unwrap_or(0.0));
+        .or_else(|| pass.remaining.map(|r| (total - r).max(0.0)))?;
     let resets_at = pass.resets_at.clone();
     let used_percent = if total > 0.0 {
         (used / total * 100.0).clamp(0.0, 100.0)
@@ -416,7 +416,7 @@ fn as_f64(value: Option<&Value>) -> Option<f64> {
     let v = value?;
     match v {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         _ => None,
     }
 }
@@ -694,6 +694,40 @@ mod tests {
         ]
         "#;
         assert!(normalize_usage(body).unwrap().primary.is_none());
+    }
+
+    #[test]
+    fn pass_requires_readable_usage_or_remaining() {
+        for (pass, expected) in [
+            (
+                serde_json::json!({"subscription": {"currentPeriodBaseCreditsUsd": 20}}),
+                None,
+            ),
+            (
+                serde_json::json!({"subscription": {
+                    "currentPeriodBaseCreditsUsd": 20, "currentPeriodUsageUsd": "unknown"
+                }}),
+                None,
+            ),
+            (
+                serde_json::json!({"subscription": {
+                    "currentPeriodBaseCreditsUsd": 20, "currentPeriodUsageUsd": 0
+                }}),
+                Some(0.0),
+            ),
+            (
+                serde_json::json!({"total": 20, "remaining": 15}),
+                Some(25.0),
+            ),
+        ] {
+            let body = serde_json::json!([
+                {"result": {"data": {}}},
+                {"result": {"data": pass}},
+                {"result": {"data": {}}}
+            ]);
+            let usage = normalize_usage(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(usage.primary.map(|window| window.used_percent), expected);
+        }
     }
 
     #[test]
