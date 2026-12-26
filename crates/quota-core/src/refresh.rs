@@ -306,6 +306,10 @@ pub struct ProviderSlot {
     /// A reply that establishes a different period clears the old baseline.
     pub(crate) poll_window_used_percent: [Option<f64>; 2],
     pub last_call_observation_at: Option<Instant>,
+    /// When a saved reset of the account was used, until a poll that started
+    /// later is taken in. Until then replies don't put the poll off: one names
+    /// its own windows only, not the restored one or the resets that are left.
+    pub(crate) reset_used_at: Option<Instant>,
     pub status: SlotStatus,
     /// Why the most recent attempt failed, as a stable class name.
     ///
@@ -383,6 +387,7 @@ impl ProviderSlot {
             last_poll_completed_at: None,
             poll_window_used_percent: [None; 2],
             last_call_observation_at: None,
+            reset_used_at: None,
             status: SlotStatus::Pending,
             next_due_at: now,
             rate_limited_until: None,
@@ -437,7 +442,8 @@ impl ProviderSlot {
     /// fell back to polling the provider themselves.
     ///
     /// A replaced record is read when it's due, however many replies arrive:
-    /// they can still come from the credential that it replaced.
+    /// they can still come from the credential that it replaced. So is an
+    /// account whose saved reset was used, see `reset_used_at`.
     pub fn poll_due_at(&self, provider: &str, now: Instant, codex_resets_armed: bool) -> Instant {
         // Billing reads stay slow even after failures or a vault replacement
         // makes next_due_at immediate. Neither event replenishes API credits.
@@ -449,6 +455,7 @@ impl ProviderSlot {
         if !(provider == "codex" && codex_resets_armed)
             && self.last_failure_class.is_none()
             && !self.awaits_replaced_record()
+            && self.reset_used_at.is_none()
             && self
                 .last_call_observation_at
                 .is_some_and(|at| now.saturating_duration_since(at) < CALL_OBSERVED_INTERVAL)
@@ -689,6 +696,29 @@ pub(crate) fn note_record_version(attempt: &mut FetchAttempt, prev: &ProviderSlo
     }
 }
 
+/// Whether the account still waits for the reading after a used saved reset,
+/// now that a fetch is done. `read` says whether that fetch brought a reading.
+///
+/// A poll that was on its way during the use may show what was before it, so
+/// another one follows at once. That one starts later, so there is only one. A
+/// failed fetch keeps its backoff.
+pub(crate) fn await_reading_after_reset(
+    prev: &ProviderSlot,
+    next: &mut ProviderSlot,
+    read: bool,
+    attempt_start: Instant,
+    completed: Instant,
+) {
+    let Some(used) = prev.reset_used_at.filter(|_| read) else {
+        return;
+    };
+    if attempt_start < used {
+        next.next_due_at = completed;
+    } else if next.status == SlotStatus::Fresh && !next.label_in_flux {
+        next.reset_used_at = None;
+    }
+}
+
 /// Compute the whole next slot from one completed attempt.
 ///
 /// A newly observed account invalidates all data belonging to the previous
@@ -804,6 +834,7 @@ fn next_slot_after_attempt_inner(
             last_poll_completed_at: Some(completed),
             poll_window_used_percent: [None; 2],
             last_call_observation_at: prev.last_call_observation_at,
+            reset_used_at: prev.reset_used_at,
             status: prev.status,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -986,6 +1017,7 @@ fn next_slot_after_attempt_inner(
             } else {
                 prev.last_call_observation_at
             },
+            reset_used_at: prev.reset_used_at,
             status: SlotStatus::Fresh,
             next_due_at: completed + poll_interval(provider_name),
             rate_limited_until: None,
@@ -1123,6 +1155,7 @@ fn next_slot_after_attempt_inner(
                 } else {
                     prev.last_call_observation_at
                 },
+                reset_used_at: prev.reset_used_at,
                 status,
                 next_due_at,
                 rate_limited_until: attempt.rate_limited.map(|_| next_due_at),

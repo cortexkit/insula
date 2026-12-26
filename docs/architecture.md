@@ -143,7 +143,8 @@ Claude, `BASE_INTERVAL` (60 s) otherwise. While call readings for an account
 keep arriving, its next poll waits until one interval after the newest reading,
 and never past fifteen minutes after its last poll. This is recomputed at
 admission, so calls stopping restores the ordinary cadence within one interval,
-and cold accounts remain due. A failed slot
+and cold accounts remain due. A used saved reset makes the account's slots due
+now, and call readings can't put that poll off. A failed slot
 waits out a backoff instead: `NON_TRANSIENT_BACKOFF` (300 s) for a failure
 retrying cannot fix, or an exponential backoff capped at
 `MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. A vault row that comes

@@ -419,12 +419,12 @@ impl SlotStore {
     /// Refresh every lane for the redeemed identity, not only the chosen handle:
     /// a duplicate lane must not keep serving its pre-reset credit count.
     ///
-    /// Clearing the call-observation stamp is what makes "now" stick. While
-    /// reply readings arrive, `poll_due_at` holds the poll (up to 15 minutes
-    /// after the last one), whatever `next_due_at` says. And those reply
-    /// readings can't show the reset themselves: a reading whose period starts
-    /// before the held reset time is refused as `early_new_period`. So without
-    /// this, a redeemed account kept its pre-reset reading for up to 15 minutes.
+    /// `reset_used_at` is what makes "now" stick. While reply readings arrive,
+    /// `poll_due_at` holds the poll (up to 15 minutes after the last one),
+    /// whatever `next_due_at` says. And those reply readings can't show the reset
+    /// themselves: a reading whose period starts before the held reset time is
+    /// refused as `early_new_period`. So without this, a redeemed account kept its
+    /// pre-reset reading for up to 15 minutes.
     ///
     /// A lane that an HTTP 429 told to wait keeps its wait.
     pub(crate) fn mark_account_due(&mut self, provider: &str, account_id: &str, now: Instant) {
@@ -437,7 +437,7 @@ impl SlotStore {
                     == Some(account_id)
             {
                 slot.next_due_at = slot.rate_limited_until.map_or(now, |until| until.max(now));
-                slot.last_call_observation_at = None;
+                slot.reset_used_at = Some(now);
             }
         }
     }

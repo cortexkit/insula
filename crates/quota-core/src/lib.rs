@@ -1253,6 +1253,7 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .mark_account_due(provider, &id, scheduler_now());
+            self.saved_resets.want_turn();
         }
         result.result
     }
@@ -2196,7 +2197,8 @@ impl Registry {
             }
             self.saved_resets
                 .note_poll(&unit.key, &prev, &outcome, started);
-            let next = match outcome {
+            let read = matches!(&outcome, FetchOutcome::Attempt(attempt) if attempt.usage.is_ok());
+            let mut next = match outcome {
                 FetchOutcome::Attempt(attempt) => next_slot_after_attempt(
                     &prev,
                     &unit.key.provider,
@@ -2255,6 +2257,7 @@ impl Registry {
                 ),
                 FetchOutcome::Cancelled => continue,
             };
+            refresh::await_reading_after_reset(&prev, &mut next, read, attempt_start, completed_at);
             self.note_cookie_lifetime(&unit.key.handle, &next);
             self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);
         }

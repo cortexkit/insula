@@ -680,7 +680,9 @@ producer-wide outage. This module itself counts an entry as fresh for 120 s
 horizon of 215 s. An account whose call readings keep arriving defers its next
 poll until one interval after the newest reading, and never past fifteen minutes
 after its last completed poll. Once calls stop, its ordinary schedule resumes
-within one interval; cold accounts are never deferred. Codex keeps its normal cadence while live `auto_use_resets`
+within one interval; cold accounts are never deferred. After a saved reset was
+used, readings defer nothing until a poll that started after the use has been taken
+in. Codex keeps its normal cadence while live `auto_use_resets`
 is armed. Failure backoff and vault-repair acceleration take precedence
 over this deferral: an account backing off after a 429 polls on the backoff
 schedule even while call readings arrive.
