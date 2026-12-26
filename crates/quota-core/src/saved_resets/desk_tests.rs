@@ -541,6 +541,21 @@ async fn a_question_polls_what_is_older_than_a_minute_at_once_and_waits_15_secon
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_caller_stops_waiting_even_if_the_decision_has_not_returned() {
+    let (_decision, reply) = watch::channel(None);
+    let start = scheduler_now();
+    let deadline = start + ANSWER_WITHIN;
+    let answer = tokio::time::timeout_at(
+        (deadline + Duration::from_secs(1)).into(),
+        Registry::await_reset_answer(reply, deadline),
+    )
+    .await
+    .expect("a stuck decision must not hold the caller open");
+    assert_eq!(answer, Answer::None(Refusal::new(Reason::InDoubt)));
+    assert!(scheduler_now() < deadline + Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_account_found_with_room_by_the_fresh_poll_prevents_the_use() {
     for provider in PROVIDERS {
         let accounts = [(A, at_limit(provider, "ra")), (B, at_limit(provider, "rb"))];

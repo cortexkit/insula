@@ -340,7 +340,8 @@ impl Registry {
     /// Answer `usage.request_saved_reset`. The work goes on when the caller
     /// goes away, and an identical question gets the same answer.
     pub async fn request_saved_reset(self: &Arc<Self>, question: Question) -> Answer {
-        let mut answer = match self.saved_resets.join(&question.provider, Some(&question)) {
+        let started = Moment::now();
+        let answer = match self.saved_resets.join(&question.provider, Some(&question)) {
             Join::Busy => {
                 let wait = chrono::Duration::seconds(BUSY_RETRY_SECS);
                 return Refusal::after(Reason::RecentlyUsed, wait).into();
@@ -354,7 +355,7 @@ impl Registry {
                         question: Some(&question),
                         provider: &question.provider,
                     };
-                    let (answer, reread) = registry.decide_and_send(&wanted).await;
+                    let (answer, reread) = registry.decide_and_send(&wanted, started).await;
                     if let Some(line) = registry
                         .saved_resets
                         .no_use_line(&question.provider, &answer)
@@ -368,11 +369,20 @@ impl Registry {
                 answer
             }
         };
-        let answered = answer.wait_for(Option::is_some).await;
-        answered
-            .ok()
-            .and_then(|answer| answer.clone())
-            .unwrap_or_else(|| Refusal::new(Reason::Failed).into())
+        Self::await_reset_answer(answer, started.steady + ANSWER_WITHIN).await
+    }
+
+    async fn await_reset_answer(
+        mut answer: watch::Receiver<Option<Answer>>,
+        deadline: Instant,
+    ) -> Answer {
+        match tokio::time::timeout_at(deadline.into(), answer.wait_for(Option::is_some)).await {
+            Ok(Ok(answer)) => answer
+                .clone()
+                .unwrap_or_else(|| Refusal::new(Reason::Failed).into()),
+            Ok(Err(_)) => Refusal::new(Reason::Failed).into(),
+            Err(_) => Refusal::new(Reason::InDoubt).into(),
+        }
     }
 
     fn saved_reset_rule(&self, provider: &str) -> Rule {
@@ -383,8 +393,7 @@ impl Registry {
 
     /// For work that would stop: check the setting, read every account fresh,
     /// decide, and send.
-    async fn decide_and_send(&self, wanted: &Wanted<'_>) -> (Answer, Reread) {
-        let started = Moment::now();
+    async fn decide_and_send(&self, wanted: &Wanted<'_>, started: Moment) -> (Answer, Reread) {
         let provider = wanted.provider;
         let refuse = |refusal: Refusal| (Answer::None(refusal), None);
         if self.saved_reset_rule(provider).choice != SavedResetUse::WhenWorkStops {
@@ -392,6 +401,12 @@ impl Registry {
         }
         self.poll_older_than(provider, FRESH_FOR, POLL_PATIENCE, |_| true)
             .await;
+        if started
+            .age(Moment::now())
+            .is_none_or(|age| age >= SEND_WITHIN)
+        {
+            return refuse(Refusal::new(Reason::ReadingUnknown));
+        }
         // The polls themselves took part of the time.
         let max_age = FRESH_FOR + scheduler_now().saturating_duration_since(started.steady);
         let seats = self.seats(provider, wanted.question.map(|q| &q.credential_refs));
@@ -828,7 +843,7 @@ impl Registry {
             question: None,
             provider,
         };
-        let (answer, reread) = self.decide_and_send(&wanted).await;
+        let (answer, reread) = self.decide_and_send(&wanted, Moment::now()).await;
         if answer == Answer::None(Refusal::new(Reason::Failed)) {
             self.pause_after(provider, &OrderResult::Failed);
         }

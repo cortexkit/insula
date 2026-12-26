@@ -475,7 +475,7 @@ doesn't allow that.
 | `no_fitting_reset` | no listed account has a saved reset that brings back all its used-up limits |
 | `recently_used` | one was used less than 10 minutes ago for this provider, or 30 minutes for this account; `retry_after_ms` says how long to wait |
 | `declined` | the provider didn't accept it; nothing was used |
-| `in_doubt` | the provider's answer didn't arrive; insula repeats the same request itself |
+| `in_doubt` | the question didn't finish in time, so don't assume no reset was used; if a send may have reached the provider, insula records its answer or repeats the same request |
 | `failed` | something else; nothing was sent |
 
 Treat an unknown `reason` like `failed`, and an unknown `outcome` like `none`. A lost
