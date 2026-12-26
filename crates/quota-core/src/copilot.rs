@@ -739,7 +739,7 @@ mod tests {
                 .await
                 .unwrap_err();
             if truncated {
-                assert!(matches!(error, FetchError::Upstream(_)), "{error:?}");
+                assert!(matches!(error, FetchError::Unreachable(_)), "{error:?}");
                 assert_eq!(error.error_class(), "upstream_failed");
             } else {
                 assert!(matches!(error, FetchError::Decode(_)), "{error:?}");

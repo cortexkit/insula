@@ -350,11 +350,14 @@ async fn saved_reset_request_id_validation_and_all_wire_mappings() {
         *result.lock().unwrap() = Ok(outcome);
         let frame = call(&mut wire, 1, reset_params()).await;
         assert_eq!(frame.header.ty, FrameType::Response);
-        assert_eq!(
-            body(&frame),
-            json!({"result":{"outcome":code,"request_id":CLIENT_ID,
-                "redeemed_at":"2026-07-14T11:48:00.000000000+00:00"}})
-        );
+        let mut expected = json!({"result":{"outcome":code,"request_id":CLIENT_ID,
+            "redeemed_at":"2026-07-14T11:48:00.000000000+00:00"}});
+        // Only this outcome says by itself that no reset is left.
+        if outcome == ConsumeOutcome::NoCredit {
+            expected["result"]["causes"] = json!([{"code":"no_reset_left","group":"limit",
+                "started":"no","values":{"provider":{"id":"codex"}}}]);
+        }
+        assert_eq!(body(&frame), expected);
     }
     for (error, code) in [
         (

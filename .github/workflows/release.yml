@@ -84,6 +84,8 @@ jobs:
           set -euo pipefail
           cp insula/docs/module/insula.md module-insula.md
           sha256sum module-insula.md > module-insula.md.sha256
+          cp insula/crates/quota-module/causes-insula.json causes-insula.json
+          sha256sum causes-insula.json > causes-insula.json.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -91,6 +93,8 @@ jobs:
           path: |
             module-insula.md
             module-insula.md.sha256
+            causes-insula.json
+            causes-insula.json.sha256
 
   build:
     name: Build ${{ matrix.asset }}
@@ -227,7 +231,8 @@ jobs:
           program-name: ck-insula
           output: target/${{ matrix.target }}/release/THIRD-PARTY-NOTICES.md
 
-      - name: Generate and verify the packaged cause list
+      # The published list has to be the one that this very program prints.
+      - name: Verify the published cause list
         shell: bash
         env:
           RUST_TARGET: ${{ matrix.target }}
@@ -236,8 +241,7 @@ jobs:
           dir="target/$RUST_TARGET/release"
           bin="$dir/ck-insula"
           [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
-          "$bin" --causes > "$dir/causes-insula.json"
-          cmp "$dir/causes-insula.json" crates/quota-module/causes-insula.json
+          "$bin" --causes | cmp - crates/quota-module/causes-insula.json
 
       # The Mac program ships inside an app, so that macOS names it "Usage Limits" and
       # not "ck-insula" wherever it asks a person something. Absent secrets fail the
@@ -314,12 +318,9 @@ jobs:
         env:
           ARCHIVE: ${{ steps.app.outputs.archive }}
           CHECKSUM: ${{ steps.app.outputs.checksum }}
-          RUST_TARGET: ${{ matrix.target }}
         run: |
           mv "$ARCHIVE" "$CHECKSUM" .
           shasum -a 256 -c "${{ matrix.asset }}.zip.sha256"
-          zip -j "${{ matrix.asset }}.zip" "target/$RUST_TARGET/release/causes-insula.json"
-          shasum -a 256 "${{ matrix.asset }}.zip" > "${{ matrix.asset }}.zip.sha256"
 
       # Keep the executable at the archive root for the installer, with the
       # notices beside it. The macOS app has its own steps above.
@@ -330,9 +331,9 @@ jobs:
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe THIRD-PARTY-NOTICES.md causes-insula.json
+            7z a -tzip "../../../${{ matrix.asset }}.zip" ck-insula.exe THIRD-PARTY-NOTICES.md
           else
-            zip -j "../../../${{ matrix.asset }}.zip" ck-insula THIRD-PARTY-NOTICES.md causes-insula.json
+            zip -j "../../../${{ matrix.asset }}.zip" ck-insula THIRD-PARTY-NOTICES.md
           fi
 
       - name: Check third-party notices in the release ZIP
@@ -432,6 +433,8 @@ jobs:
             assets/*.zip.sha256
             assets/module-insula.md
             assets/module-insula.md.sha256
+            assets/causes-insula.json
+            assets/causes-insula.json.sha256
             assets/release-manifest.json
           name: ${{ steps.release-text.outputs.title }}
           body_path: ${{ steps.release-text.outputs.text-file }}

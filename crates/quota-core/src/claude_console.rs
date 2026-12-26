@@ -753,7 +753,7 @@ mod tests {
                 .fetch_handle(&CredentialHandle::scoped(COOKIE_FAMILY, "browser-session"))
                 .await
                 .usage,
-            Err(FetchError::Upstream(_))
+            Err(FetchError::Unreachable(_))
         ));
     }
 

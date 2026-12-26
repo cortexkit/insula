@@ -2,7 +2,8 @@
 
 The public changelog is [GitHub Releases](https://github.com/cortexkit/insula/releases).
 A release is an annotated `vX.Y.Z` tag on a landed, CI-tested commit, five binary
-ZIPs with SHA256 sidecars, and `release-manifest.json`. The release index at
+ZIPs with SHA256 sidecars, the module's page, its list of causes
+(`causes-insula.json`), and `release-manifest.json`. The release index at
 `https://cortexkit.io/releases/v1/index.json` advertises the version and its
 `requires_core` floor to installers.
 

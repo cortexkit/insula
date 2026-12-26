@@ -2087,6 +2087,31 @@ fn reset_error_with_cause(
     serde_json::to_value(body).expect("error bodies serialize")
 }
 
+/// What a provider said in words, from an already scrubbed excerpt of its
+/// refusal. A code, a page or a body that isn't a message says nothing to a
+/// person, so it isn't quoted.
+fn provider_words(excerpt: &str) -> Option<String> {
+    let excerpt = excerpt.trim();
+    let said = if excerpt.starts_with(['{', '[']) {
+        let body: serde_json::Value = serde_json::from_str(excerpt).ok()?;
+        ["/error/message", "/message", "/detail", "/error"]
+            .iter()
+            .find_map(|at| body.pointer(at)?.as_str())?
+            .to_owned()
+    } else if excerpt.starts_with('<') {
+        return None;
+    } else {
+        excerpt.to_owned()
+    };
+    let words: Vec<_> = said.split_whitespace().collect();
+    let said: String = words
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    (words.len() > 1).then_some(said)
+}
+
 fn saved_reset_error_cause(
     error: &quota_core::codex_resets::SavedResetError,
     provider_id: &str,
@@ -2096,17 +2121,6 @@ fn saved_reset_error_cause(
         codex_resets::SavedResetError::*,
     };
     let provider = provider_id.to_owned();
-    let quote = |words: &str| {
-        let text: String = words
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect();
-        (!text.is_empty()).then_some(text)
-    };
     let (cause, started) = match error {
         UnknownAccount => (UsageCause::AccountGone, Started::NO),
         PersonRequired => (UsageCause::PersonNeeded, Started::NO),
@@ -2131,18 +2145,12 @@ fn saved_reset_error_cause(
         ProviderRefused(excerpt) => (
             UsageCause::ResetRefused {
                 provider,
-                said: quote(excerpt),
+                said: provider_words(excerpt),
             },
             Started::NO,
         ),
-        ProviderDeclined { reason, .. } => (
-            UsageCause::ResetRefused {
-                provider,
-                said: reason.as_deref().and_then(quote),
-            },
-            Started::NO,
-        ),
-        UnavailableRefusal(_) => (
+        // A reason such as `tier` is a word for programs, not something said.
+        ProviderDeclined { .. } | UnavailableRefusal(_) => (
             UsageCause::ResetRefused {
                 provider,
                 said: None,
@@ -2786,6 +2794,30 @@ impl Error for ModuleError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_words_of_a_provider_are_quoted() {
+        for (excerpt, said) in [
+            ("No reset is left.", Some("No reset is left.")),
+            (" Two\n lines ", Some("Two lines")),
+            (
+                r#"{"error":{"message":"Not on this plan"}}"#,
+                Some("Not on this plan"),
+            ),
+            (
+                r#"{"detail":"Try again tomorrow"}"#,
+                Some("Try again tomorrow"),
+            ),
+            (r#"{"detail":{"code":"no_credit"}}"#, None),
+            (r#"{"error":"no_credit"}"#, None),
+            (r#"{"message":"cut off in the mid"#, None),
+            ("<html><body>Forbidden here</body>", None),
+            ("tier", None),
+            ("", None),
+        ] {
+            assert_eq!(provider_words(excerpt).as_deref(), said, "{excerpt}");
+        }
+    }
+
     #[test]
     fn registration_hello_echoes_launch_nonce_only_on_the_legacy_stream() {
         let nonce = Some(("fixture-nonce", subc_os::LaunchNonceSource::Fd));

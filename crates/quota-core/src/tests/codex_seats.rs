@@ -547,7 +547,7 @@ fn the_spend_bound_on_one_seat_does_not_hold_another_seat() {
                 now + chrono::Duration::minutes(1)
             )
             .unwrap(),
-        ManualReservation::RecentlyReset(_)
+        ManualReservation::RecentlySpent(_)
     ));
 }
 
