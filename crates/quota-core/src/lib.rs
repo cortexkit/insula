@@ -1353,14 +1353,30 @@ impl Registry {
             .fetcher
             .use_saved_reset(&key.handle, &id, seat_person.as_deref(), request_id, kind)
             .await;
-        if result.consume_attempted {
-            self.store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .mark_account_due(provider, &id, scheduler_now());
-            self.saved_resets.want_turn();
+        // The sign-in that was asked is gone or somebody else's since its last poll.
+        let replaced = matches!(result.result, Err(SavedResetError::UnknownAccount));
+        if !(result.consume_attempted || replaced) {
+            return result.result;
         }
-        result.result
+        let held_by_another = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            store.mark_account_due(provider, &id, scheduler_now());
+            store.snapshot().iter().any(|(other, slot)| {
+                other != &key
+                    && other.provider == provider
+                    && slot.account_id() == Some(id.as_str())
+                    && self.codex_seat_person(other, &id) == seat_person
+            })
+        };
+        self.saved_resets.want_turn();
+        match replaced {
+            false => result.result,
+            // After that poll, a repeat finds the other sign-in.
+            true if held_by_another => Err(SavedResetError::ProviderUnavailable(
+                "the sign-in was replaced".into(),
+            )),
+            true => Err(self.missing_account(provider)),
+        }
     }
 
     /// Whether `provider` has more than one account, counted like its entries:

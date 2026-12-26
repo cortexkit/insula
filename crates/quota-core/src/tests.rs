@@ -5780,12 +5780,28 @@ async fn saved_reset_real_codex_registry_works_disarmed_and_rechecks_account_ide
         &home.join("auth.json"),
         br#"{"tokens":{"access_token":"replacement-token","account_id":"rotated-account"}}"#,
     );
+    // A stale row must not authorize a replacement identity. The vault's sign-in
+    // still has the account, so the app has to keep the request.
+    let kept = registry
+        .use_saved_reset("codex", "shared-account", None, "phone-request-0002", None)
+        .await;
+    assert!(
+        matches!(kept, Err(SavedResetError::ProviderUnavailable(_))),
+        "{kept:?}"
+    );
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    // Without the vault's sign-in, nobody here has the account any more.
+    {
+        let local = [CredentialHandle::implicit()];
+        let listing = crate::store::AuthoritativeHandles::new([("codex", local.as_slice())]);
+        let mut store = registry.store.lock().unwrap();
+        store.reconcile_batch(&listing, Instant::now());
+    }
     assert_eq!(
         registry
             .use_saved_reset("codex", "shared-account", None, "phone-request-0002", None)
             .await,
-        Err(SavedResetError::UnknownAccount),
-        "a stale row must not authorize a replacement identity"
+        Err(SavedResetError::UnknownAccount)
     );
     assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
     // A completed retry is a journal read, even when the credential has rotated.
