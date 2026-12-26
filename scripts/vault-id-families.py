@@ -251,6 +251,9 @@ def claims(cid, fams):
 
     >>> [claims(cid, fams) for cid in ("apikey:kimi-code-plan-cn:fixture", "oauth:kimi", "oauth:kimi:fixture")]
     [['kimi-for-coding'], ['kimi-for-coding'], ['kimi-for-coding']]
+
+    >>> [claims(cid, fams) for cid in ("copilot:github", "copilot:github:fixture", "copilot:github-other")]
+    [['copilot'], ['copilot'], []]
     """
     return [n for p, n in fams if cid == p or cid.startswith(p + ":")]
 

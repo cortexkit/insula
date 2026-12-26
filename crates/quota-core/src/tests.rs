@@ -2992,6 +2992,7 @@ fn every_wire_error_class_has_a_documented_row() {
             | FetchError::ProviderStatus(..)
             | FetchError::Upstream(_)
             | FetchError::Decode(_)
+            | FetchError::UpstreamAction(_)
             | FetchError::Internal(_) => error.error_class(),
         })
         .collect::<std::collections::BTreeSet<_>>()
@@ -10694,6 +10695,15 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         );
     }
 
+    for id in ["copilot:github", "copilot:github:fixture"] {
+        let providers: Vec<_> = crate::vault_handles::CREDENTIAL_FAMILIES
+            .iter()
+            .filter(|(prefix, _)| crate::vault_handles::handle_id_names_family(id, prefix))
+            .map(|(_, provider)| *provider)
+            .collect();
+        assert_eq!(providers, ["copilot"], "{id}");
+    }
+
     // Browser session keys read billing credits, never ChatGPT subscription usage.
     for id in ["apikey:openai-session", "apikey:openai-session:fixture"] {
         let providers: Vec<_> = crate::vault_handles::CREDENTIAL_FAMILIES
@@ -10710,6 +10720,7 @@ fn the_vaults_canonical_credential_ids_route_to_a_provider() {
         "apikey:openai-admin:fixture",
         "apikey:cerebras",
         "apikey:fireworks-ai",
+        "copilot:github-other",
     ] {
         assert!(
             !crate::vault_handles::CREDENTIAL_FAMILIES

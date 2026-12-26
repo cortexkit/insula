@@ -213,6 +213,21 @@ pub struct ScopedSnapshot {
     pub rows: Vec<ScopedRowState>,
 }
 
+/// A GitHub reply read by the vault without releasing the sign-in token.
+#[derive(Debug, PartialEq)]
+pub struct CopilotUsage {
+    pub status: u16,
+    pub observed_at_ms: i64,
+    pub usage: Option<serde_json::Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CopilotUsageError {
+    Unsupported,
+    RateLimited { retry_after_ms: u64 },
+    Vault(VaultGetError),
+}
+
 /// Vault access supplied by the subc-aware module crate.
 #[async_trait]
 pub trait CredentialSource: Send + Sync {
@@ -223,6 +238,17 @@ pub trait CredentialSource: Send + Sync {
         _min_ttl_ms: u64,
     ) -> Result<VaultCredential, VaultGetError> {
         Err(VaultGetError::FailClosed)
+    }
+
+    /// Ask the vault to read Copilot quota for a stored GitHub sign-in.
+    async fn copilot_usage(&self, _credential_id: &str) -> Result<CopilotUsage, CopilotUsageError> {
+        Err(CopilotUsageError::Unsupported)
+    }
+
+    /// Whether Copilot usage is known to be unavailable on this binding.
+    /// This does not open a route or probe the vault.
+    fn copilot_usage_unsupported(&self) -> bool {
+        false
     }
 
     /// Enumerate the credentials visible through the caller's scoped grants.

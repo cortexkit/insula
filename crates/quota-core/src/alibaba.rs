@@ -619,6 +619,7 @@ fn should_retry_alternate_region(err: &FetchError) -> bool {
         | FetchError::LocalSourceUnavailable(_)
         // Not worth another region: a defect in this module reproduces there,
         // because every region runs the same code against the same input.
+        | FetchError::UpstreamAction(_)
         | FetchError::Internal(_) => false,
     }
 }

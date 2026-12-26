@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quota_core::credential_source::{
-    CredentialSource, CredentialStatus, ScopedRowState, ScopedSnapshot, VaultCredential,
-    VaultGetError,
+    CopilotUsage, CopilotUsageError, CredentialSource, CredentialStatus, ScopedRowState,
+    ScopedSnapshot, VaultCredential, VaultGetError,
 };
 use quota_core::LOG_TAG;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ids::CREDENTIALS_MODULE_ID;
 use crate::registration::{present_claim, ClaimMinter};
+mod copilot;
 mod post;
 pub(crate) use post::{PostRoute, Undelivered};
 mod watch;
@@ -94,6 +95,7 @@ enum ClientFailure {
     /// remedy differs and only this one has one: reopen without the claim.
     IdentityRefused,
     Protocol,
+    CopilotUsageUnsupported,
 }
 
 impl ClientFailure {
@@ -164,7 +166,7 @@ impl ClientFailure {
             // peer sent something untrustworthy, the second says nobody has spoken
             // yet. Widening would have spent that distinction to fix this.
             Self::RouteSetup => VaultGetError::Transient,
-            Self::Protocol => VaultGetError::FailClosed,
+            Self::Protocol | Self::CopilotUsageUnsupported => VaultGetError::FailClosed,
         }
     }
 
@@ -277,6 +279,7 @@ struct ClientState {
     require_identity: bool,
     connection: AsyncMutex<ConnectionState>,
     route: AsyncMutex<RouteState>,
+    copilot_usage_unsupported: AtomicBool,
     pending: Mutex<HashMap<(u32, u64), Pending>>,
     streams: Mutex<HashMap<(u32, u64), watch::StreamSender>>,
     watch_changed: Notify,
@@ -320,6 +323,7 @@ impl ClientState {
             require_identity: false,
             connection: AsyncMutex::new(ConnectionState::Empty { retry_after: None }),
             route: AsyncMutex::new(RouteState::Empty),
+            copilot_usage_unsupported: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             watch_changed: Notify::new(),
@@ -783,7 +787,12 @@ impl ClientState {
                             && Arc::ptr_eq(current_attempt, &shared_attempt)
                     ) {
                         *state = match result {
-                            Ok(lease) => RouteState::Ready(lease),
+                            Ok(lease) => {
+                                state_owner
+                                    .copilot_usage_unsupported
+                                    .store(false, Ordering::Relaxed);
+                                RouteState::Ready(lease)
+                            }
                             Err(_) => RouteState::Empty,
                         };
                     }
@@ -960,9 +969,16 @@ impl ClientState {
         result
     }
 
-    async fn call_once(self: &Arc<Self>, body: Vec<u8>) -> Result<Frame, ClientFailure> {
+    async fn call_once(
+        self: &Arc<Self>,
+        body: Vec<u8>,
+        copilot_usage: bool,
+    ) -> Result<Frame, ClientFailure> {
         let connection = self.connection().await?;
         let route = self.route(&connection).await?;
+        if copilot_usage && self.copilot_usage_unsupported.load(Ordering::Relaxed) {
+            return Err(ClientFailure::CopilotUsageUnsupported);
+        }
         let corr = self.next_corr();
         let frame = Frame::build(
             FrameType::Request,
@@ -975,6 +991,16 @@ impl ClientState {
         .map_err(|_| ClientFailure::Protocol)?;
         let response = self.request(&connection, frame).await?;
         if response.header.ty == FrameType::Error {
+            if copilot_usage && copilot::unknown_method(&response.body) {
+                // A late refusal from an old route must not disable usage reads on the current route.
+                let state = self.route.lock().await;
+                if matches!(*state, RouteState::Ready(current) if current == route) {
+                    self.copilot_usage_unsupported
+                        .store(true, Ordering::Relaxed);
+                    return Err(ClientFailure::CopilotUsageUnsupported);
+                }
+                return Err(ClientFailure::RouteGone);
+            }
             let error = self.classify_error_frame(&response.body);
             if matches!(
                 error,
@@ -988,10 +1014,18 @@ impl ClientState {
     }
 
     async fn call(self: &Arc<Self>, body: Vec<u8>) -> Result<Frame, ClientFailure> {
+        self.call_with_retry(body, false).await
+    }
+
+    async fn call_with_retry(
+        self: &Arc<Self>,
+        body: Vec<u8>,
+        copilot_usage: bool,
+    ) -> Result<Frame, ClientFailure> {
         let outcome = tokio::time::timeout(self.request_timeout, async {
             let mut last = ClientFailure::Transport;
             for attempt in 0..2 {
-                match self.call_once(body.clone()).await {
+                match self.call_once(body.clone(), copilot_usage).await {
                     Ok(frame) => return Ok(frame),
                     Err(error @ (ClientFailure::Transport | ClientFailure::RouteGone))
                         if attempt == 0 =>
@@ -2318,6 +2352,14 @@ impl VaultClient {
 
 #[async_trait]
 impl CredentialSource for VaultClient {
+    async fn copilot_usage(&self, credential_id: &str) -> Result<CopilotUsage, CopilotUsageError> {
+        VaultClient::copilot_usage(self, credential_id).await
+    }
+
+    fn copilot_usage_unsupported(&self) -> bool {
+        self.state.copilot_usage_unsupported.load(Ordering::Relaxed)
+    }
+
     async fn refresh_scoped(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
         self.watch
             .lock()

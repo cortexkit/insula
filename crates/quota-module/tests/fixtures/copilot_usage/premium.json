@@ -1,0 +1,23 @@
+{
+  "result": {
+    "status": 200,
+    "observed_at_ms": 1782864000000,
+    "usage": {
+      "quota_reset_date": "2026-07-01",
+      "quota_snapshots": {
+        "premium_interactions": {
+          "entitlement": 300,
+          "remaining": 240,
+          "percent_remaining": 80.0,
+          "quota_id": "premium_interactions"
+        },
+        "chat": {
+          "entitlement": 1000,
+          "remaining": 500,
+          "percent_remaining": 50.0,
+          "quota_id": "chat"
+        }
+      }
+    }
+  }
+}
