@@ -28,7 +28,8 @@ Before you go back to a version before 0.8.0:
    directory (`$XDG_STATE_HOME`, by default `~/.local/state` on macOS and
    Linux and `%LOCALAPPDATA%` on Windows).
 2. Check that no record has `"status": "pending"`. If one has, don't go
-   back yet: start the module again and let that reset finish first.
+   back yet: start the module again and finish that reset first, by hand as
+   the next section says.
 3. Leave the journal exactly as it is. Don't edit, empty, move or delete it.
 
 A finished record is safe for the older version. It only makes that version
@@ -41,6 +42,16 @@ Before you go back to a version without `codex.saved_resets`,
 `claude.saved_resets` and `saved_resets`, or without `claude.auto_use_resets`,
 remove those settings from the managed settings. An older version refuses settings with a key
 that it does not know, and then uses its defaults.
+
+### Going back to 0.11.0 or older with an unfinished ChatGPT reset
+
+If `codex.auto_use_resets` is above 0, `codex.saved_resets` isn't set and a ChatGPT
+record in the journal is pending, set `codex.auto_use_resets` to 0 before you go
+back and leave it there: those versions send such a request again at once, and can
+use the reset although the account has room. Or finish the record first by using a
+saved reset of that account by hand, at the earliest 30 minutes after the last
+attempt: that takes up the pending request instead of starting a second one, and
+OpenAI's answer closes the record.
 
 ## Verify
 
