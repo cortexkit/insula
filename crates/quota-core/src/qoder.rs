@@ -410,14 +410,16 @@ fn drop_full_window_beside_usable_pool(usage: &mut Usage, pool: &Pool) {
         .remaining
         .as_ref()
         .is_some_and(|amount| amount.minor > 0);
-    if usable
-        && usage
-            .primary
-            .as_ref()
-            .is_some_and(|window| window.used_percent >= 100.0)
-    {
+    if usable && shows_full(usage) {
         usage.primary = None;
     }
+}
+
+fn shows_full(usage: &Usage) -> bool {
+    usage
+        .primary
+        .as_ref()
+        .is_some_and(|window| window.used_percent >= 100.0)
 }
 
 /// The whole deposited header, or `None` when it holds no cookie.
@@ -517,19 +519,26 @@ impl QoderProvider {
         }
     }
 
-    /// The body of one optional request, or `None` for any failure.
+    /// The body of one optional request.
     ///
     /// The time already spent is checked before every request rather than once,
     /// because each may use its full timeout and the member reading must still be
     /// delivered.
-    async fn optional_body(&self, url: &str, cookie: &str, started: Instant) -> Option<Vec<u8>> {
+    async fn optional_body(
+        &self,
+        url: &str,
+        cookie: &str,
+        started: Instant,
+    ) -> Result<Vec<u8>, FetchError> {
         if (self.elapsed_since)(started) > ORGANIZATION_START_LIMIT {
-            return None;
+            return Err(FetchError::Upstream("no time was left to ask".to_string()));
         }
+        let http = self.http.as_ref().ok_or_else(|| {
+            FetchError::Upstream("the HTTP client could not be built".to_string())
+        })?;
         usage_request(url, cookie, ORGANIZATION_TIMEOUT)
-            .send(self.http.as_ref()?)
+            .send(http)
             .await
-            .ok()
     }
 
     /// The body of the member quota request.
@@ -557,25 +566,34 @@ impl QoderProvider {
         Ok(response.body)
     }
 
-    async fn organization_credits(&self, cookie: &str, started: Instant) -> Option<Pool> {
+    /// The credits of the member's organization, or `None` where Qoder answered
+    /// without usable ones. An error means that a request failed, so that nobody
+    /// knows whether there are any.
+    async fn organization_credits(
+        &self,
+        cookie: &str,
+        started: Instant,
+    ) -> Result<Option<Pool>, FetchError> {
         let body = self
             .optional_body(&self.organization_usage_url, cookie, started)
             .await?;
         if !is_enterprise_dashboard(&body) {
-            return normalize_organization(&body);
+            return Ok(normalize_organization(&body));
         }
         let shared = self
             .optional_body(&self.shared_usage_url, cookie, started)
             .await?;
-        let mut pool = normalize_shared_usage(&shared)?;
+        let Some(mut pool) = normalize_shared_usage(&shared) else {
+            return Ok(None);
+        };
         // The balance stands without its date.
-        if let Some(plan) = self
+        if let Ok(plan) = self
             .optional_body(&self.user_plan_url, cookie, started)
             .await
         {
             date_pool(&mut pool, &plan);
         }
-        Some(pool)
+        Ok(Some(pool))
     }
 }
 
@@ -683,7 +701,18 @@ impl UsageProvider for QoderProvider {
             // replaces it.
             let mut pool = None;
             if zero_cap {
-                pool = self.organization_credits(&cookie, started).await;
+                pool = match self.organization_credits(&cookie, started).await {
+                    Ok(pool) => pool,
+                    // The empty allowance would show as used up, although the
+                    // organization may have credits. As a failure of the service it
+                    // leaves the last reading in place, marked as stale.
+                    Err(error) if shows_full(&usage) => {
+                        return Err(FetchError::Upstream(format!(
+                            "qoder: the organization's credits couldn't be read: {error}"
+                        )));
+                    }
+                    Err(_) => None,
+                };
             }
             if let Some(pool) = &pool {
                 drop_full_window_beside_usable_pool(&mut usage, pool);
@@ -1220,6 +1249,35 @@ mod tests {
                 };
                 assert_eq!(attempt.usage.unwrap(), expected, "{organization}");
             }
+        }
+    }
+
+    /// The same empty allowance when the organization can't be asked: nobody knows
+    /// then whether there are credits, so it isn't reported as used up.
+    #[tokio::test]
+    async fn an_empty_allowance_is_not_reported_full_when_the_organization_request_fails() {
+        let member = EMPTY_MEMBER.replace(", \"usage_percentage\": 0", "");
+        for (organization, shared, elapsed) in [
+            ((503, "{}"), (200, SHARED), None),
+            ((401, "{}"), (200, SHARED), None),
+            ((302, ORGANIZATION), (200, SHARED), None),
+            ((200, ENTERPRISE), (503, "{}"), None),
+            ((200, ORGANIZATION), (200, SHARED), Some(&[16_001][..])),
+        ] {
+            let (attempt, _) = mock_routes(
+                &[
+                    (MEMBER_REQUEST, 200, &member),
+                    (ORGANIZATION_REQUEST, organization.0, organization.1),
+                    (SHARED_REQUEST, shared.0, shared.1),
+                    (PLAN_REQUEST, 200, PLAN),
+                ],
+                elapsed,
+            )
+            .await;
+            let case = format!("{organization:?} {shared:?} {elapsed:?}");
+            let error = attempt.usage.expect_err(&case);
+            assert_eq!(error.error_class(), "upstream_failed", "{case}");
+            assert_eq!(attempt.pools, None, "{case}");
         }
     }
 
