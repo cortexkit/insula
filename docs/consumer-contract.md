@@ -2512,7 +2512,9 @@ effect on the next fetch, not halfway through a sequence of budget requests.
 
 Each positive cap publishes a separate USD money pool with `basis: "derived"`,
 `funding: "unknown"`, `total` equal to `max_budget` and `remaining` equal to
-`max(0, max_budget − max(0, spend))`. Personal capacity uses `id: "personal"`.
+`max(0, max_budget − max(0, spend))`. A cap whose spend the proxy doesn't state
+keeps its `total`, has no `remaining` and says `basis: "unstated"`: the limit
+exists and what is left of it is unknown. Personal capacity uses `id: "personal"`.
 If no positive personal cap exists, a matching member's override, then the team's
 default member budget can supply `id: "member"` instead. Only that user's spend
 in that team may be compared with a member cap; user-wide spend is never used.

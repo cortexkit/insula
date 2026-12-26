@@ -179,11 +179,17 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
         // when absent rather than being fabricated. A metered plan that reports
         // its limit but not its next refresh still has real usage to report, and
         // dropping the window would make a used-up plan read as no signal.
+        //
+        // A limit without a readable use is an error: 0% would show a used-up
+        // plan as free, and an entry without a window would show no limit.
+        let used = info.requests_used.filter(|used| *used >= 0.0);
         info.request_limit
             .filter(|limit| *limit > 0.0)
-            .map(|limit| {
-                let used = info.requests_used.unwrap_or(0.0);
-                RateWindow {
+            .map(|limit| -> Result<RateWindow, FetchError> {
+                let used = used.ok_or_else(|| {
+                    FetchError::Decode("warp states a request limit without its use".to_string())
+                })?;
+                Ok(RateWindow {
                     window_kind: None,
                     used_percent: (used / limit * 100.0).clamp(0.0, 100.0),
                     raw_used_percent: None,
@@ -194,8 +200,9 @@ pub fn normalize_usage(body: &[u8]) -> Result<Usage, FetchError> {
                     regeneration: None,
                     breakdown: None,
                     model_scope: Some(cortexkit_provider_usage::model_scope::ALL.to_string()),
-                }
+                })
             })
+            .transpose()?
     };
 
     Ok(Usage {
@@ -335,6 +342,27 @@ mod tests {
             primary.resets_at, None,
             "an absent reset is carried as absent, never fabricated"
         );
+    }
+
+    #[test]
+    fn a_limit_without_a_readable_use_is_not_shown_as_unused() {
+        let read = |used: &str| {
+            let body = format!(
+                r#"{{"data":{{"user":{{"user":{{"requestLimitInfo":{{
+                    "isUnlimited":false,"requestLimit":2500{used}}}}}}}}}}}"#
+            );
+            normalize_usage(body.as_bytes())
+        };
+        for unknown in [
+            "",
+            r#","requestsUsedSinceLastRefresh":null"#,
+            r#","requestsUsedSinceLastRefresh":-1"#,
+        ] {
+            let error = read(unknown).unwrap_err();
+            assert_eq!(error.error_class(), "decode_failed", "{unknown}");
+        }
+        let unused = read(r#","requestsUsedSinceLastRefresh":0"#).unwrap();
+        assert_eq!(unused.primary.unwrap().used_percent, 0.0);
     }
 
     #[test]
