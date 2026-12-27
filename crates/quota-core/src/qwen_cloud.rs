@@ -1910,15 +1910,19 @@ mod tests {
     /// Without a monthly field the live-shaped fixture has only its two named
     /// windows, with no extra-window key at all.
     ///
-    /// The percentages are pinned as serde_json parses the fixture (its default
-    /// float parser, not Rust's literal parser, so the weekly value's last digits
-    /// differ from the fixture text).
+    /// The percentages are rounded here, because their last digits depend on
+    /// serde_json's float parser, which a dev-dependency switches in workspace
+    /// builds (`float_roundtrip`).
     #[test]
     fn an_absent_monthly_window_leaves_the_output_unchanged() {
-        let usage = normalize_usage(HAR_RESPONSE.as_bytes()).unwrap();
+        let mut usage = normalize_usage(HAR_RESPONSE.as_bytes()).unwrap();
+        for window in [&mut usage.primary, &mut usage.secondary] {
+            let used = &mut window.as_mut().unwrap().used_percent;
+            *used = (*used * 1e6).round() / 1e6;
+        }
         assert_eq!(
             serde_json::to_string(&usage).unwrap(),
-            r#"{"primary":{"usedPercent":13.117665718963334,"resetsAt":"2026-07-20T00:09:00Z","windowMinutes":300,"windowKind":"five_hour","modelScope":"all"},"secondary":{"usedPercent":5.3834972282899995,"resetsAt":"2026-07-26T14:09:00Z","windowMinutes":10080,"windowKind":"weekly","modelScope":"all"}}"#
+            r#"{"primary":{"usedPercent":13.117666,"resetsAt":"2026-07-20T00:09:00Z","windowMinutes":300,"windowKind":"five_hour","modelScope":"all"},"secondary":{"usedPercent":5.383497,"resetsAt":"2026-07-26T14:09:00Z","windowMinutes":10080,"windowKind":"weekly","modelScope":"all"}}"#
         );
     }
 
