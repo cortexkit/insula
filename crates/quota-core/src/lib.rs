@@ -282,7 +282,14 @@ fn name_entry_lane(
             .and_then(|seen| seen.record_version);
         // A listing may still describe the previous key even after a fetch has
         // read the new one. Don't join that new reading to the old key elsewhere.
-        if entry.usage.is_some() && version.is_some_and(|version| version != row.record_version) {
+        // A sign-in's version also rises with each token renewal, which the
+        // vault doesn't announce, and its shared id is the same after it.
+        let stored = vault_handles::vault_lane_identity(&key.provider, &key.handle)
+            != vault_handles::LaneIdentity::SignIn;
+        if stored
+            && entry.usage.is_some()
+            && version.is_some_and(|version| version != row.record_version)
+        {
             return None;
         }
         row.same_key.filter(|key| is_same_key(key))

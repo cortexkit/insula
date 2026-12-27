@@ -382,6 +382,26 @@ async fn a_key_stored_anew_under_its_id_loses_the_old_readings_at_a_lower_versio
     }
 }
 
+/// The vault raises a sign-in's version with each token renewal, without a new
+/// listing. A stored key's version only rises when the key is another one.
+#[tokio::test]
+async fn a_reading_ahead_of_the_listing_keeps_only_a_sign_ins_shared_id() {
+    for (name, id, kept) in [
+        ("claude", "oauth:anthropic", true),
+        ("deepseek", FIRST, false),
+    ] {
+        let (registry, loader, _) = fixture(name);
+        loader.install_snapshot(listing(&[(id, 2)]), Instant::now());
+        tick(&registry).await;
+        let behind = listing(&[(id, 1)]);
+        let shared = behind.rows[0].same_key.clone();
+        loader.install_snapshot(behind, Instant::now());
+        let snapshot = registry.usage_snapshot(None).await;
+        assert!(snapshot.entries[0].usage.is_some());
+        assert_eq!(snapshot.entries[0].same_key, shared.filter(|_| kept));
+    }
+}
+
 #[tokio::test]
 async fn a_sign_in_stored_anew_keeps_its_readings_until_the_next_poll() {
     let (registry, loader, fixture) = fixture("claude");
