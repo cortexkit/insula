@@ -11,4 +11,8 @@ refusals from the provider, the second one in its own words.
 `nothing-to-reset.json` comes from a complete, empty grant inventory. The receipt
 time is pinned to keep this sample independent of the test clock.
 
+`health-vault-locked.json` shows a locked vault and an unreadable settings file.
+`health-ok.json` has no causes. Both are channel-0 `health.check` response bodies;
+the build commit and process-wide counters affected by other tests are pinned.
+
 These are synthetic accounts and a loopback provider, not live quotas or resets.

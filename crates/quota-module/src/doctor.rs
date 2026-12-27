@@ -12,6 +12,7 @@ use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
+use quota_core::causes::UsageCause;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -157,7 +158,14 @@ fn check_settings(path: &Path) -> Result<Option<Finding>, DecodeError> {
     if let Some(place) = problem.place() {
         evidence.push(Evidence::new("setting", EvidenceValue::Code(place.into()))?);
     }
-    finding(id, Severity::Error, &problem.summary(), evidence).map(Some)
+    finding(
+        id,
+        Severity::Error,
+        &problem.summary(),
+        evidence,
+        UsageCause::ResetsHeldBack,
+    )
+    .map(Some)
 }
 
 fn check_legacy(path: &Path) -> Result<Option<Finding>, DecodeError> {
@@ -169,6 +177,7 @@ fn check_legacy(path: &Path) -> Result<Option<Finding>, DecodeError> {
         Severity::Info,
         "An old Usage Limits settings file, ck-quota.jsonc, is still here. Usage Limits no longer reads it, so you can delete it once its values are in Settings.",
         vec![config_path(path)?],
+        UsageCause::OldSettingsFile,
     )
     .map(Some)
 }
@@ -178,6 +187,7 @@ fn finding(
     severity: Severity,
     summary: &str,
     evidence: Vec<Evidence>,
+    cause: UsageCause,
 ) -> Result<Finding, DecodeError> {
     Finding::new(
         FindingId::new(id)?,
@@ -185,7 +195,8 @@ fn finding(
         summary,
         evidence,
         Fix::none(false),
-    )
+    )?
+    .with_causes(vec![cause.entry()])
 }
 
 fn config_path(path: &Path) -> Result<Evidence, DecodeError> {

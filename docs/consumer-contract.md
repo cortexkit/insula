@@ -101,12 +101,22 @@ may have used a reset. `"yes"` on `reset_not_recorded` means the provider confir
 the use even though it could not be recorded. An absent cause is not proof that
 nothing was sent.
 
+A `health.check` answer carries `causes` next to `status`, `detail` and
+`metrics` when a module-level cause applies. It lists all applicable causes
+in this order: internal failure, stalled refresher, one vault verdict (no
+access, locked, then silent), and automatic resets held back by settings.
+`readings_stopped` gives the last tick's wall time, or the process start if it
+never ticked. Automatic resets can be held back while health is `ok`; provider
+counts and missing provider setup are not causes. `ck doctor` carries `causes`
+on individual findings for callers that advertise `causes/v1`, not on the
+check as a whole. Older callers get the same findings without that member.
+
 Consumers should decode the shared [`cortexkit-causes`](https://crates.io/crates/cortexkit-causes)
 format, ignore unknown causes and use the shared renderer for the person’s
 language. `provider` and `program` values contain an id, not a display name.
 A time value is Unix milliseconds. Technical response text and credentials are
 not values; only a saved-reset refusal may quote a sanitized provider reason.
-Health does not send causes yet. `ck-insula --causes` prints the full catalog
+`ck-insula --causes` prints the full catalog
 without reading settings or contacting the vault.
 
 | Code | Group | Values |
@@ -114,6 +124,7 @@ without reading settings or contacting the vault.
 | `account_gone` | `not_found` | — |
 | `address_not_allowed` | `settings` | `provider` |
 | `answer_not_understood` | `update` | `provider` |
+| `failed_inside` | `defect` | — |
 | `internal_fault` | `defect` | — |
 | `key_lacks_right` | `permission` | `provider` |
 | `key_refused` | `sign_in` | `provider` |
@@ -127,6 +138,7 @@ without reading settings or contacting the vault.
 | `no_reset_left` | `limit` | `provider` |
 | `not_from_here` | `permission` | — |
 | `not_set_up` | `not_found` | `provider` |
+| `old_settings_file` | `settings` | — |
 | `payment_method_missing` | `provider` | `provider` |
 | `person_needed` | `input` | — |
 | `program_not_running` | `wait` | `program` |

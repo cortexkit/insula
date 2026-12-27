@@ -39,6 +39,7 @@ use std::{
 };
 
 use quota_core::{
+    causes::{unix_millis, UsageCause},
     config::{ConfigReloader, ConfigSource, LiveQuotaConfig, QuotaConfig, UserFileCheck},
     credential_source::CredentialSource,
     Registry, LOG_TAG,
@@ -54,7 +55,8 @@ use subc_protocol::{
         SelfSignalEffect, SelfSignalKind, SignalAnchor, SignalCadence, TrustTier,
     },
     session::{
-        HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
+        Causes, HealthAnswer, HealthReport, HealthStatus, ModuleControlRequest,
+        ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
     },
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
@@ -170,6 +172,7 @@ fn answer_informational_flag(args: &[OsString]) -> Option<String> {
 const BINARY_NAME: &str = env!("CARGO_BIN_NAME");
 
 fn main() -> std::process::ExitCode {
+    let process_started_at = chrono::Utc::now();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, args)) = args.split_first() {
         if command == "doctor" {
@@ -180,7 +183,7 @@ fn main() -> std::process::ExitCode {
         println!("{message}");
         return std::process::ExitCode::SUCCESS;
     }
-    match run_supervised() {
+    match run_supervised(process_started_at) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error:?}");
@@ -190,7 +193,9 @@ fn main() -> std::process::ExitCode {
 }
 
 #[tokio::main]
-async fn run_supervised() -> Result<(), ModuleError> {
+async fn run_supervised(
+    process_started_at: chrono::DateTime<chrono::Utc>,
+) -> Result<(), ModuleError> {
     // Adopt both handoffs before the refresher can spawn children. Taking the
     // channel makes it non-inheritable; reading the nonce closes its pipe and
     // caches the result. Informational flags do neither and spawn nothing.
@@ -201,7 +206,7 @@ async fn run_supervised() -> Result<(), ModuleError> {
         ModuleError::Message(format!("launch nonce: {error}"))
     })?;
     let config = ModuleConfig::from_env(launch_nonce)?;
-    run(config, registration).await
+    run(config, registration, process_started_at).await
 }
 
 struct ModuleConfig {
@@ -446,6 +451,7 @@ fn spawn_config_reloader(
 async fn run(
     config: ModuleConfig,
     registration: Option<RegistrationChannel>,
+    process_started_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), ModuleError> {
     let path = quota_config_path(&config.module_id);
     if let Some(path) = &path {
@@ -502,6 +508,7 @@ async fn run(
     let writer =
         tokio::spawn(async move { drain_writer(write_half, rx, &writer_samples.watches).await });
     let serve = Arc::new(ServeCounters {
+        process_started_at,
         samples: Arc::clone(&samples),
         ..Default::default()
     });
@@ -849,6 +856,8 @@ struct RouteReply {
 
 #[derive(Debug, Default)]
 struct ServeCounters {
+    /// The refresher has no tick to date its stall from when it never started.
+    process_started_at: chrono::DateTime<chrono::Utc>,
     /// Only daemon-attested route principals grant write access. Scope owners
     /// and client-supplied bind identities are not the calling module.
     observation_writers: Mutex<
@@ -995,7 +1004,7 @@ async fn handle_control_request(
             .await;
         }
     };
-    let response_body = match request {
+    let body = match request {
         ModuleControlRequest::RouteBind {
             route_channel,
             epoch,
@@ -1046,23 +1055,23 @@ async fn handle_control_request(
                 epoch,
                 saved_reset_request::is_routing(principal.as_ref()),
             );
-            ModuleControlResponse::RouteBindAck {}
+            serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
         }
         ModuleControlRequest::HealthCheck {} => {
             // L3 domain health from the last usage sweep — cheap, no fetch. Only
             // a poisoned serving cache (a panicked serving task) is `failing`;
             // otherwise `ok`, because a provider degrading on a box without its
             // creds is this prober's normal state, carried as detail not status.
-            health_report(
+            serde_json::to_vec(&health_report(
                 &registry.health(),
                 vault,
                 serve,
                 &registry.call_observation_metrics(),
                 registry.live_config(),
-            )
+            ))
         }
-    };
-    let body = serde_json::to_vec(&response_body).map_err(ModuleError::Json)?;
+    }
+    .map_err(ModuleError::Json)?;
     // Channel-0 control reply: epoch is always 0.
     let response = Frame::build_with_version(
         frame.header.ver,
@@ -1119,7 +1128,7 @@ fn health_report(
     serve: &ServeCounters,
     call_metrics: &quota_core::call_observations::CallObservationMetrics,
     live_config: Option<&LiveQuotaConfig>,
-) -> ModuleControlResponse {
+) -> HealthAnswer {
     let status = if snapshot.is_failing() {
         HealthStatus::Failing
     } else if snapshot.is_degraded() {
@@ -1127,6 +1136,10 @@ fn health_report(
     } else {
         HealthStatus::Ok
     };
+    let quota_config_status = live_config.map(LiveQuotaConfig::status);
+    let held_back = quota_config_status
+        .as_ref()
+        .and_then(|status| status.held_back_by_user_file.as_deref());
     let detail = if snapshot.cache_poisoned {
         Some("slot store mutex poisoned: a serving/refresher task panicked".to_string())
     } else if snapshot.refresher_stalled {
@@ -1147,8 +1160,7 @@ fn health_report(
         )
     } else if snapshot.vault_silent {
         Some("The Credential Vault doesn't answer, so limits are missing.".to_string())
-    } else if let Some(problem) = live_config.and_then(|live| live.status().held_back_by_user_file)
-    {
+    } else if let Some(problem) = held_back {
         Some(format!(
             "No saved reset is used by itself, because {problem}. `ck doctor` names the file."
         ))
@@ -1430,8 +1442,7 @@ fn health_report(
     // the last usable apply; `lastError` is cleared by the next usable apply.
     // `null` for a registry with no config handle. Inserted after the literal
     // above only because that literal is at `json!`'s recursion limit.
-    let quota_config = live_config.map(|live| {
-        let status = live.status();
+    let quota_config = quota_config_status.as_ref().map(|status| {
         json!({
             "codexAutoUseResetsSecs": status.config.codex.auto_use_resets,
             "codexRedeemOnAccountWallMinResetSecs": status.config.codex.account_wall_min_reset_secs(),
@@ -1454,12 +1465,39 @@ fn health_report(
         .as_object_mut()
         .unwrap()
         .extend(serve.samples.metrics().as_object().unwrap().clone());
-    ModuleControlResponse::HealthCheck {
+    let mut causes = Vec::new();
+    if snapshot.cache_poisoned {
+        causes.push(UsageCause::FailedInside.entry());
+    }
+    if snapshot.refresher_stalled {
+        let since = snapshot
+            .last_tick_wall_time
+            .unwrap_or(serve.process_started_at);
+        causes.push(
+            UsageCause::ReadingsStopped {
+                since: unix_millis(since).unwrap_or_default(),
+            }
+            .entry(),
+        );
+    }
+    // Permission and lock verdicts take precedence over no usable answer.
+    if snapshot.vault_denies_access() {
+        causes.push(UsageCause::VaultNoAccess.entry());
+    } else if snapshot.vault_locked() {
+        causes.push(UsageCause::VaultLocked.entry());
+    } else if snapshot.vault_silent {
+        causes.push(UsageCause::VaultSilent.entry());
+    }
+    if held_back.is_some() {
+        causes.push(UsageCause::ResetsHeldBack.entry());
+    }
+    HealthAnswer::new(HealthReport {
         status,
         detail,
         metrics: Some(metrics),
         summary: None,
-    }
+    })
+    .with_causes(Causes::new(causes).ok())
 }
 
 /// A request on a route channel. Its body is decoded once, here: which method,
@@ -2798,6 +2836,9 @@ impl fmt::Display for ModuleError {
 impl Error for ModuleError {}
 
 #[cfg(test)]
+mod health_cause_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn only_words_of_a_provider_are_quoted() {
@@ -3476,15 +3517,15 @@ mod tests {
     /// metrics table worth scanning.
     #[test]
     fn every_published_health_metric_is_documented() {
-        let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+        let HealthReport { metrics, .. } = health_report(
             &healthy_snapshot(),
             &test_vault(),
             &ServeCounters::default(),
             &Default::default(),
             None,
-        ) else {
-            panic!("health_report must answer a HealthCheck");
-        };
+        )
+        .into_parts()
+        .0;
         let metrics = metrics.expect("metrics are always published");
         let keys: Vec<String> = metrics
             .as_object()
@@ -3726,13 +3767,13 @@ mod tests {
         publisher.await.unwrap();
     }
 
-    fn test_vault() -> VaultClient {
+    pub(super) fn test_vault() -> VaultClient {
         VaultClient::new(std::path::PathBuf::from("/nonexistent/connection.json"))
     }
 
     /// A snapshot of a module serving normally, to be perturbed one field at a
     /// time by the tests that care about a single fault.
-    fn healthy_snapshot() -> quota_core::health::HealthSnapshot {
+    pub(super) fn healthy_snapshot() -> quota_core::health::HealthSnapshot {
         quota_core::health::HealthSnapshot {
             providers_total: 3,
             fresh: 3,
@@ -3761,6 +3802,7 @@ mod tests {
             vault_handle_state: None,
             vault_silent: false,
             last_tick_age: Some(std::time::Duration::from_secs(5)),
+            last_tick_wall_time: chrono::DateTime::from_timestamp_millis(1_800_000_000_123),
             refresher_stalled: false,
             last_fetch_success_age: Some(std::time::Duration::from_secs(5)),
             fetch_blackout: false,
@@ -3776,15 +3818,15 @@ mod tests {
             let mut snapshot = healthy_snapshot();
             snapshot.fresh = 1;
             snapshot.vault_enumeration_failure = failure.map(str::to_string);
-            let ModuleControlResponse::HealthCheck { status, detail, .. } = health_report(
+            let HealthReport { status, detail, .. } = health_report(
                 &snapshot,
                 &test_vault(),
                 &ServeCounters::default(),
                 &Default::default(),
                 None,
-            ) else {
-                panic!("health_report must produce a HealthCheck response");
-            };
+            )
+            .into_parts()
+            .0;
             (status, detail.unwrap())
         };
         let (status, detail) = report(Some(quota_core::vault_handles::NOT_GRANTED));
@@ -3843,15 +3885,15 @@ mod tests {
         let registry = Registry::new(vec![Box::new(Lane(Default::default()))]);
         let cancel = CancellationToken::new();
         let metrics = || {
-            let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+            let HealthReport { metrics, .. } = health_report(
                 &registry.health(),
                 &test_vault(),
                 &ServeCounters::default(),
                 &Default::default(),
                 None,
-            ) else {
-                panic!("health_report must produce a HealthCheck response");
-            };
+            )
+            .into_parts()
+            .0;
             metrics.expect("health report carries metrics")
         };
         registry.refresh_tick(&cancel).await;
@@ -3926,15 +3968,15 @@ mod tests {
             message: Some(error.to_string()),
             at: "2026-09-26T03:00:00Z".parse().unwrap(),
         });
-        let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+        let HealthReport { metrics, .. } = health_report(
             &snapshot,
             &test_vault(),
             &ServeCounters::default(),
             &Default::default(),
             None,
-        ) else {
-            panic!("health_report must produce a HealthCheck response");
-        };
+        )
+        .into_parts()
+        .0;
         let metrics = serde_json::to_string(&metrics).unwrap();
         assert!(
             metrics.contains("lastStaleEpisode"),
@@ -3948,15 +3990,15 @@ mod tests {
     }
 
     fn status_of(snapshot: &quota_core::health::HealthSnapshot) -> HealthStatus {
-        let ModuleControlResponse::HealthCheck { status, .. } = health_report(
+        let HealthReport { status, .. } = health_report(
             snapshot,
             &test_vault(),
             &ServeCounters::default(),
             &Default::default(),
             None,
-        ) else {
-            panic!("health_report must produce a HealthCheck response");
-        };
+        )
+        .into_parts()
+        .0;
         status
     }
 
@@ -3984,15 +4026,15 @@ mod tests {
             ..healthy_snapshot()
         };
 
-        let ModuleControlResponse::HealthCheck { detail, .. } = health_report(
+        let HealthReport { detail, .. } = health_report(
             &snapshot,
             &test_vault(),
             &ServeCounters::default(),
             &Default::default(),
             None,
-        ) else {
-            panic!("health_report must produce a HealthCheck response");
-        };
+        )
+        .into_parts()
+        .0;
         let detail = detail.expect("a degraded provider produces a detail line");
 
         // Each count is attached to what it measures.
@@ -4388,15 +4430,15 @@ mod tests {
         let (live, mut reloader) = load_quota_config_file(&path);
         let registry = Registry::with_defaults(live, None);
         let quota_config = |registry: &Registry| {
-            let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+            let HealthReport { metrics, .. } = health_report(
                 &healthy_snapshot(),
                 &test_vault(),
                 &ServeCounters::default(),
                 &Default::default(),
                 registry.live_config(),
-            ) else {
-                panic!("health_report must answer a HealthCheck");
-            };
+            )
+            .into_parts()
+            .0;
             metrics.unwrap()["quotaConfig"].clone()
         };
         let armed = quota_config(&registry);
@@ -4433,7 +4475,7 @@ mod tests {
         let armed = json!({"codex": {"auto_use_resets": 3600}, "muse": {"team_id": "team"}});
         live.apply_managed(Ok(serde_json::from_value(armed).unwrap()));
         let health = || {
-            let ModuleControlResponse::HealthCheck {
+            let HealthReport {
                 detail, metrics, ..
             } = health_report(
                 &healthy_snapshot(),
@@ -4442,9 +4484,8 @@ mod tests {
                 &Default::default(),
                 Some(&live),
             )
-            else {
-                panic!("health_report must answer a HealthCheck");
-            };
+            .into_parts()
+            .0;
             (detail, metrics.unwrap()["quotaConfig"].clone())
         };
         let (detail, config) = health();
@@ -4489,15 +4530,15 @@ mod tests {
     fn health_reports_the_live_claude_resets_setting() {
         let path = temp_config_path("health-claude");
         let quota_config = |live: &LiveQuotaConfig| {
-            let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+            let HealthReport { metrics, .. } = health_report(
                 &healthy_snapshot(),
                 &test_vault(),
                 &ServeCounters::default(),
                 &Default::default(),
                 Some(live),
-            ) else {
-                panic!("health_report must answer a HealthCheck");
-            };
+            )
+            .into_parts()
+            .0;
             metrics.unwrap()["quotaConfig"].clone()
         };
         std::fs::write(&path, r#"{ "claude": { "auto_use_resets": 86400 } }"#).unwrap();
@@ -4522,36 +4563,10 @@ mod tests {
     #[tokio::test]
     async fn health_check_control_request_returns_domain_report() {
         let registry = Arc::new(Registry::with_defaults(QuotaConfig::default(), None));
-        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let response =
+            health_cause_tests::health_check_response(&registry, &ServeCounters::default()).await;
 
-        let request = ModuleControlRequest::HealthCheck {};
-        let frame = Frame::build_with_version(
-            PROTOCOL_VERSION,
-            FrameType::Request,
-            control_flags(),
-            0,
-            0,
-            42,
-            serde_json::to_vec(&request).unwrap(),
-        )
-        .unwrap();
-
-        handle_control_request(
-            frame,
-            &tx,
-            &registry,
-            &test_vault(),
-            &ServeCounters::default(),
-        )
-        .await
-        .unwrap();
-
-        let response = rx.try_recv().expect("a response frame was sent");
-        assert_eq!(response.header.ty, FrameType::Response);
-        assert_eq!(response.header.channel, 0);
-        assert_eq!(response.header.corr, 42);
-
-        let body: ModuleControlResponse = serde_json::from_slice(&response.body).unwrap();
+        let body: ModuleControlResponse = serde_json::from_slice(&response).unwrap();
         let ModuleControlResponse::HealthCheck {
             status, metrics, ..
         } = body
@@ -4657,15 +4672,15 @@ mod tests {
             ..healthy_snapshot()
         };
 
-        let ModuleControlResponse::HealthCheck { metrics, .. } = health_report(
+        let HealthReport { metrics, .. } = health_report(
             &snapshot,
             &test_vault(),
             &ServeCounters::default(),
             &Default::default(),
             None,
-        ) else {
-            panic!("health_report must produce a HealthCheck response");
-        };
+        )
+        .into_parts()
+        .0;
         let metrics = metrics.expect("health report carries metrics");
 
         assert_eq!(

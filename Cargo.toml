@@ -11,22 +11,22 @@ members = ["crates/quota-core", "crates/quota-module"]
 # wire; subc-daemon is dev-only for the in-process skeleton test. The TS
 # @cortexkit/subc-client consumer transport is owned by subc, NOT built here.
 [workspace.dependencies]
-subc-protocol = "0.39.3"
-subc-transport = "0.19.0"
-subc-daemon = "0.56.3"
+subc-protocol = "0.40.19"
+subc-transport = "0.20.4"
+subc-daemon = "0.77.1"
 subc-jsonc = "0.1"
 # `subc_os::launch_nonce()` is the one reader of the launch nonce the daemon hands
 # a supervised module on descriptor 3. It must be the only reader in the process:
 # it closes the descriptor after reading, so a second reader would hit whatever
 # the process opened next at that number.
-subc-os = "0.1.61"
+subc-os = "0.1.95"
 
 # The shared usage.get wire types (ProviderUsage/Usage/RateWindow + account/reset
 # metadata), extracted to cortexkit/commons so every consumer (ALF's router,
 # astrocyte's capacity axis, the ck CLI renderer) compiles against one definition.
 # Published on crates.io (cortexkit/commons); CI fetches it like any other dep.
 cortexkit-provider-usage = "0.20.0"
-cortexkit-causes = "=0.1.1"
+cortexkit-causes = "=0.1.3"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

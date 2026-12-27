@@ -301,6 +301,8 @@ pub struct HealthSnapshot {
     pub vault_silent: bool,
     /// Age of the refresher's last heartbeat; `None` if it has never ticked.
     pub last_tick_age: Option<Duration>,
+    /// Wall time captured with the last heartbeat, not inferred from its age.
+    pub last_tick_wall_time: Option<chrono::DateTime<chrono::Utc>>,
     /// The refresher loop is wedged/dead: its heartbeat is older than the stall
     /// horizon (or it never ticked well past startup). Maps to `degraded`.
     pub refresher_stalled: bool,
@@ -357,6 +359,7 @@ impl HealthSnapshot {
             vault_handle_state: None,
             vault_silent: false,
             last_tick_age: None,
+            last_tick_wall_time: None,
             refresher_stalled: false,
             last_fetch_success_age: None,
             fetch_blackout: false,
