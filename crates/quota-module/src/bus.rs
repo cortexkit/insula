@@ -866,6 +866,44 @@ mod tests {
         );
     }
 
+    /// The failed and the stale row of the recorded `usage.get`, as this
+    /// publisher sends them.
+    #[tokio::test]
+    async fn committed_cause_bus_vectors_match() {
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/quota-wire-v7");
+        let reply = std::fs::read(directory.join("usage-get.json")).unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        let mut recorded = 0;
+        for row in reply["result"].as_array().unwrap() {
+            if !row["causes"].is_array() {
+                continue;
+            }
+            let name = if row["stale"].is_object() {
+                "bus-stale.json"
+            } else {
+                "bus-failed.json"
+            };
+            let samples = QuotaSamples::new(VECTOR_EPOCH.into());
+            samples
+                .observe(taken(vec![serde_json::from_value(row.clone()).unwrap()]))
+                .await;
+            let sample = samples.pop().unwrap();
+            assert_eq!(sample.body["causes"], row["causes"]);
+            let bytes = serde_json::to_vec(&json!({"event_key":sample.id, "digest":sample.digest.to_string(), "headers":sample.headers, "body":sample.body})).unwrap();
+            let path = directory.join(name);
+            if std::env::var("INSULA_WRITE_VECTORS").as_deref() == Ok("1") {
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(path).expect("generate the bus samples first"),
+                bytes
+            );
+            recorded += 1;
+        }
+        assert_eq!(recorded, 2);
+    }
+
     #[tokio::test]
     async fn account_metadata_never_enters_a_sample() {
         let samples = QuotaSamples::new("epoch".into());

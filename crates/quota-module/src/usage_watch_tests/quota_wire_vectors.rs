@@ -823,6 +823,9 @@ async fn committed_quota_wire_v6_vectors_match() {
 
 const V7_README: &str = "# Quota wire v7: structured causes\n\n\
 `usage-get.json` shows a failed row and a stale row with its last good figures.\n\
+`bus-failed.json` and `bus-stale.json` are those two rows as bus samples, with\n\
+the event key, digest and headers that they have without causes, except the\n\
+digest, which covers the body.\n\
 `error-kind_needed.json` is a refusal before sending a consume request;\n\
 `error-reset_refused.json` is a decided refusal from the provider.\n\
 `error-reset_answer_missing.json` follows a consume POST that received no reply.\n\
@@ -907,6 +910,16 @@ async fn committed_quota_wire_v7_vectors_match() {
     ));
     wire.stop().await;
     wire.finish().await;
+
+    // The bus library test produces these through the real publisher queue.
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/quota-wire-v7");
+    for name in ["bus-failed.json", "bus-stale.json"] {
+        files.push((
+            name.into(),
+            std::fs::read(directory.join(name)).expect("generate the bus samples first"),
+        ));
+    }
 
     assert_committed_vectors(
         "quota-wire-v7",

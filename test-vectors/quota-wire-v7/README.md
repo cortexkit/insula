@@ -1,6 +1,9 @@
 # Quota wire v7: structured causes
 
 `usage-get.json` shows a failed row and a stale row with its last good figures.
+`bus-failed.json` and `bus-stale.json` are those two rows as bus samples, with
+the event key, digest and headers that they have without causes, except the
+digest, which covers the body.
 `error-kind_needed.json` is a refusal before sending a consume request;
 `error-reset_refused.json` is a decided refusal from the provider.
 `error-reset_answer_missing.json` follows a consume POST that received no reply.
