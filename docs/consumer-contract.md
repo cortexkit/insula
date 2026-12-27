@@ -3209,8 +3209,8 @@ and local mock servers, not a live account.
 | `accountInfo` | optional `email`, `orgName`, `planType`, and for Claude `subscriptionRenewsAt` / `subscriptionEndsAt`; descriptive only |
 | `source` | the lane that produced the reading ([8.2](#82-source-says-how-a-reading-was-obtained)) |
 | `credentialRef` | the vault record id the reading was fetched with (`apikey:opencode-go`, `oauth:anthropic:<label>`); absent for every non-vault lane |
-| `label` | the user-supplied suffix of `credentialRef`, after the whole family; absent when there is no suffix; at most 512 bytes |
-| `sameKey` | the vault's opaque cross-computer equality marker for the stored key, 32 hex characters (treat anything else as absent); absent when unavailable |
+| `label` | the user-supplied suffix of `credentialRef`, after the whole family; absent when there is no suffix; cut after 512 bytes, with a note of how many are missing |
+| `sameKey` | the vault's opaque cross-computer equality marker for the stored key, always 32 lowercase hex characters, compared as they stand; absent when unavailable |
 | `savedResets` | banked quota-reset credits held by this account |
 
 **One line per entry.** Key a verified account by `(provider, account)` and its

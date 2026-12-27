@@ -96,7 +96,7 @@ fn listing(rows: &[(&str, u64)]) -> ScopedSnapshot {
         rows.iter()
             .map(|(id, version)| {
                 let mut row = scoped_row(id, id.split(':').next().unwrap(), *version, "active");
-                row.same_key = Some(format!("shared-version-{version}"));
+                row.same_key = Some(format!("{version:032x}"));
                 row
             })
             .collect(),
@@ -274,7 +274,7 @@ async fn replacing_a_key_keeps_its_identity_but_never_serves_the_old_reading() {
     assert_eq!(usage_by_key(&failed), [(FIRST, None), (SECOND, Some(70.0))]);
     assert_eq!(
         failed.entries[0].same_key.as_deref(),
-        Some("shared-version-2")
+        Some("00000000000000000000000000000002")
     );
     fixture.failures.lock().unwrap().clear();
     force_due(&registry, "deepseek");
@@ -369,7 +369,7 @@ async fn vault_labels_and_same_keys_are_optional_bounded_wire_members() {
     assert!(entries[0].get("label").is_none());
     assert!(entries[0].get("sameKey").is_none());
     assert_eq!(entries[1]["credentialRef"], long);
-    assert_eq!(entries[1]["sameKey"], "shared-version-2");
+    assert_eq!(entries[1]["sameKey"], format!("{:032x}", 2));
     let label = entries[1]["label"].as_str().unwrap();
     assert_eq!(label, format!("{}… [288 more bytes]", "é".repeat(256)));
     assert_eq!(
@@ -384,4 +384,12 @@ async fn vault_labels_and_same_keys_are_optional_bounded_wire_members() {
         crate::vault_handles::credential_label("apikey:siliconflow-country:fixture"),
         None
     );
+    for (key, passes) in [
+        ("3b80e5a1f6974c2d8e0a5d61c7f4b392", true),
+        ("3B80E5A1F6974C2D8E0A5D61C7F4B392", false),
+        ("3b80e5a1f6974c2d8e0a5d61c7f4b39", false),
+        ("", false),
+    ] {
+        assert_eq!(crate::is_same_key(key), passes, "{key}");
+    }
 }

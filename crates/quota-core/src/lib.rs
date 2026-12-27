@@ -285,8 +285,14 @@ fn name_entry_lane(
         if entry.usage.is_some() && version.is_some_and(|version| version != row.record_version) {
             return None;
         }
-        row.same_key
+        row.same_key.filter(|key| is_same_key(key))
     });
+}
+
+/// Apps join two computers' rows by this id, so a value of another shape is
+/// left out rather than compared.
+fn is_same_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The account that the vault's listing names for `row`, spelled as the readings
