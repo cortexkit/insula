@@ -194,6 +194,7 @@ pub(super) async fn seat_fixture(persons: Option<[Option<&str>; 2]>) -> SeatFixt
                 .zip(persons)
                 .map(|(id, person)| ScopedRowState {
                     same_key: None,
+                    incarnation: None,
                     credential_id: id.into(),
                     credential_type: "oauth".into(),
                     record_version: 1,

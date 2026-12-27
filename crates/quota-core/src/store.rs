@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 
 use crate::moment::Moment;
 use crate::provider::CredentialHandle;
+use crate::vault_handles::{vault_lane_identity, LaneIdentity};
 
 /// How many drop records the ring holds.
 ///
@@ -177,6 +178,8 @@ pub struct SlotStore {
     /// has none. Both leave the provider with no fresh handle list, so without
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
+    /// The incarnation of each vault record as the previous turn listed it.
+    record_incarnations: HashMap<String, String>,
     created_at: Instant,
     last_tick: Option<Moment>,
     next_incarnation: u128,
@@ -284,6 +287,7 @@ impl SlotStore {
             reply_identities: HashMap::new(),
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
+            record_incarnations: HashMap::new(),
             created_at: now,
             last_tick: None,
             next_incarnation: 1,
@@ -308,6 +312,32 @@ impl SlotStore {
     /// Whether this provider's most recent handle enumeration succeeded.
     pub fn enumeration_succeeded(&self, provider: &str) -> bool {
         self.enumerated_ok.contains(provider)
+    }
+
+    /// Drop the readings of stored keys and web sessions whose vault record is a
+    /// new one under the same id: they belong to the credential before it, and the
+    /// new record's version can be lower than the one that was read.
+    ///
+    /// Reconciling gives each its slot back, due now, and a poll of the old record
+    /// that is still under way can't publish into it. Sign-ins stay: their
+    /// readings carry the account, which the next poll confirms or replaces.
+    pub(crate) fn forget_replaced_records<'a>(
+        &mut self,
+        listed: impl Iterator<Item = (&'a str, &'a str)>,
+    ) {
+        let now: HashMap<String, String> = listed
+            .map(|(id, incarnation)| (id.to_owned(), incarnation.to_owned()))
+            .collect();
+        self.slots.retain(|key, _| {
+            let replaced = key.handle.vault_credential_id().is_some_and(|id| {
+                self.record_incarnations
+                    .get(id)
+                    .zip(now.get(id))
+                    .is_some_and(|(before, now)| before != now)
+            });
+            !replaced || vault_lane_identity(&key.provider, &key.handle) == LaneIdentity::SignIn
+        });
+        self.record_incarnations = now;
     }
 
     /// Apply every successful provider enumeration with one store-wide retain pass.

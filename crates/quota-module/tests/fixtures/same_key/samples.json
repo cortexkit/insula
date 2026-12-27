@@ -1,0 +1,1107 @@
+{
+  "cases": [
+    {
+      "case": "standalone_seed",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000001",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "vc2ZA4uCrvvTy+6kXupV4bFf53RX8qpYrBE5KYXcVVA="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "before_sync",
+      "computer": "a",
+      "reply": {
+        "epoch": "00000000000000000000000000000000",
+        "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+        "kind": "changed",
+        "seq": 1,
+        "view": "vc2ZA4uCrvvTy+6kXupV4bFf53RX8qpYrBE5KYXcVVA="
+      },
+      "request": {
+        "method": "auth.watch_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "shared_static_owner",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000001",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000001",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "8M7nF+Zd3WzeMPrpNXo4Wtnw0nZYjO30T47/B+HqYGg="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "shared_static_other_computer",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000003",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000001",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "Y3Vkf4knK1d9t3SsV9EmyODaL2Dgf5QGzWi9+kfOvtg="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "identity_disclosed",
+      "computer": "a",
+      "reply": {
+        "epoch": "00000000000000000000000000000000",
+        "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+        "kind": "changed",
+        "seq": 2,
+        "view": "8M7nF+Zd3WzeMPrpNXo4Wtnw0nZYjO30T47/B+HqYGg="
+      },
+      "request": {
+        "method": "auth.watch_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "read_only",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000001",
+              "operations": [
+                "read"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000001",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "read",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 1,
+          "view": "so1SaKL5Y+0EkKUpSTj8Yf7PlUWcqUOz7Tm3o6aHIVA="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "sign_only",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000001",
+              "operations": [
+                "sign"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "sign",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 1,
+          "view": "C1dTAEh0BU/oA8Clg/B3Ze6ssWrZA2ZHyhR4SFX3XLA="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "owner_bumps_version",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000001",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 2,
+              "same_key": "00000000000000000000000000000001",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "6Vo9IokzaoFnGpZ08MtrWsZNA7gaJDiVWZELghe9SzI="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "owner_bumps_version",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000003",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 2,
+              "same_key": "00000000000000000000000000000001",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "lnnkk25UnCYell0tXOuL+5LAPF7v+/JtW0lifRCSoi8="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "owner_replaces_item",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000004",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000002",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "uVQgcHxSjKU6LUbuAYb8c/TbN/UF1hMrqbPMWLZ9ikA="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "owner_replacement_received",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000005",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 3,
+              "same_key": "00000000000000000000000000000002",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "ws2H1OHwrXPgH2vkDvUbzySdYtqIBioe6Y1XoK3lYI8="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "other_computer_replaces_item",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000007",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 4,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "HWOviLPeGnjnD+jRNj2qaKW3AWdvLW+fZYqOFJo9vCk="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "other_computer_replacement_received",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000006",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 2,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "pvkNUU4lyc/qzMmQTIjifdS7TgY7hq5LBmaDCekuaV8="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "same_name_a_uses_its_own_item",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-conflict",
+              "incarnation": "00000000000000000000000000000008",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000004",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000006",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 2,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "IqZVD7DXQe+zeuNl7E4sdIiPe6/e0FiB7u0E6Qv3ZN8="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "same_name_b_uses_its_own_item",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-conflict",
+              "incarnation": "00000000000000000000000000000009",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000005",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000007",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 4,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "Inb5ohsCQkR2XRX18wjydxGH0YgaUkOEBFH0ZBseR8I="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "home_sign_in",
+      "computer": "a",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-conflict",
+              "incarnation": "00000000000000000000000000000008",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000004",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-local",
+              "incarnation": "00000000000000000000000000000002",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000006",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 2,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "oauth",
+              "categories": [
+                "anthropic-native",
+                "llm-provider"
+              ],
+              "fusiform_provider_id": "anthropic",
+              "hosts": [
+                "api.anthropic.com"
+              ],
+              "id": "oauth:anthropic:sample-home",
+              "incarnation": "0000000000000000000000000000000a",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": "anthropic",
+              "provider_ids": [],
+              "record_version": 1,
+              "refresh_adapter": "anthropic",
+              "same_key": "7527095d27a73ae1d4ecebd8b8fa91c1",
+              "serves": [
+                "anthropic"
+              ],
+              "state": "active",
+              "type": "oauth"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "sEOwYzB7c2SmQnAZdAupXxV8/DsFAUIZTyPCwRKU4cQ="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "remote_sign_in",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-conflict",
+              "incarnation": "00000000000000000000000000000009",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 1,
+              "same_key": "00000000000000000000000000000005",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "apikey",
+              "categories": [],
+              "id": "apikey:sample-shared",
+              "incarnation": "00000000000000000000000000000007",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": null,
+              "provider_ids": [],
+              "record_version": 4,
+              "same_key": "00000000000000000000000000000003",
+              "serves": [],
+              "state": "active",
+              "type": "apikey"
+            },
+            {
+              "auth_method": "oauth",
+              "categories": [
+                "anthropic-native",
+                "llm-provider"
+              ],
+              "fusiform_provider_id": "anthropic",
+              "hosts": [
+                "api.anthropic.com"
+              ],
+              "id": "oauth:anthropic:sample-home",
+              "incarnation": "0000000000000000000000000000000b",
+              "operations": [
+                "list"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": "anthropic",
+              "provider_ids": [],
+              "record_version": 1,
+              "refresh_adapter": "anthropic",
+              "same_key": "7527095d27a73ae1d4ecebd8b8fa91c1",
+              "serves": [
+                "anthropic"
+              ],
+              "shared_copy": true,
+              "state": "active",
+              "type": "oauth"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "list",
+              "selector": "apikey:sample-local",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-shared",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "apikey:sample-conflict",
+              "selector_kind": "exact"
+            },
+            {
+              "operation": "list",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 4,
+          "view": "nIGPpHzqL1CQ9FJ0gRLsXG29GS2AxmBcJfOn1/nqtj4="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    },
+    {
+      "case": "remote_sign_in_sign_only",
+      "computer": "b",
+      "reply": {
+        "result": {
+          "credentials": [
+            {
+              "categories": [
+                "anthropic-native",
+                "llm-provider"
+              ],
+              "fusiform_provider_id": "anthropic",
+              "id": "oauth:anthropic:sample-home",
+              "incarnation": "0000000000000000000000000000000b",
+              "operations": [
+                "sign"
+              ],
+              "plan_tier_observed_at_ms": null,
+              "provider": "anthropic",
+              "provider_ids": [],
+              "record_version": 1,
+              "serves": [
+                "anthropic"
+              ],
+              "shared_copy": true,
+              "state": "active",
+              "type": "oauth"
+            }
+          ],
+          "grant_tuples": [
+            {
+              "operation": "sign",
+              "selector": "oauth:anthropic:sample-home",
+              "selector_kind": "exact"
+            }
+          ],
+          "grants": 1,
+          "view": "Ux98HiTCkhZYjXQItmxCgThM3YrW5un8M+MUcON+PMc="
+        }
+      },
+      "request": {
+        "method": "credential.list_scoped",
+        "params": {}
+      }
+    }
+  ],
+  "v": "same-key/v1"
+}

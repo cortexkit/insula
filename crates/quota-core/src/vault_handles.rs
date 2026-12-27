@@ -606,6 +606,7 @@ impl VaultHandleLoader {
                     .iter()
                     .map(|(credential_id, credential_type)| ScopedRowState {
                         same_key: None,
+                        incarnation: None,
                         person_id: None,
                         credential_id: (*credential_id).to_string(),
                         credential_type: (*credential_type).to_string(),
@@ -1363,6 +1364,7 @@ mod tests {
     fn row(id: &str, credential_type: &str) -> ScopedRowState {
         ScopedRowState {
             same_key: None,
+            incarnation: None,
             person_id: None,
             credential_id: id.to_string(),
             credential_type: credential_type.to_string(),

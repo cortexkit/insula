@@ -195,6 +195,9 @@ pub struct CredentialStatus {
 pub struct ScopedRowState {
     /// Vault-provided equality marker for the same key on different computers.
     pub same_key: Option<String>,
+    /// Changes when the record behind the id is removed and stored anew, which
+    /// also starts its `record_version` again. `None` from older vaults.
+    pub incarnation: Option<String>,
     pub credential_id: String,
     pub credential_type: String,
     pub record_version: u64,

@@ -738,6 +738,7 @@ async fn generated_v6_files() -> Vec<(String, Vec<u8>)> {
             rows: ids
                 .iter()
                 .map(|id| ScopedRowState {
+                    incarnation: None,
                     credential_id: (*id).into(),
                     credential_type: id.split(':').next().unwrap().into(),
                     record_version: 1,

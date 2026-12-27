@@ -421,6 +421,7 @@ async fn a_replaced_record_is_polled_although_replies_keep_arriving() {
                 grants: 1,
                 rows: vec![ScopedRowState {
                     same_key: None,
+                    incarnation: None,
                     credential_id: CREDENTIAL.into(),
                     credential_type: "oauth".into(),
                     record_version: self.0.load(Ordering::SeqCst),
