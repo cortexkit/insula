@@ -562,7 +562,8 @@ mod tests {
             committed.allows(&wire[0]).unwrap();
         }
 
-        let docs = include_str!("../../../docs/consumer-contract.md");
+        // Git on Windows checks the document out with CRLF.
+        let docs = include_str!("../../../docs/consumer-contract.md").replace("\r\n", "\n");
         let rows: Vec<_> = docs
             .split("| Code | Group | Values |\n")
             .nth(1)
