@@ -231,6 +231,283 @@ fn only_slot(registry: &Registry) -> ProviderSlot {
     registry.store.lock().unwrap().snapshot().pop().unwrap().1
 }
 
+#[derive(Clone, Default)]
+struct HeldSignInPoll {
+    fetches: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    first_retry_after: Option<i64>,
+}
+
+#[async_trait]
+impl UsageProvider for HeldSignInPoll {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        Ok(vec![renewing_handle()])
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        assert_eq!(*handle, renewing_handle());
+        let version = 1 + self.fetches.fetch_add(1, Ordering::SeqCst) as u64;
+        let usage = serde_json::json!({
+            "primary": {"usedPercent": 10 * version, "windowMinutes": 300},
+        });
+        let observed = Some(AccountObservation::new(
+            Some("synthetic".into()),
+            Some(version),
+        ));
+        let attempt = match self.first_retry_after.filter(|_| version == 1) {
+            Some(seconds) => FetchAttempt::failure(
+                observed,
+                Some("vault".into()),
+                FetchError::ProviderStatus(429, String::new()),
+            )
+            .with_rate_limited(Some(crate::provider::RateLimited {
+                retry_after_secs: Some(seconds),
+            })),
+            None => {
+                FetchAttempt::success(observed, "vault", serde_json::from_value(usage).unwrap())
+            }
+        };
+        if version == 1 {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        attempt
+    }
+}
+
+fn sign_in_row(version: u64, state: &str) -> ScopedRowState {
+    ScopedRowState {
+        account_id: Some("synthetic".into()),
+        ..scoped_row(renewing_handle().stable_id(), "oauth", version, state)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_already_in_flight_cannot_replace_an_ended_sign_in() {
+    let handle = renewing_handle();
+    let listing = |version, state| Ok(scoped_snapshot(1, vec![sign_in_row(version, state)]));
+    let source = Arc::new(ScriptedScopedSource::new(vec![listing(1, "active")]));
+    let provider = HeldSignInPoll::default();
+    let registry = scoped_registry(
+        vec![Box::new(provider.clone())],
+        Arc::default(),
+        source.clone(),
+    );
+    let cancel = registry.request_shutdown_token();
+    let _cancel = cancel.clone().drop_guard();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let observe = |snapshot| {
+        tx.send((scheduler_now(), snapshot)).unwrap();
+        std::future::ready(())
+    };
+    let check = async {
+        let timeout = Duration::from_secs(1);
+        tokio::time::timeout(timeout, provider.started.notified())
+            .await
+            .expect("the first poll must start");
+        source
+            .replies
+            .lock()
+            .unwrap()
+            .extend([listing(1, "needs_reauth"), listing(1, "needs_reauth")]);
+        registry.saved_resets.want_turn();
+
+        let (ended_at, ended): (_, UsageSnapshot) = tokio::time::timeout(timeout, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.entries.len(), 1);
+        assert_eq!(
+            ended.entries[0].error_class.as_deref(),
+            Some("credential_unusable")
+        );
+        assert_eq!(
+            ended.entries[0].causes.as_ref().unwrap()[0].code,
+            "sign_in_ended"
+        );
+        assert!(ended.entries[0].usage.is_none());
+        provider.release.notify_one();
+
+        // Check the row before discovery can put the ended row back.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let key = SlotKey::new("claude", handle.clone());
+        registry.with_running_keys(|running| assert!(!running(&key)));
+        let before_discovery = registry.get_usage(None).await;
+        assert_eq!(before_discovery.len(), 1);
+        let mut observed_figures = false;
+        while let Ok((_, snapshot)) = rx.try_recv() {
+            observed_figures |= snapshot.entries.iter().any(|entry| entry.usage.is_some());
+        }
+        assert_eq!(source.list_calls.load(Ordering::SeqCst), 2);
+        let (next_at, next) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = next_at - ended_at;
+        assert!(
+            (Duration::from_secs(5)..=Duration::from_millis(5001)).contains(&elapsed),
+            "the next discovery took {elapsed:?}"
+        );
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(
+            next.entries[0].error_class.as_deref(),
+            Some("credential_unusable")
+        );
+        assert!(next.entries[0].usage.is_none());
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
+
+        source
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(listing(2, "active"));
+        registry.saved_resets.want_turn();
+        let (_, signed_in) = tokio::time::timeout(timeout, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signed_in.entries.len(), 1);
+        let row = &signed_in.entries[0];
+        assert!(row.error.is_none());
+        assert!(row.stale.is_none());
+        assert!(row.causes.is_none());
+        assert_eq!(
+            row.usage
+                .as_ref()
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            20.0
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+
+        // Check the new sign-in even if the old poll replaced the ended row.
+        let row = &before_discovery[0];
+        assert_eq!(
+            (
+                row.error_class.as_deref(),
+                row.usage.is_some(),
+                observed_figures
+            ),
+            (Some("credential_unusable"), false, false),
+            "at four seconds: (serving error, serving figures, observer saw figures)"
+        );
+        assert_eq!(row.causes.as_ref().unwrap()[0].code, "sign_in_ended");
+        cancel.cancel();
+    };
+    tokio::join!(
+        registry.refresh_loop_observed(cancel.clone(), observe),
+        check
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desk_poll_cannot_replace_an_ended_sign_in_before_the_latch() {
+    let provider = HeldSignInPoll::default();
+    let loader = Arc::new(VaultHandleLoader::default());
+    let source =
+        ScriptedScopedSource::new(vec![Ok(scoped_snapshot(1, vec![sign_in_row(1, "active")]))]);
+    let registry = scoped_registry(
+        vec![Box::new(provider.clone())],
+        loader.clone(),
+        Arc::new(source),
+    );
+    registry.refresh_turn(false).await;
+    let (mut requests, _) = registry.desk_request_round(0, |_, _, _, _| true);
+    let request = requests.pop().unwrap();
+    let timeout = Duration::from_secs(1);
+    tokio::time::timeout(timeout, provider.started.notified())
+        .await
+        .unwrap();
+
+    // Discovery writes the row and sets the latch in two steps.
+    let row = sign_in_row(1, "needs_reauth");
+    let now = scheduler_now();
+    loader.install_snapshot(scoped_snapshot(1, vec![row.clone()]), now);
+    let slots = registry.store.lock().unwrap().snapshot();
+    let listed = HashMap::from([(row.credential_id.as_str(), &row)]);
+    registry.show_ended_sign_ins(&slots, &listed, now);
+    assert!(registry.latched_vault_ids.lock().unwrap().is_empty());
+    assert!(registry.get_usage(None).await[0].error.is_some());
+
+    provider.release.notify_one();
+    tokio::time::timeout(timeout, registry.wait_for_flights(&[request.flight]))
+        .await
+        .unwrap();
+    let rows = registry.get_usage(None).await;
+    assert_eq!(rows[0].error_class.as_deref(), Some("credential_unusable"));
+    assert!(rows[0].usage.is_none());
+    assert_eq!(rows[0].causes.as_ref().unwrap()[0].code, "sign_in_ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throttled_poll_cannot_replace_an_ended_sign_in() {
+    let wait = Duration::from_secs(240);
+    let provider = HeldSignInPoll {
+        first_retry_after: Some(240),
+        ..HeldSignInPoll::default()
+    };
+    let listing = |version, state| Ok(scoped_snapshot(1, vec![sign_in_row(version, state)]));
+    let source = Arc::new(ScriptedScopedSource::new(vec![listing(1, "active")]));
+    let registry = scoped_registry(
+        vec![Box::new(provider.clone())],
+        Arc::default(),
+        source.clone(),
+    );
+    registry.refresh_turn(false).await;
+    let cancel = registry.request_shutdown_token();
+    let _cancel = cancel.clone().drop_guard();
+    let flights = registry.admit_due(&cancel, refresh::FETCH_DEADLINE);
+    assert_eq!(flights.len(), 1);
+    let timeout = Duration::from_secs(1);
+    tokio::time::timeout(timeout, provider.started.notified())
+        .await
+        .unwrap();
+    source
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(listing(1, "needs_reauth"));
+    registry.refresh_turn(false).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let completed = scheduler_now();
+    provider.release.notify_one();
+    tokio::time::timeout(timeout, registry.wait_for_flights(&flights))
+        .await
+        .unwrap();
+
+    let rows = registry.get_usage(None).await;
+    let slot = only_slot(&registry);
+    assert_eq!(slot.last_poll_completed_at, Some(completed));
+    assert_eq!(slot.rate_limited_until, Some(completed + wait));
+
+    source
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(listing(2, "active"));
+    tick(&registry).await;
+    assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
+    tokio::time::advance(wait - Duration::from_secs(1)).await;
+    tick(&registry).await;
+    assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tick(&registry).await;
+    assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+    assert!(registry.get_usage(None).await[0].usage.is_some());
+
+    assert_eq!(rows[0].error_class.as_deref(), Some("credential_unusable"));
+    assert!(rows[0].usage.is_none());
+    assert_eq!(rows[0].causes.as_ref().unwrap()[0].code, "sign_in_ended");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_served_the_version_it_renewed_keeps_its_ordinary_interval() {
     for evidence in [Evidence::VaultRead, Evidence::Observation] {

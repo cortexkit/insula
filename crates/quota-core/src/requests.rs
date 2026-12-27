@@ -479,6 +479,11 @@ impl Registry {
         else {
             return false;
         };
+        // Discovery has shown that this sign-in ended while the poll was under way.
+        let ended = prev.error_class == Some("credential_unusable")
+            && self
+                .listed_row(&unit.key)
+                .is_some_and(|row| row.state == "needs_reauth");
         if let (FetchOutcome::Attempt(attempt), Some(version)) =
             (&mut outcome, vault.served_version)
         {
@@ -617,6 +622,17 @@ impl Registry {
             next.next_due_at = due;
             next.rate_limited_until = Some(due);
         }
+        self.note_cookie_lifetime(&unit.key.handle, &next);
+        if ended {
+            // The row keeps its causes. The next poll uses the end time and
+            // the provider's throttle.
+            let mut held = prev;
+            held.last_poll_completed_at = next.last_poll_completed_at;
+            held.rate_limited_until = held.rate_limited_until.max(next.rate_limited_until);
+            store.publish_if_current(&unit.key, held.incarnation, held.attempt_sequence, held);
+            self.saved_resets.turn_ended();
+            return false;
+        }
         // A read can renew its own token. A listing that changed during the
         // flight only needs another poll if this attempt didn't read that version.
         let served_version = vault.served_version.or_else(|| {
@@ -651,7 +667,6 @@ impl Registry {
         if let Some(at) = prev.poll_wish_at {
             next.wish_for_poll_at(at.min(next.next_due_at));
         }
-        self.note_cookie_lifetime(&unit.key.handle, &next);
         self.publish_reading(&mut store, &unit.key, &prev, next, completed_at);
         self.saved_resets.turn_ended();
         true
