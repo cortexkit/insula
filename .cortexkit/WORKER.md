@@ -23,6 +23,7 @@ merged batch, so a worker never does.
   `cargo test -p quota-core --lib synthetic::`), plus `cargo fmt --check` and
   `cargo clippy -p <crate> --all-targets -- -D warnings`. Add `runon: "windows"` for the same
   filtered tests when you touch paths, file I/O, process spawning or `cfg(windows)` code.
+  If no Windows server is free within five minutes, deliver and say so; landing tests Windows.
 - Once, just before you deliver, run `cargo test --locked -p quota-core --lib` without a filter.
   It takes about five seconds in the binary that your filtered tests have built already, and it
   finds older tests that your change breaks. Fix those that state the old rule; ask about others.
