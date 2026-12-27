@@ -491,7 +491,7 @@ impl Registry {
         }
         let mut kept_without_vault = false;
         if let FetchOutcome::Attempt(attempt) = &mut outcome {
-            attempt.name_ended_web_sign_in(&unit.key.handle);
+            attempt.name_ended_deposit(&unit.key.handle);
             kept_without_vault = vault.withheld
                 && attempt.usage.is_err()
                 && prev.account_id().is_some()

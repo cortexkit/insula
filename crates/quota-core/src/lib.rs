@@ -2395,7 +2395,7 @@ impl Registry {
             let mut refused = FetchAttempt::unverified_vault_failure(
                 credential_source::VaultGetError::AuthRequired,
             );
-            refused.name_ended_web_sign_in(&key.handle);
+            refused.name_ended_deposit(&key.handle);
             // Publishing the same verdict every turn would count as another
             // failure each time. Any other failure isn't this verdict.
             let verdict = refused

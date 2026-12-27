@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 
-use crate::causes::{Known, KnownCause, Legacy, LoginLegacy};
+use crate::causes::{CredentialKind, Known, KnownCause, Legacy, LoginLegacy};
 use crate::credential_source::VaultGetError;
 use crate::model::{AccountInfo, Pool, ProviderUsage, SavedResets, Usage};
 
@@ -233,7 +233,7 @@ pub struct FetchAttempt {
     pub credential_resolution: CredentialResolution,
     pub(crate) vault_failure: Option<VaultGetError>,
     /// Origin when the lane can use more than one kind of credential.
-    pub(crate) credential_kind: Option<crate::causes::CredentialKind>,
+    pub(crate) credential_kind: Option<CredentialKind>,
     /// Set when the upstream refused this fetch as rate limited (HTTP 429), so
     /// the scheduler can use the upstream's requested wait, within its own
     /// bounds, rather than retrying on the generic transient ladder. `None` for every other outcome.
@@ -409,20 +409,25 @@ impl FetchAttempt {
         }
     }
 
-    /// A web sign-in that the vault lists as ended isn't renewed by `ck auth
-    /// login`, so name the step that does it. `handle` is what was fetched.
-    pub(crate) fn name_ended_web_sign_in(&mut self, handle: &CredentialHandle) {
-        let web = handle
-            .vault_credential_id()
-            .is_some_and(|id| id.starts_with("cookie:"));
+    /// The vault lists every refused credential as an ended sign-in, but a key or
+    /// a web session that a person stored isn't renewed by `ck auth login`, so
+    /// name the step that replaces it. `handle` is what was fetched.
+    pub(crate) fn name_ended_deposit(&mut self, handle: &CredentialHandle) {
         let ended_in_vault =
             self.sign_in_rejected && self.credential_resolution == CredentialResolution::Unverified;
-        if web && ended_in_vault {
-            self.usage = Err(FetchError::known(
+        if !ended_in_vault || !handle.is_vault() {
+            return;
+        }
+        self.usage = Err(match CredentialKind::of_vault_record(handle) {
+            CredentialKind::Web => FetchError::known(
                 "Store a new web sign-in with `ck auth put`. This one has ended.".to_string(),
                 KnownCause::WebLoginEnded(LoginLegacy::Unusable),
-            ));
-        }
+            ),
+            CredentialKind::Key => FetchError::CredentialUnusable(
+                "Store a new key with `ck auth put`. The provider refused this one.".to_string(),
+            ),
+            CredentialKind::SignIn | CredentialKind::Local(_) => return,
+        });
     }
 
     /// Record that the upstream refused this fetch as rate limited.

@@ -55,6 +55,7 @@
   ["provider.rs","decode_failed","decode error: credential vault rejected the request"],
   ["provider.rs","upstream_failed","upstream error: credential vault is not registered on this daemon"],
   ["provider.rs","credential_unusable","credential unusable: Store a new web sign-in with `ck auth put`. This one has ended."],
+  ["provider.rs","credential_unusable","credential unusable: Store a new key with `ck auth put`. The provider refused this one."],
   ["siliconflow.rs","credential_rejected","unauthorized: siliconflow: API key rejected"],
   ["siliconflow.rs","credential_rejected","unauthorized: siliconflow: sign in to the China console and re-capture the cookie"],
   ["siliconflow.rs","upstream_failed","upstream error: siliconflow: console balance forbidden; check the account's billing access"],

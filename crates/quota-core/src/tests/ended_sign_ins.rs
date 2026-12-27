@@ -191,12 +191,30 @@ async fn an_ended_antigravity_sign_in_keeps_the_vaults_spelling() {
     assert_eq!(entries[0].account.as_deref(), Some("Paid@Example.Test"));
 }
 
-/// `ck auth login` renews an account's sign-in, but not a web session. Both when
-/// the listing says that it has ended and when the vault refuses the read.
+/// `ck auth login` renews an account's sign-in, but neither a web session nor a
+/// key. Both when the listing says that it has ended and when the vault refuses
+/// the read. Every one keeps the class that readers know.
 #[tokio::test]
 async fn an_ended_sign_in_names_the_step_that_renews_it() {
     const WEB: &str = "cookie:claude.ai:synthetic";
-    for (id, step) in [(ID, "`ck auth login`"), (WEB, "`ck auth put`")] {
+    for (id, step, code) in [
+        (ID, "Sign in again with `ck auth login`", "sign_in_ended"),
+        (
+            WEB,
+            "Store a new web sign-in with `ck auth put`",
+            "web_login_ended",
+        ),
+        (
+            "apikey:openai-session:synthetic",
+            "Store a new web sign-in with `ck auth put`",
+            "web_login_ended",
+        ),
+        (
+            "apikey:openrouter:synthetic",
+            "Store a new key with `ck auth put`",
+            "key_refused",
+        ),
+    ] {
         let provider = FailingSignIn {
             id,
             error: || FetchError::Decode("not fetched".into()),
@@ -210,10 +228,13 @@ async fn an_ended_sign_in_names_the_step_that_renews_it() {
             Arc::new(source),
         );
         tick(&registry).await;
-        let listed = registry.get_usage(None).await[0].error.clone().unwrap();
+        let entry = registry.get_usage(None).await.remove(0);
+        assert_eq!(entry.error_class.as_deref(), Some("credential_unusable"));
+        assert_eq!(entry.causes.unwrap()[0].code, code, "{id}");
+        let listed = entry.error.unwrap();
 
         let mut refused = FetchAttempt::unverified_vault_failure(VaultGetError::AuthRequired);
-        refused.name_ended_web_sign_in(&CredentialHandle::scoped(id, "oauth"));
+        refused.name_ended_deposit(&CredentialHandle::scoped(id, "oauth"));
         assert_eq!(refused.usage.unwrap_err().to_string(), listed);
         assert!(listed.contains(step), "{listed}");
     }

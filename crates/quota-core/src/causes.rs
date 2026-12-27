@@ -395,20 +395,28 @@ impl Program {
 }
 
 impl CredentialKind {
+    /// What a person stored in the vault under this handle's id.
+    pub(crate) fn of_vault_record(handle: &CredentialHandle) -> Self {
+        let id = handle.vault_credential_id().unwrap_or_default();
+        let is = |kind| {
+            id.split_once(':').is_some_and(|(prefix, _)| prefix == kind)
+                || handle.vault_credential_type() == Some(kind)
+        };
+        // OpenAI's platform key family holds the key of a browser session.
+        if id == "apikey:openai-session" || id.starts_with("apikey:openai-session:") {
+            Self::Web
+        } else if is("apikey") {
+            Self::Key
+        } else if is("cookie") {
+            Self::Web
+        } else {
+            Self::SignIn
+        }
+    }
+
     fn for_fetch(provider: &str, handle: &CredentialHandle, source: Option<&str>) -> Self {
-        if let Some(id) = handle.vault_credential_id() {
-            // OpenAI's platform key family holds the key of a browser session.
-            if id == "apikey:openai-session" || id.starts_with("apikey:openai-session:") {
-                Self::Web
-            } else if id.starts_with("apikey:") || handle.vault_credential_type() == Some("apikey")
-            {
-                Self::Key
-            } else if id.starts_with("cookie:") || handle.vault_credential_type() == Some("cookie")
-            {
-                Self::Web
-            } else {
-                Self::SignIn
-            }
+        if handle.is_vault() {
+            Self::of_vault_record(handle)
         } else if source == Some("cookie") || provider == "opencode" {
             Self::Web
         } else if matches!(source, Some("api" | "env"))
