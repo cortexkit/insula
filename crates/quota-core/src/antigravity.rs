@@ -3957,6 +3957,7 @@ mod tests {
             .iter()
             .map(|(id, address)| ScopedRowState {
                 same_key: None,
+                incarnation: None,
                 credential_id: format!("antigravity:google:{id}"),
                 credential_type: "oauth".to_string(),
                 record_version: 1,

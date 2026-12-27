@@ -2143,6 +2143,13 @@ impl Registry {
                 .store
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if vault_listing.is_some() {
+                store.forget_replaced_records(
+                    listed_rows
+                        .iter()
+                        .filter_map(|(id, row)| Some((*id, row.incarnation.as_deref()?))),
+                );
+            }
             store.reconcile_batch(&authoritative, turn_start);
             store.vault_listing_generation = listing
                 .as_ref()

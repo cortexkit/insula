@@ -461,6 +461,7 @@ mod tests {
             .zip(accounts)
             .map(|(id, account)| ScopedRowState {
                 same_key: None,
+                incarnation: None,
                 credential_id: id.to_string(),
                 credential_type: "oauth".into(),
                 record_version: 1,

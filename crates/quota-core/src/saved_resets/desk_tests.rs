@@ -268,6 +268,7 @@ fn withheld(error: VaultGetError) -> Account {
 fn listing(rows: &[(&str, u64, &str)]) -> ScopedSnapshot {
     let rows = rows.iter().map(|(id, version, account)| ScopedRowState {
         same_key: None,
+        incarnation: None,
         credential_id: (*id).into(),
         credential_type: "oauth".into(),
         record_version: *version,
@@ -858,6 +859,7 @@ async fn work_stops_waits_for_current_vault_evidence_from_every_account() {
     let install = |second_version| {
         let row = |id: &str, version| ScopedRowState {
             same_key: None,
+            incarnation: None,
             credential_id: id.into(),
             credential_type: "oauth".into(),
             record_version: version,

@@ -356,6 +356,47 @@ async fn dead_openai_platform_sessions_are_separate_and_an_unnamed_claude_stays_
 }
 
 #[tokio::test]
+async fn a_key_stored_anew_under_its_id_loses_the_old_readings_at_a_lower_version_too() {
+    let (registry, loader, fixture) = fixture("deepseek");
+    let stored = |version, incarnation: Option<&str>, key: u8| {
+        let mut listing = listing(&[(FIRST, version)]);
+        listing.rows[0].incarnation = incarnation.map(str::to_owned);
+        listing.rows[0].same_key = Some(format!("{key:032x}"));
+        listing
+    };
+    for (listing, used, reads) in [
+        (stored(2, Some("first"), 1), 20.0, 1),
+        // The key's shared reference alone is no new record.
+        (stored(2, Some("first"), 2), 20.0, 1),
+        (stored(1, Some("second"), 3), 10.0, 2),
+        // An older vault says nothing about incarnations.
+        (stored(1, None, 3), 10.0, 2),
+    ] {
+        let key = listing.rows[0].same_key.clone();
+        loader.install_snapshot(listing, Instant::now());
+        tick(&registry).await;
+        let snapshot = registry.usage_snapshot(None).await;
+        assert_eq!(usage_by_key(&snapshot), [(FIRST, Some(used))]);
+        assert_eq!(snapshot.entries[0].same_key, key);
+        assert_eq!(fixture.read.lock().unwrap().len(), reads);
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_stored_anew_keeps_its_readings_until_the_next_poll() {
+    let (registry, loader, fixture) = fixture("claude");
+    for incarnation in ["first", "second"] {
+        let mut listing = listing(&[("oauth:anthropic", 1)]);
+        listing.rows[0].incarnation = Some(incarnation.into());
+        loader.install_snapshot(listing, Instant::now());
+        tick(&registry).await;
+        let snapshot = registry.usage_snapshot(None).await;
+        assert!(snapshot.entries[0].usage.is_some());
+    }
+    assert_eq!(*fixture.read.lock().unwrap(), ["oauth:anthropic"]);
+}
+
+#[tokio::test]
 async fn vault_labels_and_same_keys_are_optional_bounded_wire_members() {
     let (registry, loader, _) = fixture("deepseek");
     let long = format!("{FIRST}:{}", "é".repeat(400));

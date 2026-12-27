@@ -21,6 +21,7 @@ const UNSETTLED: &str = "chatgpt:openai:unsettled";
 fn seat_row(credential_id: &str, person: Option<&str>, state: &str) -> ScopedRowState {
     ScopedRowState {
         same_key: None,
+        incarnation: None,
         credential_id: credential_id.to_string(),
         credential_type: "oauth".to_string(),
         record_version: 1,

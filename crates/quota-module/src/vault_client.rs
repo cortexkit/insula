@@ -1577,6 +1577,13 @@ struct ScopedCredential {
     /// variant, and every fallback here has to mean "not active" anyway.
     state: String,
     record_version: u64,
+    /// The record's life under this id: a new one after a removal and a new store,
+    /// where `record_version` starts again.
+    #[serde(default)]
+    incarnation: Option<String>,
+    /// Equal on every computer that holds this shared key or sign-in.
+    #[serde(default)]
+    same_key: Option<String>,
     #[serde(default)]
     operations: Vec<String>,
     #[serde(default)]
@@ -2427,8 +2434,8 @@ fn snapshot_from_wire(result: CompleteScopedListResult) -> ScopedSnapshot {
             .credentials
             .into_iter()
             .map(|row| ScopedRowState {
-                // The scoped-list client doesn't expose the vault's same_key yet.
-                same_key: None,
+                same_key: row.same_key,
+                incarnation: row.incarnation,
                 person_id: row.person_id.and_then(person_id_from_wire),
                 credential_id: row.id,
                 credential_type: row.kind,
@@ -4667,6 +4674,50 @@ mod drop_counter_tests {
             decoded.view, "IwusRgF84sqN4878AwhqRl7XAHzhBMJibYwwWIlMGDo=",
             "the view is the producer's digest, carried verbatim"
         );
+    }
+
+    /// The vault's own recordings of one key on two computers, through the real
+    /// decoder: the shared reference and the record's incarnation arrive as sent,
+    /// and an absent reference stays absent.
+    #[test]
+    fn the_vaults_same_key_recordings_decode() {
+        let recorded: Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/same_key/samples.json"))
+                .unwrap();
+        let mut listings = std::collections::HashMap::new();
+        for case in recorded["cases"].as_array().unwrap() {
+            let Some(sent) = case["reply"]["result"]["credentials"].as_array() else {
+                continue; // a watch notice
+            };
+            let body = serde_json::to_vec(&case["reply"]).unwrap();
+            let rows = snapshot_from_wire(decode_list_scoped_response(&body).unwrap()).rows;
+            assert_eq!(rows.len(), sent.len());
+            for (row, sent) in rows.iter().zip(sent) {
+                assert_eq!(row.same_key.as_deref(), sent["same_key"].as_str());
+                assert_eq!(row.incarnation.as_deref(), sent["incarnation"].as_str());
+            }
+            let name = (
+                case["case"].as_str().unwrap(),
+                case["computer"].as_str().unwrap(),
+            );
+            let shared = rows
+                .into_iter()
+                .find(|row| row.credential_id == "apikey:sample-shared");
+            listings.insert(name, shared);
+        }
+        let row = |case, computer| listings[&(case, computer)].clone().unwrap();
+        assert_eq!(
+            row("shared_static_owner", "a").same_key,
+            row("shared_static_other_computer", "b").same_key
+        );
+        // A replaced key can start again below the version that was read.
+        let (before, after) = (
+            row("owner_bumps_version", "a"),
+            row("owner_replaces_item", "a"),
+        );
+        assert!(after.record_version < before.record_version);
+        assert_ne!(before.incarnation, after.incarnation);
+        assert_ne!(before.same_key, after.same_key);
     }
 
     /// Every key the hand-written fixture puts on a row exists in the producer's.

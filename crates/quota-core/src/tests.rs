@@ -10914,6 +10914,7 @@ fn scoped_row(
 ) -> ScopedRowState {
     ScopedRowState {
         same_key: None,
+        incarnation: None,
         person_id: None,
         credential_id: credential_id.to_string(),
         credential_type: credential_type.to_string(),
