@@ -1,5 +1,5 @@
 {
-  "requires_core": "0.25.47",
+  "requires_core": "0.25.50",
   "restore": {
     "how": "nothing"
   }
