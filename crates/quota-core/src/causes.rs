@@ -201,6 +201,8 @@ catalog! {
         "The provider answers but refuses to show the limits of this account, without saying that the sign-in is wrong. Nothing is known that helps.";
     ResetAnswerMissing { provider: provider } => "reset_answer_missing", "connection",
         "The request to use a saved reset was sent, and no answer came that says what happened. It may have been used. The person looks at the account first.";
+    ResetNotOnPlan { provider: provider } => "reset_not_on_plan", "provider",
+        "The provider doesn't allow a saved reset with this account's plan. Nothing was used, and trying again doesn't change that.";
     ResetNotRecorded { provider: provider } => "reset_not_recorded", "disk",
         "The provider used the saved reset, but Usage Limits couldn't write that down. The account has its new limits. A second request could use another reset.";
     ResetRefused { provider: provider, said: quote_opt } => "reset_refused", "provider",

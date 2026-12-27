@@ -1,0 +1,1 @@
+{"code":"provider_refused","detail":{"causes":[{"code":"reset_not_on_plan","group":"provider","started":"no","values":{"provider":{"id":"claude"}}}],"reason":"tier","result":"ineligible"},"message":"Anthropic refused the saved reset"}

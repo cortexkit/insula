@@ -2149,7 +2149,12 @@ fn saved_reset_error_cause(
             },
             Started::NO,
         ),
-        // A reason such as `tier` is a word for programs, not something said.
+        // Claude's word for a plan that has no saved resets.
+        ProviderDeclined {
+            reason: Some(reason),
+            ..
+        } if reason == "tier" => (UsageCause::ResetNotOnPlan { provider }, Started::NO),
+        // Another reason is a word for programs, not something said.
         ProviderDeclined { .. } | UnavailableRefusal(_) => (
             UsageCause::ResetRefused {
                 provider,

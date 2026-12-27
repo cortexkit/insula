@@ -5,7 +5,8 @@
 the event key, digest and headers that they have without causes, except the
 digest, which covers the body.
 `error-kind_needed.json` is a refusal before sending a consume request;
-`error-reset_refused.json` is a decided refusal from the provider.
+`error-reset_not_on_plan.json` and `error-reset_refused.json` are decided
+refusals from the provider, the second one in its own words.
 `error-reset_answer_missing.json` follows a consume POST that received no reply.
 `nothing-to-reset.json` comes from a complete, empty grant inventory. The receipt
 time is pinned to keep this sample independent of the test clock.

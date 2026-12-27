@@ -1,1 +1,1 @@
-{"code":"provider_refused","detail":{"causes":[{"code":"reset_refused","group":"provider","started":"no","values":{"provider":{"id":"claude"}}}],"reason":"tier","result":"ineligible"},"message":"Anthropic refused the saved reset"}
+{"code":"provider_refused","detail":{"causes":[{"code":"reset_refused","group":"provider","started":"no","values":{"provider":{"id":"claude"},"said":{"text":"Saved resets are paused for this account."}}}],"excerpt":"{\"error\":{\"message\":\"Saved resets are paused for this account.\"}}"},"message":"Anthropic refused the saved reset"}

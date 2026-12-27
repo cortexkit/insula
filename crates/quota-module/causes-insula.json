@@ -277,6 +277,18 @@
       ]
     },
     {
+      "code": "reset_not_on_plan",
+      "group": "provider",
+      "about": "The provider doesn't allow a saved reset with this account's plan. Nothing was used, and trying again doesn't change that.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider"
+        }
+      ]
+    },
+    {
       "code": "reset_not_recorded",
       "group": "disk",
       "about": "The provider used the saved reset, but Usage Limits couldn't write that down. The account has its new limits. A second request could use another reset.",

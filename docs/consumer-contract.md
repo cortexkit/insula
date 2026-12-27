@@ -136,6 +136,7 @@ without reading settings or contacting the vault.
 | `readings_stopped` | `defect` | `since` |
 | `refused` | `provider` | `provider` |
 | `reset_answer_missing` | `connection` | `provider` |
+| `reset_not_on_plan` | `provider` | `provider` |
 | `reset_not_recorded` | `disk` | `provider` |
 | `reset_refused` | `provider` | `provider`, `said` (optional) |
 | `reset_used_recently` | `wait` | `provider`, `until` (optional) |

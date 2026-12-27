@@ -827,7 +827,8 @@ const V7_README: &str = "# Quota wire v7: structured causes\n\n\
 the event key, digest and headers that they have without causes, except the\n\
 digest, which covers the body.\n\
 `error-kind_needed.json` is a refusal before sending a consume request;\n\
-`error-reset_refused.json` is a decided refusal from the provider.\n\
+`error-reset_not_on_plan.json` and `error-reset_refused.json` are decided\n\
+refusals from the provider, the second one in its own words.\n\
 `error-reset_answer_missing.json` follows a consume POST that received no reply.\n\
 `nothing-to-reset.json` comes from a complete, empty grant inventory. The receipt\n\
 time is pinned to keep this sample independent of the test clock.\n\n\
@@ -872,6 +873,14 @@ async fn committed_quota_wire_v7_vectors_match() {
     live.server
         .set_reply(200, r#"{"result":"ineligible","reason":"tier"}"#);
     let refused = call(&mut wire, 1, claude_params()).await;
+    assert_reset_cause(&refused, "provider_refused", "reset_not_on_plan", "no");
+    files.push(("error-reset_not_on_plan.json".into(), refused.body));
+
+    live.server.set_reply(
+        400,
+        r#"{"error":{"message":"Saved resets are paused for this account."}}"#,
+    );
+    let refused = call(&mut wire, 1, claude_params()).await;
     assert_reset_cause(&refused, "provider_refused", "reset_refused", "no");
     files.push(("error-reset_refused.json".into(), refused.body));
 
@@ -883,7 +892,7 @@ async fn committed_quota_wire_v7_vectors_match() {
         "reset_answer_missing",
         "unknown",
     );
-    assert_eq!(live.server.redeems().len(), 2);
+    assert_eq!(live.server.redeems().len(), 3);
     files.push(("error-reset_answer_missing.json".into(), no_answer.body));
     wire.stop().await;
     wire.finish().await;
