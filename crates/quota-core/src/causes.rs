@@ -397,7 +397,11 @@ impl Program {
 impl CredentialKind {
     fn for_fetch(provider: &str, handle: &CredentialHandle, source: Option<&str>) -> Self {
         if let Some(id) = handle.vault_credential_id() {
-            if id.starts_with("apikey:") || handle.vault_credential_type() == Some("apikey") {
+            // OpenAI's platform key family holds the key of a browser session.
+            if id == "apikey:openai-session" || id.starts_with("apikey:openai-session:") {
+                Self::Web
+            } else if id.starts_with("apikey:") || handle.vault_credential_type() == Some("apikey")
+            {
                 Self::Key
             } else if id.starts_with("cookie:") || handle.vault_credential_type() == Some("cookie")
             {
@@ -544,6 +548,23 @@ pub(crate) fn for_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_deposit_asks_for_what_the_person_stored() {
+        for (id, code) in [
+            ("apikey:openai-session:work", "web_login_ended"),
+            ("apikey:openai", "key_refused"),
+            ("apikey:deepseek:work", "key_refused"),
+            ("cookie:ollama.com:work", "web_login_ended"),
+            ("oauth:anthropic", "sign_in_ended"),
+        ] {
+            let kind = id.split(':').next().unwrap();
+            let handle = CredentialHandle::scoped(id, kind);
+            let cause = CredentialKind::for_fetch("fixture", &handle, Some("vault"))
+                .rejected("fixture".into());
+            assert_eq!(cause.code(), code, "{id}");
+        }
+    }
 
     #[test]
     fn cause_catalog_matches_the_committed_list_and_contract() {
