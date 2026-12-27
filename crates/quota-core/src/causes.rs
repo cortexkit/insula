@@ -157,6 +157,8 @@ catalog! {
         "The address in the settings can't be used, for example without https. The person corrects it.";
     AnswerNotUnderstood { provider: provider } => "answer_not_understood", "update",
         "The provider answered in a form that this version doesn't know. A newer version may help.";
+    FailedInside => "failed_inside", "defect",
+        "A part of Usage Limits failed inside, so its figures can't be trusted. The CortexKit service restarts it by itself.";
     InternalFault => "internal_fault", "defect",
         "Usage Limits failed inside while it read this account. It tries again by itself.";
     KeyLacksRight { provider: provider } => "key_lacks_right", "permission",
@@ -183,6 +185,8 @@ catalog! {
         "Only Alfonso, on the computer or on a phone, may use saved resets by hand.";
     NotSetUp { provider: provider } => "not_set_up", "not_found",
         "No sign-in or key of this provider is stored. The person stores one if they want its limits.";
+    OldSettingsFile => "old_settings_file", "settings",
+        "A settings file from an old version is still there. It isn't read any more, and the person can delete it.";
     PaymentMethodMissing { provider: provider } => "payment_method_missing", "provider",
         "The provider wants a payment method before it states limits. The person adds one at the provider.";
     PersonNeeded => "person_needed", "input",

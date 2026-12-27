@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
+use crate::moment::Moment;
 use crate::provider::CredentialHandle;
 
 /// How many drop records the ring holds.
@@ -177,7 +178,7 @@ pub struct SlotStore {
     /// recording the outcome the two are indistinguishable afterwards.
     enumerated_ok: HashSet<String>,
     created_at: Instant,
-    last_tick_at: Option<Instant>,
+    last_tick: Option<Moment>,
     next_incarnation: u128,
     next_attempt_sequence: u128,
     /// Monotonic count of stale-serving episodes since process start.
@@ -284,7 +285,7 @@ impl SlotStore {
             slots: HashMap::new(),
             enumerated_ok: HashSet::new(),
             created_at: now,
-            last_tick_at: None,
+            last_tick: None,
             next_incarnation: 1,
             next_attempt_sequence: 1,
             stale_episodes: 0,
@@ -496,11 +497,19 @@ impl SlotStore {
     }
 
     pub fn mark_tick(&mut self, now: Instant) {
-        self.last_tick_at = Some(now);
+        self.mark_tick_at(now.into());
+    }
+
+    pub(crate) fn mark_tick_at(&mut self, moment: Moment) {
+        self.last_tick = Some(moment);
     }
 
     pub fn last_tick_at(&self) -> Option<Instant> {
-        self.last_tick_at
+        self.last_tick.map(|tick| tick.steady)
+    }
+
+    pub(crate) fn last_tick_wall_time(&self) -> Option<DateTime<Utc>> {
+        self.last_tick.map(|tick| tick.wall)
     }
 
     pub fn created_at(&self) -> Instant {

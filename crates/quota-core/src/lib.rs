@@ -1026,6 +1026,16 @@ impl Registry {
         self.vault_handle_loader = Some(loader);
     }
 
+    /// Stage a vault that answered its first list with a lock verdict.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn install_locked_vault_for_test(&mut self) {
+        let loader = Arc::new(vault_handles::VaultHandleLoader::default());
+        loader.await_first_answer();
+        loader.retain_after_failure(vault_handles::VAULT_LOCKED);
+        self.vault_handle_loader = Some(loader);
+    }
+
     /// The slot store, for diagnostics that must stage a specific slot state.
     ///
     /// A few states this module must answer for are reachable only through a
@@ -2229,7 +2239,7 @@ impl Registry {
                     store.publish_if_current(&key, slot.incarnation, slot.attempt_sequence, slot);
                 }
             }
-            store.mark_tick(turn_start);
+            store.mark_tick_at(turn);
         });
         if check_inline {
             self.poll_replaced_credentials(turn_start).await;
@@ -2494,6 +2504,7 @@ impl Registry {
         let (
             snapshot,
             last_tick_at,
+            last_tick_wall_time,
             created_at,
             stale_episodes,
             stale_episodes_by_provider,
@@ -2507,6 +2518,7 @@ impl Registry {
             Ok(store) => (
                 store.snapshot(),
                 store.last_tick_at(),
+                store.last_tick_wall_time(),
                 store.created_at(),
                 store.stale_episodes(),
                 store.stale_episodes_by_provider(),
@@ -2715,6 +2727,7 @@ impl Registry {
                 .map(|loader| loader.installed_credential_ids())
                 .unwrap_or_default(),
             last_tick_age,
+            last_tick_wall_time,
             refresher_stalled,
             last_fetch_success_age,
             fetch_blackout,

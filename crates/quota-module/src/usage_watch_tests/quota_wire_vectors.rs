@@ -832,6 +832,9 @@ refusals from the provider, the second one in its own words.\n\
 `error-reset_answer_missing.json` follows a consume POST that received no reply.\n\
 `nothing-to-reset.json` comes from a complete, empty grant inventory. The receipt\n\
 time is pinned to keep this sample independent of the test clock.\n\n\
+`health-vault-locked.json` shows a locked vault and an unreadable settings file.\n\
+`health-ok.json` has no causes. Both are channel-0 `health.check` response bodies;\n\
+the build commit and process-wide counters affected by other tests are pinned.\n\n\
 These are synthetic accounts and a loopback provider, not live quotas or resets.\n";
 
 #[tokio::test]
@@ -930,11 +933,58 @@ async fn committed_quota_wire_v7_vectors_match() {
         ));
     }
 
+    files.extend(health_vectors().await);
     assert_committed_vectors(
         "quota-wire-v7",
         with_checksums(files),
         "committed_quota_wire_v7_vectors_match",
     );
+}
+
+async fn health_vectors() -> Vec<(String, Vec<u8>)> {
+    async fn health(registry: Registry) -> HealthAnswer {
+        let response = crate::health_cause_tests::health_check_response(
+            &Arc::new(registry),
+            &ServeCounters::default(),
+        )
+        .await;
+        let mut answer: HealthAnswer = serde_json::from_slice(&response).unwrap();
+        let metrics = answer.report_mut().metrics.as_mut().unwrap();
+        assert_eq!(metrics["buildCommit"], BUILD_COMMIT);
+        metrics["buildCommit"] = json!("synthetic-build");
+        metrics["connectionsInspected"] = json!(false);
+        metrics["vaultAuthFailuresReported"] = json!(0);
+        answer
+    }
+
+    let ok = health(Registry::new(vec![])).await;
+    assert_eq!(ok.report().status, HealthStatus::Ok);
+    assert!(ok.causes().is_none());
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("insula.jsonc");
+    std::fs::write(&path, "{").unwrap();
+    let armed = serde_json::from_value(json!({"codex": {"auto_use_resets": 3600}})).unwrap();
+    let live = LiveQuotaConfig::new(armed).with_user_file(user_file_check(path));
+    let mut registry = Registry::new(vec![]).with_live_config_for_test(live);
+    registry.install_locked_vault_for_test();
+    let locked = health(registry).await;
+    assert_eq!(locked.report().status, HealthStatus::Degraded);
+    let codes: Vec<_> = locked
+        .causes()
+        .unwrap()
+        .iter()
+        .map(|cause| cause.code.as_str())
+        .collect();
+    assert_eq!(codes, ["vault_locked", "resets_held_back"]);
+
+    vec![
+        (
+            "health-vault-locked.json".into(),
+            serde_json::to_vec(&locked).unwrap(),
+        ),
+        ("health-ok.json".into(), serde_json::to_vec(&ok).unwrap()),
+    ]
 }
 
 fn assert_reset_cause(frame: &Frame, outer: &str, code: &str, started: &str) {

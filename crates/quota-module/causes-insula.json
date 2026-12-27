@@ -32,6 +32,11 @@
       ]
     },
     {
+      "code": "failed_inside",
+      "group": "defect",
+      "about": "A part of Usage Limits failed inside, so its figures can't be trusted. The CortexKit service restarts it by itself."
+    },
+    {
       "code": "internal_fault",
       "group": "defect",
       "about": "Usage Limits failed inside while it read this account. It tries again by itself."
@@ -170,6 +175,11 @@
           "of": "provider"
         }
       ]
+    },
+    {
+      "code": "old_settings_file",
+      "group": "settings",
+      "about": "A settings file from an old version is still there. It isn't read any more, and the person can delete it."
     },
     {
       "code": "payment_method_missing",

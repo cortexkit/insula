@@ -43,15 +43,22 @@ impl Homes {
     }
 
     fn doctor(&self, args: &[&str]) -> Vec<u8> {
-        let output = Command::new(&self.program)
+        self.doctor_with_reader(args, None)
+    }
+
+    fn doctor_with_reader(&self, args: &[&str], reads: Option<&str>) -> Vec<u8> {
+        let mut command = Command::new(&self.program);
+        command
             .arg("doctor")
             .args(args)
             .env_clear()
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_CONFIG_HOME", &self.config)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(Stdio::null());
+        if let Some(reads) = reads {
+            command.env("CORTEXKIT_DOCTOR_READS", reads);
+        }
+        let output = command.output().unwrap();
         assert!(output.status.success(), "doctor {args:?}: {output:?}");
         assert!(output.stderr.is_empty(), "doctor {args:?}: {output:?}");
         output.stdout
@@ -59,6 +66,45 @@ impl Homes {
 
     fn check(&self) -> CheckOutput {
         CheckOutput::decode(&self.doctor(&["check", "--json"])).unwrap()
+    }
+}
+
+#[test]
+fn settings_findings_only_carry_causes_for_callers_that_read_them() {
+    let homes = Homes::new();
+    let args = ["check", "--json"];
+    fs::write(homes.config_path("ck-quota.jsonc"), "{}").unwrap();
+
+    for (contents, settings_id) in [
+        ("{", "settings.unreadable"),
+        (r#"{"codex":{"saved_resets":"wrong"}}"#, "settings.refused"),
+    ] {
+        fs::write(homes.config_path("insula.jsonc"), contents).unwrap();
+        let legacy = homes.doctor(&args);
+        assert_eq!(
+            homes.doctor_with_reader(&args, Some("finding-extras/v1,causes/v10")),
+            legacy
+        );
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        let mut with_causes: serde_json::Value =
+            serde_json::from_slice(&homes.doctor_with_reader(&args, Some("causes/v1"))).unwrap();
+        let findings = with_causes["findings"].as_array_mut().unwrap();
+        assert_eq!(findings.len(), 2);
+        for finding in findings {
+            let (code, group) = match finding["id"].as_str().unwrap() {
+                id if id == settings_id => ("resets_held_back", "settings"),
+                "settings.legacy_file" => ("old_settings_file", "settings"),
+                id => panic!("unexpected finding {id}"),
+            };
+            assert_eq!(
+                finding.as_object_mut().unwrap().remove("causes"),
+                Some(serde_json::json!([{"code": code, "group": group}]))
+            );
+        }
+        assert_eq!(
+            with_causes, legacy,
+            "negotiation must change only the causes members"
+        );
     }
 }
 
@@ -278,6 +324,7 @@ fn built_binary_passes_doctor_conformance() {
         [
             "check.full",
             "check.read_only",
+            "check.unasked_members",
             "cli.help",
             "manifest.digest",
             "manifest.valid",
@@ -291,7 +338,7 @@ fn built_binary_passes_doctor_conformance() {
             "fix.full_recheck",
             "fix.module_running",
             "fix.no_change_on_refusal",
-            "fix.no_terminal",
+            "fix.no_presence_prompt",
             "fix.stale_digest"
         ]
     );
