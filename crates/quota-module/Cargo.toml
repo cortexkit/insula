@@ -32,7 +32,7 @@ test = true
 quota-core = { path = "../quota-core" }
 chrono = { workspace = true }
 subc-protocol = { workspace = true }
-subc-config = "0.1.13"
+subc-config = "0.2.19"
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
 tempfile = "3.27"
@@ -45,13 +45,13 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 base64 = "0.22"
-cortexkit-bus-naming = "=0.2.1"
-cortexkit-bus-nats = "=0.3.0"
-cortexkit-bus-trait = "=0.3.0"
-cortexkit-doctor = "=0.4.2"
+cortexkit-bus-naming = "=0.5.37"
+cortexkit-bus-nats = "=0.5.11"
+cortexkit-bus-trait = "=0.3.2"
+cortexkit-doctor = "=0.7.7"
 # Only the watch decoders (`WatchNotice`, `WatchTracker`) are used; insula's
 # own vault client owns the connection, so the client's transport stays off.
-cortexkit-claustrum-client = { version = "=0.23.0", default-features = false }
+cortexkit-claustrum-client = { version = "=0.26.0", default-features = false }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "nkeys", "nuid", "ring", "server_2_10"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -76,13 +76,13 @@ quota-core = { path = "../quota-core", features = ["test-hooks"] }
 # in-process, so it also runs where no `shasum` command exists (Windows).
 sha2 = { workspace = true }
 nkeys = "=0.4.5"
-cortexkit-bus-testkit = "=0.11.0"
-cortexkit-doctor-conformance = "=0.4.2"
+cortexkit-bus-testkit = "=0.16.7"
+cortexkit-doctor-conformance = "=0.7.7"
 cortexkit-paths = "=0.1.2"
 # For the diagnostic examples only: the module itself makes no HTTP calls.
 reqwest = { workspace = true }
 # The fleet's shared test helper: copies a built binary to a content-addressed
 # `ckdev-*` file on the internal disk, which the integration tests then spawn
 # (tests/common/mod.rs).
-cortexkit-test-support = "=0.1.18"
+cortexkit-test-support = "=0.1.20"
 subc-daemon = { workspace = true }
