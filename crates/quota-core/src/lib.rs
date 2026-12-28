@@ -126,7 +126,7 @@ pub mod zenmux;
 /// outlives its reason.
 pub const LOG_TAG: &str = "[insula]";
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -294,6 +294,55 @@ fn name_entry_lane(
         }
         row.same_key.filter(|key| is_same_key(key))
     });
+}
+
+/// Publish the lines of several unnamed keys of one provider as one row that
+/// asks to keep one of them.
+///
+/// Public desktop apps up to 0.2.2 add such lines up, and two keys can read one
+/// balance. The default registry folds them until an app that keeps them apart
+/// is public. If none of the lines has figures, there is nothing to add up, and
+/// the first one says what is wrong with it.
+fn fold_key_lines(entries: &mut Vec<ProviderUsage>, complete_providers: &mut Vec<String>) {
+    let unnamed_key = |entry: &ProviderUsage| {
+        entry.account.is_none()
+            && entry.credential_ref.is_some()
+            && vault_handles::vault_id_identity(&entry.provider, entry.credential_ref.as_deref())
+                != vault_handles::LaneIdentity::SignIn
+    };
+    let mut lines: BTreeMap<String, Vec<ProviderUsage>> = BTreeMap::new();
+    for entry in entries.iter().filter(|entry| unnamed_key(entry)) {
+        lines
+            .entry(entry.provider.clone())
+            .or_default()
+            .push(entry.clone());
+    }
+    lines.retain(|_, lines| lines.len() > 1);
+    entries.retain(|entry| !(unnamed_key(entry) && lines.contains_key(&entry.provider)));
+    complete_providers.retain(|provider| !lines.contains_key(provider));
+    for (provider, mut lines) in lines {
+        lines.sort_by(|a, b| a.credential_ref.cmp(&b.credential_ref));
+        if lines.iter().all(|line| line.usage.is_none()) {
+            entries.push(lines.swap_remove(0));
+            continue;
+        }
+        let deposits = if lines.iter().all(|line| {
+            let id = line.credential_ref.as_deref().unwrap_or_default();
+            id.starts_with("cookie:")
+        }) {
+            "web sign-ins"
+        } else {
+            "keys"
+        };
+        let error = provider::FetchError::CredentialUnusable(format!(
+            "Keep one of the {} {deposits}: `ck auth list`, `ck auth logout --id <id>`",
+            lines.len()
+        ));
+        let mut row = ProviderUsage::degraded_with_class(&provider, &error, error.error_class());
+        row.api_provider =
+            api_provider_for_slot(&SlotKey::new(&provider, CredentialHandle::implicit()));
+        entries.push(row);
+    }
 }
 
 /// Apps join two computers' rows by this id, so a value of another shape is
@@ -592,6 +641,8 @@ impl UsageSnapshot {
 /// Provider registry with a cache-only read path and one background refresher.
 pub struct Registry {
     providers: Vec<RegisteredProvider>,
+    /// See [`fold_key_lines`].
+    folds_key_lines: bool,
     store: Mutex<SlotStore>,
     call_metrics: Mutex<call_observations::CallObservationMetrics>,
     requests: Requests,
@@ -686,6 +737,7 @@ impl Registry {
             .collect();
         Self {
             providers,
+            folds_key_lines: false,
             store: Mutex::new(SlotStore::new(scheduler_now())),
             call_metrics: Mutex::new(Default::default()),
             requests: Requests::default(),
@@ -986,6 +1038,7 @@ impl Registry {
         registry.credential_source = credential_source;
         registry.vault_handle_loader = Some(vault_handle_loader);
         registry.live_config = Some(config);
+        registry.folds_key_lines = true;
         registry
     }
 
@@ -1976,6 +2029,9 @@ impl Registry {
             if enumeration_succeeded && !skipped_a_slot {
                 complete_providers.push(name.to_string());
             }
+        }
+        if self.folds_key_lines {
+            fold_key_lines(&mut out, &mut complete_providers);
         }
         // Applied once, to the assembled array, rather than at each of the
         // twenty-odd sites that compute a percent: a single missed guard there

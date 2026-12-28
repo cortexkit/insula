@@ -382,6 +382,80 @@ async fn a_key_stored_anew_under_its_id_loses_the_old_readings_at_a_lower_versio
     }
 }
 
+/// The program that is published today: see `fold_key_lines`.
+#[tokio::test]
+async fn the_default_registry_folds_unnamed_keys_into_one_row() {
+    let defaults = Registry::with_defaults(crate::config::QuotaConfig::default(), None);
+    assert!(defaults.folds_key_lines);
+
+    let (mut registry, loader, fixture) = fixture("deepseek");
+    registry.folds_key_lines = true;
+    loader.install_snapshot(listing(&[(FIRST, 1)]), Instant::now());
+    tick(&registry).await;
+    let one = registry.usage_snapshot(None).await;
+    assert_eq!(usage_by_key(&one), [(FIRST, Some(10.0))]);
+    assert_eq!(complete_set(&one), ["deepseek"]);
+
+    loader.install_snapshot(listing(&[(FIRST, 1), (SECOND, 1)]), Instant::now());
+    tick(&registry).await;
+    let two = registry.usage_snapshot(None).await;
+    assert!(complete_set(&two).is_empty());
+    assert_eq!(two.entries.len(), 1);
+    let row = &two.entries[0];
+    assert_eq!((&row.account, &row.credential_ref), (&None, &None));
+    assert_eq!((&row.label, &row.same_key), (&None, &None));
+    assert!(row.usage.is_none() && row.causes.is_none());
+    assert_eq!(row.error_class.as_deref(), Some("credential_unusable"));
+    assert_eq!(row.api_provider.as_deref(), Some("deepseek"));
+    assert_eq!(
+        row.error.as_deref(),
+        Some(
+            "credential unusable: Keep one of the 2 keys: \
+             `ck auth list`, `ck auth logout --id <id>`"
+        )
+    );
+
+    assert!(row.error.as_ref().unwrap().chars().count() <= 100);
+
+    // Without any figures the first key says what is wrong with it.
+    fixture
+        .failures
+        .lock()
+        .unwrap()
+        .extend([FIRST.to_owned(), SECOND.to_owned()]);
+    loader.install_snapshot(listing(&[(FIRST, 2), (SECOND, 2)]), Instant::now());
+    tick(&registry).await;
+    let failed = registry.usage_snapshot(None).await;
+    assert_eq!(usage_by_key(&failed), [(FIRST, None)]);
+    assert_eq!(
+        failed.entries[0].error_class.as_deref(),
+        Some("credential_rejected")
+    );
+    assert!(complete_set(&failed).is_empty());
+}
+
+/// Rows that name their account aren't unnamed keys, and neither are sign-ins.
+#[test]
+fn only_unnamed_keys_are_folded() {
+    let row = |provider: &str, id: &str, account: Option<&str>| {
+        let mut row = ProviderUsage::degraded(provider, "synthetic");
+        row.credential_ref = Some(id.into());
+        row.account = account.map(str::to_owned);
+        row
+    };
+    let rows = vec![
+        row("claude", "oauth:anthropic", None),
+        row("claude", "oauth:anthropic:second", None),
+        row("openrouter", "apikey:openrouter", Some("first")),
+        row("openrouter", "apikey:openrouter:second", Some("second")),
+        row("deepseek", FIRST, None),
+    ];
+    let (mut folded, mut complete) = (rows.clone(), vec!["openrouter".to_owned()]);
+    crate::fold_key_lines(&mut folded, &mut complete);
+    assert_eq!(folded, rows);
+    assert_eq!(complete, ["openrouter"]);
+}
+
 /// The vault raises a sign-in's version with each token renewal, without a new
 /// listing. A stored key's version only rises when the key is another one.
 #[tokio::test]

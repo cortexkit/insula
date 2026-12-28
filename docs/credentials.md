@@ -106,7 +106,9 @@ shows the ids in your vault.
 
 Most API keys and web sessions don't say whose they are. Each deposit is read
 independently, and the suffix is a display label, not a verified owner. Keep
-the readings separate: two keys may belong to one account. Vault deposits take
+the readings separate: two keys may belong to one account. For now, insula shows
+one row that asks you to keep one of them, until every published app shows
+separate lines. Vault deposits take
 precedence over ordinary local fallback; a key deliberately configured with an
 address of its own still goes first. See the
 [consumer contract](consumer-contract.md#81-fields-on-the-account-not-the-window).
