@@ -57,9 +57,9 @@ fn hidden(mut shape: Value) -> Value {
 }
 
 /// `saved_resets` of one provider. It has no default: while it's absent, the
-/// provider's older settings keep their effect. The page doesn't show those, so
-/// the text names them for a person who once set one.
-fn saved_resets(provider: &str, older: &str) -> Value {
+/// provider's older settings keep their effect. The module's docs page says so.
+/// Texts on the settings page never name a file or a key in it.
+fn saved_resets(provider: &str) -> Value {
     let choices: Vec<_> = SavedResetUse::ALL
         .iter()
         .map(|choice| json!({"const": choice.as_str(), "title": choice.title()}))
@@ -68,7 +68,7 @@ fn saved_resets(provider: &str, older: &str) -> Value {
         json!({"type": "string", "oneOf": choices}),
         "Use saved resets",
         &format!(
-            "When Usage Limits uses one of {provider}'s saved resets by itself. While nothing is chosen, it does so only if an older number is above 0: {older} in the settings file, insula.jsonc. Once something is chosen here, that number has no effect."
+            "When Usage Limits may use one of your saved {provider} resets by itself."
         ),
     )
 }
@@ -102,24 +102,24 @@ pub(super) fn schema_document() -> Value {
         "Usage Limits",
         "Settings for provider usage and limits",
         json!({
-            "codex": object("Codex", "Codex saved reset policy", json!({
-                "saved_resets": saved_resets("ChatGPT", "codex.auto_use_resets"),
+            "codex": object("ChatGPT", "Saved resets of your ChatGPT accounts", json!({
+                "saved_resets": saved_resets("ChatGPT"),
                 "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
                     "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit.")),
                 "redeem_on_account_wall_min_reset_secs": hidden(leaf(seconds(), "Use a reset on a limited account",
                     "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled.")),
             })),
-            "claude": object("Claude", "Claude saved reset policy", json!({
-                "saved_resets": saved_resets("Claude", "claude.auto_use_resets"),
+            "claude": object("Claude", "Saved resets of your Claude accounts", json!({
+                "saved_resets": saved_resets("Claude"),
                 "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
                     "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets.")),
             })),
             "saved_resets": times,
-            "muse": object("Meta Muse", "Meta team selection", json!({
-                "team_id": leaf(string(), "Team ID", "Select a team only when more than one Meta team matches."),
+            "muse": object("Meta Muse", "The Meta team whose usage is shown", json!({
+                "team_id": leaf(string(), "Team ID", "Only needed if more than one of your Meta teams fits your Muse plan."),
             })),
-            "litellm": object("LiteLLM", "LiteLLM proxy selection", json!({
-                "base_url": leaf(string(), "Proxy URL", "Base URL of the LiteLLM proxy for this host."),
+            "litellm": object("LiteLLM", "Usage of your own LiteLLM proxy", json!({
+                "base_url": leaf(string(), "Proxy URL", "The web address of your LiteLLM proxy. Without it, LiteLLM usage isn't shown."),
             })),
         }),
     );

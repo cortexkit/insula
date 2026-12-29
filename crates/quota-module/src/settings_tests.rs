@@ -294,8 +294,7 @@ async fn declaration_has_a_closed_annotated_schema_and_module_user_file() {
     }
 }
 
-/// The page offers one choice per provider. The older numbers aren't on it, and the
-/// choice's text says where a person who once set one finds it.
+/// The page offers one choice per provider. The older numbers aren't on it.
 #[test]
 fn the_page_shows_one_saved_reset_choice_per_provider_and_no_number() {
     let document = crate::managed_settings::schema_document();
@@ -309,13 +308,32 @@ fn the_page_shows_one_saved_reset_choice_per_provider_and_no_number() {
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(shown, ["saved_resets"], "{provider}");
-        let text = settings["saved_resets"]["description"].as_str().unwrap();
-        for named in [format!("{provider}.auto_use_resets"), "insula.jsonc".into()] {
-            assert!(text.contains(&named), "{text}");
-        }
     }
     let compiled = Schema::new(document).expect("daemon settings schema must compile");
     assert_eq!(compiled.defaults()["codex"]["auto_use_resets"], 0);
+}
+
+/// An app shows these texts to a person who never opens the settings file.
+#[test]
+fn no_text_on_the_page_names_a_file_or_a_key() {
+    fn check(node: &Value, seen: &mut usize) {
+        if node["x-ck-hidden"] == true {
+            return;
+        }
+        for field in ["title", "description"] {
+            let text = node[field].as_str().unwrap();
+            for word in ["file", ".json", "_", "insula", "schema"] {
+                assert!(!text.contains(word), "{word:?} in {text:?}");
+            }
+            *seen += 1;
+        }
+        for child in node["properties"].as_object().into_iter().flatten() {
+            check(child.1, seen);
+        }
+    }
+    let mut seen = 0;
+    check(&crate::managed_settings::schema_document(), &mut seen);
+    assert_eq!(seen, 18, "the page, four sections and four settings");
 }
 
 /// The docs site looks up each setting by its heading in the module's page.
