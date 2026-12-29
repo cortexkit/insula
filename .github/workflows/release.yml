@@ -142,6 +142,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rust-toolchain.toml pins the version that builds, and the step above adds
+      # the target's library only to the newest one.
+      - name: Install the target's library
+        run: rustup target add ${{ matrix.target }}
+
       # The real-daemon tests stay ignored here: they need a ck-subc build, and
       # the CI gate runs them against one.
       - name: Test natively
