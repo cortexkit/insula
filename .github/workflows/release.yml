@@ -105,14 +105,18 @@ jobs:
       # macOS one have different causes, and cancelling the matrix on the first
       # hides whichever would have finished second.
       fail-fast: false
-      # The five targets `ck setup` supports, matching core's release lane. Every
-      # target builds and runs the test suite on its own architecture: a binary
-      # that only cross-compiled has never been seen to run where it ships.
+      # Every target runs the test suite on its own architecture: a binary that
+      # only cross-compiled has never been seen to run where it ships.
       matrix:
         include:
           - asset: ck-insula-darwin-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
+          # Built and packed on Apple silicon, where the notices step runs too;
+          # the `intel` job tests it and starts the finished app on an Intel Mac.
+          - asset: ck-insula-darwin-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
           - asset: ck-insula-linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -141,6 +145,7 @@ jobs:
       # The real-daemon tests stay ignored here: they need a ck-subc build, and
       # the CI gate runs them against one.
       - name: Test natively
+        if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --locked --workspace --all-targets --target ${{ matrix.target }}
 
       - name: Install Zig and cargo-zigbuild
@@ -243,6 +248,20 @@ jobs:
           [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
           "$bin" --causes | cmp - crates/quota-module/causes-insula.json
 
+      # The runner has Homebrew, so starting the program here doesn't show that
+      # it needs a library that a person's Mac lacks.
+      - name: Verify macOS libraries
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          libraries=$(otool -L "target/${{ matrix.target }}/release/ck-insula" | tail -n +2)
+          echo "$libraries"
+          [ -n "$libraries" ]
+          if grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries"; then
+            echo "::error::the program needs a library that macOS doesn't have"
+            exit 1
+          fi
+
       # The Mac program ships inside an app, so that macOS names it "Usage Limits" and
       # not "ck-insula" wherever it asks a person something. Absent secrets fail the
       # next step instead of skipping it: an app without Apple's ticket hangs for
@@ -291,7 +310,7 @@ jobs:
       - name: Sign, notarize and package the macOS app
         if: runner.os == 'macOS'
         id: app
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: insula
           program: target/${{ matrix.target }}/release/ck-insula
@@ -368,10 +387,35 @@ jobs:
             ${{ matrix.asset }}.zip
             ${{ matrix.asset }}.zip.sha256
 
+  intel:
+    name: Test on an Intel Mac
+    needs: [verify, build]
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ck-insula-darwin-x64
+      - name: Start the finished app's program
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c ck-insula-darwin-x64.zip.sha256
+          ditto -x -k ck-insula-darwin-x64.zip app
+          bin=$(find app -type f -name ck-insula)
+          [ "$(lipo -archs "$bin")" = x86_64 ]
+          [ "$("$bin" --version)" = "ck-insula $RELEASE_VERSION" ]
+          "$bin" --causes | cmp - crates/quota-module/causes-insula.json
+      - name: Test natively
+        run: cargo test --locked --workspace --all-targets
+
   publish:
     name: Publish release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [gate, verify, build]
+    needs: [gate, verify, build, intel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
