@@ -67,9 +67,7 @@ fn saved_resets(provider: &str) -> Value {
     leaf(
         json!({"type": "string", "oneOf": choices}),
         "Use saved resets",
-        &format!(
-            "When Usage Limits may use one of your saved {provider} resets by itself."
-        ),
+        &format!("When Usage Limits may use one of your saved {provider} resets by itself."),
     )
 }
 
