@@ -146,8 +146,7 @@ fn health_reports_all_applicable_causes_without_changing_legacy_fields() {
         Err("the settings file isn't valid JSONC".into())
     }));
     let config_metrics = json!({
-        "codexAutoUseResetsSecs": 0, "codexRedeemOnAccountWallMinResetSecs": 0,
-        "codexResetsArmed": false, "claudeAutoUseResetsSecs": 0, "claudeResetsArmed": false,
+        "codexSavedResets": "by_hand", "claudeSavedResets": "by_hand",
         "source": "file", "loadedAt": null, "lastError": "the settings file isn't valid JSONC"
     });
     check(

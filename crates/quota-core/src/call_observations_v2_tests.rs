@@ -359,13 +359,6 @@ async fn codex_cadence_exception_tracks_live_config() {
         .len()
     };
     assert_eq!(due(), 0);
-    let armed = crate::config::QuotaConfig {
-        codex: crate::config::CodexConfig {
-            auto_use_resets: 1,
-            ..crate::config::CodexConfig::default()
-        },
-        ..Default::default()
-    };
     let temp = crate::tests::ResetTempDir::with_prefix("usage-observe", "live-config");
     let path = temp.path().join("quota.json");
     std::fs::write(&path, "{}").unwrap();
@@ -375,12 +368,7 @@ async fn codex_cadence_exception_tracks_live_config() {
         config.clone(),
     );
     reloader.check();
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({"codex":{"auto_use_resets":armed.codex.auto_use_resets}}))
-            .unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&path, r#"{"codex":{"saved_resets":"when_work_stops"}}"#).unwrap();
     reloader.check();
     assert_eq!(
         due(),

@@ -167,6 +167,8 @@ pub(crate) struct Bounds {
     /// Accounts with an older request that never got its answer. It has to be
     /// finished before another one starts.
     pub(crate) unfinished: HashSet<String>,
+    /// Codex accounts with a pending request that did not name the credit.
+    pub(crate) needs_manual: HashSet<String>,
 }
 
 impl Bounds {
@@ -180,8 +182,7 @@ impl Bounds {
         if let Some(until) = until.filter(|until| *until > now) {
             return Some(Refusal::after(Reason::RecentlyUsed, until - now));
         }
-        self.unfinished
-            .contains(key)
+        (self.unfinished.contains(key) || self.needs_manual.contains(key))
             .then(|| Refusal::new(Reason::InDoubt))
     }
 }
@@ -284,7 +285,17 @@ pub(crate) fn decide_for_work(
             };
             Some((comes_back(windows)?, lane.key?, choice))
         })
-        .min_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)))
+        .min_by(|left, right| {
+            // A held account still counts for headroom, but another limited
+            // account can receive the reset instead.
+            terms
+                .bounds
+                .needs_manual
+                .contains(left.1)
+                .cmp(&terms.bounds.needs_manual.contains(right.1))
+                .then_with(|| right.0.cmp(&left.0))
+                .then_with(|| left.1.cmp(right.1))
+        })
         .ok_or(Refusal::new(Reason::NoFittingReset))?;
     match terms.bounds.refusal(key, now) {
         Some(refusal) => Err(refusal),

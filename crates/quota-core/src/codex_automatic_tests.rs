@@ -8,10 +8,10 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::codex_resets::{RedemptionJournal, ResetTransport};
-use crate::config::QuotaConfig;
+use crate::codex_resets::{RedemptionJournal, ResetCredit, ResetTransport};
+use crate::config::{LiveQuotaConfig, QuotaConfig};
 use crate::credential_source::{VaultCredential, VaultGetError};
-use crate::saved_resets::{Answer, Question, Reason, Why};
+use crate::saved_resets::{Answer, Question, Reason};
 use crate::Registry;
 
 const ID: &str = "chatgpt:openai:synthetic";
@@ -78,11 +78,9 @@ impl ResetTransport for Transport {
 struct Fixture {
     registry: Arc<Registry>,
     transport: Arc<Transport>,
-    config: LiveQuotaConfig,
     journal: RedemptionJournal,
     server: tokio::task::JoinHandle<()>,
-    base: String,
-    temp: crate::tests::ResetTempDir,
+    _temp: crate::tests::ResetTempDir,
 }
 
 impl Drop for Fixture {
@@ -139,7 +137,6 @@ impl Fixture {
         let config = LiveQuotaConfig::new(settings(codex));
         let journal = RedemptionJournal::new(temp.path().join("redemptions.json"));
         let provider = CodexProvider::new_for_test(
-            config.clone(),
             Some(Arc::new(Vault)),
             transport.clone(),
             Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
@@ -153,11 +150,9 @@ impl Fixture {
         Self {
             registry: Arc::new(registry),
             transport,
-            config,
             journal,
             server,
-            base,
-            temp,
+            _temp: temp,
         }
     }
 
@@ -271,134 +266,37 @@ fn stated_times_are_moved_to_this_computers_clock() {
     assert_eq!(ahead.resets()[0].ends_at, Some(ends_at - hour));
 }
 
-/// With `saved_resets`, whatever its value, the published percent is OpenAI's
-/// own. The older setting shows 0 with the raw percent beside it, as before.
 #[tokio::test]
-async fn the_zero_percent_relaxation_belongs_to_the_older_setting() {
-    let below = || usage(40.0, Some(false));
-    for choice in ["by_hand", "before_expiry", "when_work_stops"] {
-        // The older setting is still written, and ignored.
-        let both = json!({"saved_resets": choice, "auto_use_resets": 86_400});
-        let fixture = Fixture::new(both, below()).await;
-        assert_eq!(fixture.week().await, (40.0, None), "{choice}");
-    }
-    let fixture = Fixture::new(json!({"auto_use_resets": 86_400}), below()).await;
-    assert_eq!(fixture.week().await, (0.0, Some(40.0)));
-}
-
-/// It ends with the setting, not only with the next poll: when the new setting
-/// takes over, and when the older one is zero, gone or refused.
-#[tokio::test]
-async fn the_zero_percent_relaxation_ends_when_the_older_setting_does() {
-    let older = json!({"auto_use_resets": 86_400});
-    let fixture = Fixture::new(older.clone(), usage(40.0, Some(false))).await;
-    for (change, ended) in [
-        ("replaced", Ok(settings(when_work_stops()))),
-        ("zero", Ok(settings(json!({"auto_use_resets": 0})))),
-        ("gone", Ok(settings(json!({})))),
-        ("refused", Err("not usable".to_string())),
+async fn codex_publishes_only_openais_percent_for_every_reset_choice() {
+    for settings in [
+        json!({}),
+        json!({"auto_use_resets": 86_400}),
+        json!({"saved_resets": "by_hand", "auto_use_resets": 86_400}),
+        json!({"saved_resets": "before_expiry"}),
+        when_work_stops(),
     ] {
-        fixture.config.apply_managed(Ok(settings(older.clone())));
-        assert_eq!(fixture.week().await, (0.0, Some(40.0)), "before {change}");
-        fixture.config.apply_managed(ended);
-        assert_eq!(fixture.week().await, (40.0, None), "{change}");
+        let fixture = Fixture::new(settings.clone(), usage(40.0, Some(false))).await;
+        assert_eq!(fixture.week().await, (40.0, None), "{settings}");
+        let rows = fixture.registry.get_usage(None).await;
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains("rawUsedPercent"));
     }
 }
 
-/// A use by the older setting still works as it did, and gets its notice.
 #[tokio::test]
-async fn a_use_by_the_older_setting_is_announced() {
-    let fixture = Fixture::new(json!({}), usage(100.0, Some(true))).await;
-    let mut uses = fixture.registry.automatic_saved_reset_uses();
-    fixture
-        .config
-        .apply_managed(Ok(settings(json!({"auto_use_resets": 3600}))));
-    {
-        let mut store = fixture.registry.store.lock().unwrap();
-        store.mark_account_due("codex", ACCOUNT, crate::scheduler_now());
-    }
-    fixture
-        .registry
-        .refresh_tick(&CancellationToken::new())
-        .await;
-    let sent = fixture.sent();
-    assert_eq!(sent.len(), 1);
-    fixture
-        .registry
-        .refresh_tick(&CancellationToken::new())
-        .await;
-    let used = uses.try_recv().unwrap();
-    assert_eq!(used.credential_ref.as_deref(), Some(ID));
-    assert_eq!(used.request_id, sent[0].0);
-    assert_eq!(used.why, Why::WorkWouldStop);
-    assert_eq!(used.remaining, Some(1));
-    assert!(uses.try_recv().is_err());
-    let records = serde_json::to_value(fixture.journal.records().unwrap()).unwrap();
-    assert!(
-        records[0].get("automatic").is_none(),
-        "its records stay as they were"
-    );
-}
-
-/// The poll that uses a reset publishes the figures it read before the use. The
-/// next turn reads the account again, once, and that poll sends no second use,
-/// although the account still looks full. The same goes for a use without a clear
-/// answer.
-#[tokio::test]
-async fn after_a_use_by_the_older_setting_the_account_is_read_again_at_once() {
-    for reply in [(200, r#"{"code":"reset"}"#), (503, "lost")] {
-        let fixture = Fixture::new(json!({}), usage(100.0, Some(true))).await;
-        *fixture.transport.reply.lock().unwrap() = (reply.0, reply.1.into());
-        fixture
-            .config
-            .apply_managed(Ok(settings(json!({"auto_use_resets": 3600}))));
-        {
-            let mut store = fixture.registry.store.lock().unwrap();
-            store.mark_account_due("codex", ACCOUNT, crate::scheduler_now());
-        }
-        for expected in [2, 3, 3] {
-            fixture
-                .registry
-                .refresh_tick(&CancellationToken::new())
-                .await;
-            let polls = {
-                let store = fixture.registry.store.lock().unwrap();
-                store.fetch_attempts_by_provider()["codex"]
-            };
-            assert_eq!(polls, expected, "{reply:?}");
-            assert_eq!(fixture.sent().len(), 1, "{reply:?}");
-        }
-    }
-}
-
-/// The usage reply came, and then the computer slept before the use was sent. The
-/// reply no longer says what holds.
-#[tokio::test]
-async fn the_older_setting_uses_nothing_on_a_poll_that_slept() {
-    for (slept, uses) in [(8, 0), (-1, 0), (0, 1)] {
-        let fixture = Fixture::new(json!({}), usage(100.0, Some(true))).await;
-        let older = settings(json!({"auto_use_resets": 3600}));
-        fixture.config.apply_managed(Ok(older));
-        let loader = VaultHandleLoader::default();
-        loader.install_rows_for_test(&[(ID, "oauth")]);
-        let provider = CodexProvider::new_for_test(
-            fixture.config.clone(),
-            Some(Arc::new(Vault)),
-            fixture.transport.clone(),
-            Arc::new(ResetCoordinator::new(fixture.journal.clone()).unwrap()),
-            loader,
-            fixture.temp.path().join("codex-home"),
-        )
-        .with_vault_base_for_test(fixture.base.clone());
-        let handle = provider.handles().unwrap().remove(0);
-        let credential = Vault.get_scoped(ID, 0).await.unwrap();
-        let context = ServedCodexContext::vault(handle, credential).unwrap();
-        let mut started = Moment::now();
-        started.wall -= chrono::Duration::hours(slept);
-        let attempt = provider
-            .fetch_context(context, provider.vault_base(), started)
-            .await;
-        assert!(attempt.usage.is_ok(), "the reading itself is published");
-        assert_eq!(fixture.sent().len(), uses, "slept {slept} h");
-    }
+async fn a_legacy_nameless_request_holds_even_a_limited_codex_account() {
+    let fixture = Fixture::new(when_work_stops(), usage(100.0, Some(true))).await;
+    std::fs::write(
+        fixture.journal.path(),
+        json!([{
+            "account_id": ACCOUNT, "redeem_request_id": "legacy-auto-0001",
+            "created_at": (Utc::now() - chrono::Duration::days(30)).to_rfc3339(),
+            "status": "pending", "outcome": null
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(reason(&fixture.ask().await), Reason::InDoubt);
+    assert!(fixture.sent().is_empty());
 }

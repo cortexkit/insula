@@ -16,10 +16,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::codex_resets::{
-    ConsumeOutcome, SavedResetError, CREDIT_SAFETY_MARGIN_SECS, USED_FLOOR_PERCENT,
-};
-use crate::model::{saved_reset_kind, RateWindow, Usage};
+use crate::codex_resets::{ConsumeOutcome, SavedResetError};
+use crate::model::saved_reset_kind;
 use crate::provider::FetchError;
 
 /// The window keys Claude Code keeps from a grant's `clears` and `blocking`
@@ -184,7 +182,10 @@ impl HeldResets {
                         // Claude refuses any grant but the one it names next,
                         // and an id that's too long.
                         usable: grant.available(now)
-                            && !refused_as_not_next(self, grant)
+                            && self
+                                .next_grant_id
+                                .as_deref()
+                                .is_none_or(|next| next == grant.id)
                             && valid_request_id(&request_id),
                         left: grant.resets_left,
                         first_request_id: Some(request_id),
@@ -328,64 +329,6 @@ pub(crate) fn choose_grant<'a>(
     candidates.first().copied()
 }
 
-/// The grant `claude.auto_use_resets` picked from one poll, and why it is not
-/// sent, if it is not. It has no `Debug`: `grant_id` must not be printed.
-pub(crate) struct AutoUse {
-    pub(crate) grant_id: String,
-    pub(crate) kind: &'static str,
-    pub(crate) ends_at: DateTime<Utc>,
-    /// The id of the first request for this use, the same after a restart. The
-    /// journal decides which number is sent; see [`request_id_after`].
-    pub(crate) request_id: String,
-    pub(crate) withheld: Option<&'static str>,
-}
-
-/// The end of a grant that ends within `limit_secs`, but not so soon that the
-/// request could arrive too late.
-fn expiring_end(grant: &HeldGrant, limit_secs: u64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let limit = chrono::Duration::seconds(i64::try_from(limit_secs).ok()?);
-    grant.ends_at.filter(|end| {
-        let left = *end - now;
-        left <= limit && left > chrono::Duration::seconds(CREDIT_SAFETY_MARGIN_SECS)
-    })
-}
-
-/// Whether a window that a reset of `kind` restores is used at all.
-fn restores_a_used_window(kind: &str, usage: &Usage) -> bool {
-    let used = |window: &RateWindow| window.used_percent >= USED_FLOOR_PERCENT;
-    let five_hour = usage.primary.as_ref().is_some_and(used);
-    let weekly = usage.secondary.as_ref().is_some_and(used);
-    match kind {
-        saved_reset_kind::SESSION => five_hour,
-        saved_reset_kind::WEEKLY => weekly,
-        saved_reset_kind::FULL => five_hour || weekly,
-        saved_reset_kind::MODEL_WEEKLY => usage
-            .extra_rate_windows
-            .iter()
-            .flatten()
-            .filter_map(|extra| extra.window.as_ref())
-            .any(used),
-        _ => false,
-    }
-}
-
-/// Why a grant inside the time limit does not qualify, or `None` if it does.
-fn disqualified(grant: &HeldGrant, usage: &Usage, now: DateTime<Utc>) -> Option<&'static str> {
-    if !grant.available(now) {
-        Some("not_usable_now")
-    } else if !restores_a_used_window(grant.kind, usage) {
-        Some("window_not_used")
-    } else {
-        None
-    }
-}
-
-fn refused_as_not_next(held: &HeldResets, grant: &HeldGrant) -> bool {
-    held.next_grant_id
-        .as_ref()
-        .is_some_and(|next| *next != grant.id)
-}
-
 /// The id of the first request for one automatic use of `grant`.
 ///
 /// Kind, end and resets left can be equal for two grants of one promotion, in
@@ -425,110 +368,6 @@ pub(crate) fn request_number(first_id: &str, id: &str) -> Option<u32> {
 pub(crate) fn request_id_after(first_id: &str, number: u32) -> Option<String> {
     let id = format!("{first_id}-{}", number.checked_add(1)?);
     valid_request_id(&id).then_some(id)
-}
-
-/// The grant to use automatically, of those of `account_id` that end within
-/// `limit_secs`: the qualifying one that Claude names next, else the
-/// qualifying one that ends first. If none qualifies, one of them with its
-/// reason. `None` when no grant with resets left ends so soon.
-///
-/// Unlike [`choose_grant`] this never moves on to a next grant that does not
-/// qualify: that one may end much later, and nobody asked to spend it.
-pub(crate) fn auto_use(
-    account_id: &str,
-    held: &HeldResets,
-    usage: &Usage,
-    limit_secs: u64,
-    now: DateTime<Utc>,
-) -> Option<AutoUse> {
-    let (withheld, ends_at, grant) = held
-        .grants
-        .iter()
-        .filter(|grant| grant.resets_left > 0)
-        .filter_map(|grant| {
-            let end = expiring_end(grant, limit_secs, now)?;
-            Some((disqualified(grant, usage, now), end, grant))
-        })
-        .min_by_key(|(withheld, end, grant)| {
-            (
-                withheld.is_some(),
-                refused_as_not_next(held, grant),
-                *end,
-                &grant.id,
-            )
-        })?;
-    let request_id = auto_request_id(account_id, grant, Some(ends_at));
-    // Only an absurd count of resets makes an id that Claude would refuse.
-    if !valid_request_id(&request_id) {
-        return None;
-    }
-    Some(AutoUse {
-        grant_id: grant.id.clone(),
-        kind: grant.kind,
-        ends_at,
-        request_id,
-        withheld: withheld.or(refused_as_not_next(held, grant).then_some("not_next_grant")),
-    })
-}
-
-/// Whether the grant named `grant_id` ends within `limit_secs` and qualifies.
-pub(crate) fn qualifies(
-    held: &HeldResets,
-    grant_id: &str,
-    usage: &Usage,
-    limit_secs: u64,
-    now: DateTime<Utc>,
-) -> bool {
-    held.grants.iter().any(|grant| {
-        grant.id == grant_id
-            && expiring_end(grant, limit_secs, now).is_some()
-            && disqualified(grant, usage, now).is_none()
-    })
-}
-
-/// Whether the automatic rule may repeat an unfinished request that names
-/// `grant_id`.
-///
-/// The first send may never have arrived, so a repeat can use the grant. That
-/// is allowed when the grant qualifies itself, and harmless when it is used up,
-/// ended or no longer listed: Claude then only states the first answer. A grant
-/// that is listed but could not be read is none of these. The repeat is
-/// also allowed when Claude names another grant next. An undecided request
-/// blocks that grant too, and the worst answer is a refusal.
-pub(crate) fn may_repeat(
-    held: &HeldResets,
-    grant_id: &str,
-    usage: &Usage,
-    limit_secs: u64,
-    now: DateTime<Utc>,
-) -> bool {
-    if held.unread.ids.iter().any(|id| id == grant_id) {
-        return false;
-    }
-    let listed = held.grants.iter().find(|grant| grant.id == grant_id);
-    if listed.is_none() && held.unread.unnamed {
-        return false;
-    }
-    let nothing_left = listed
-        .is_none_or(|grant| grant.resets_left == 0 || grant.ends_at.is_some_and(|end| end <= now));
-    nothing_left || qualifies(held, grant_id, usage, limit_secs, now)
-}
-
-/// The log line for a saved reset that is not used automatically, in the form
-/// of the Codex lines. The reason codes are listed in the consumer contract.
-pub(crate) fn withheld_line(account_id: &str, reason: &str, what: &str) -> String {
-    format!("claude reset withheld for account_id={account_id} reason={reason}: {what} is not used")
-}
-
-/// The answer to a use that failed, as one log word. Claude's own text is left
-/// out: it can quote the account's label or email.
-pub(crate) fn failure_word(error: &SavedResetError) -> &'static str {
-    match error {
-        SavedResetError::ProviderCooldown(_) => "cooldown",
-        SavedResetError::ProviderDeclined { .. } => "declined",
-        SavedResetError::ProviderRefused(_) | SavedResetError::UndecidedRefusal(_) => "refused",
-        _ => "unavailable",
-    }
 }
 
 /// The JSON body of a redemption request.
@@ -627,7 +466,3 @@ pub mod mock;
 #[cfg(test)]
 #[path = "claude_resets/tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "claude_resets/auto_use_tests.rs"]
-mod auto_use_tests;

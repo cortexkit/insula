@@ -365,12 +365,8 @@ fn consider(before: Option<&RateWindow>, after: Option<&RateWindow>, largest: &m
         return;
     }
 
-    // The RAW figures where present. Banked-reset relaxation publishes a zeroed
-    // `used_percent` while the account is armed, so comparing the effective
-    // number would report a drop the moment relaxation engages and another when
-    // it disarms -- neither of which is quota returning.
-    let before_percent = before.raw_used_percent.unwrap_or(before.used_percent);
-    let after_percent = after.raw_used_percent.unwrap_or(after.used_percent);
+    let before_percent = before.used_percent;
+    let after_percent = after.used_percent;
     if !crate::model::is_reading(before_percent) || !crate::model::is_reading(after_percent) {
         return;
     }
@@ -784,33 +780,6 @@ mod tests {
             ),
             DropObservation::NoDrop,
             "half a point is upstream arithmetic, not capacity returning"
-        );
-    }
-
-    /// Banked-reset relaxation must not read as quota returning.
-    ///
-    /// While armed, the effective percent is published as zero and the truth
-    /// moves to `raw_used_percent`. Comparing the effective number would report a
-    /// drop the moment relaxation engages and another when it disarms, neither of
-    /// which is a change in the account.
-    #[test]
-    fn relaxation_engaging_is_not_a_drop() {
-        let now = Instant::now();
-        let mut relaxed = window(0.0);
-        relaxed.raw_used_percent = Some(92.0);
-        let prev = slot_at(now, usage(Some(window(92.0))), BASE);
-
-        assert_eq!(
-            detect(
-                &prev,
-                &usage(Some(relaxed)),
-                Some(chrono::Utc::now()),
-                false,
-                now,
-                BASE
-            ),
-            DropObservation::NoDrop,
-            "the account did not change; only which number is effective did"
         );
     }
 

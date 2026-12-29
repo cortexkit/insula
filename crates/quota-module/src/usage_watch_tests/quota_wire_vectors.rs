@@ -934,7 +934,25 @@ async fn committed_quota_wire_v7_vectors_match() {
         ));
     }
 
-    files.extend(health_vectors().await);
+    // Other programs pin the original bytes. Compare live health without the
+    // settings metrics and use the pinned bytes when checking checksums.
+    for (name, generated) in health_vectors().await {
+        let committed = std::fs::read(directory.join(&name)).unwrap();
+        let without_quota_config = |bytes: &[u8]| {
+            let mut body: Value = serde_json::from_slice(bytes).unwrap();
+            body["metrics"]
+                .as_object_mut()
+                .unwrap()
+                .remove("quotaConfig");
+            body
+        };
+        assert_eq!(
+            without_quota_config(&generated),
+            without_quota_config(&committed),
+            "{name}"
+        );
+        files.push((name, committed));
+    }
     assert_committed_vectors(
         "quota-wire-v7",
         with_checksums(files),

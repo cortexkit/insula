@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::claude_resets::mock::{self, MockAnthropic, MockSource};
 use crate::codex_resets::RedemptionJournal;
+use crate::config::{LiveQuotaConfig, QuotaConfig};
 use crate::saved_resets::{Answer, AutomaticUse, Question, Reason, Why};
 use crate::Registry;
 
@@ -51,16 +52,13 @@ impl Fixture {
             &server.base,
             temp.path().join("redemptions.json"),
             None,
-        )
-        .with_config(config.clone());
+        );
         provider
             .handle_loader
             .install_rows_for_test(&[(mock::CREDENTIAL_ID, "oauth")]);
-        let started = provider.clone();
         let registry = Registry::new(vec![Box::new(provider)]).with_live_config_for_test(config);
         let uses = registry.automatic_saved_reset_uses();
         registry.refresh_tick(&CancellationToken::new()).await;
-        started.settle_auto_uses().await;
         registry.refresh_tick(&CancellationToken::new()).await;
         Self {
             server,
@@ -207,11 +205,11 @@ async fn an_unknown_organization_sends_nothing() {
     assert!(fixture.journal.records().unwrap().is_empty());
 }
 
-/// A use by the older setting still works as it did, and gets its notice.
 #[tokio::test]
-async fn a_use_by_the_older_setting_is_announced() {
+async fn a_use_from_a_migrated_setting_uses_the_shared_rule_and_is_announced() {
     let usage = at_weekly_limit(vec![weekly("grant-w", 1)], None);
     let mut fixture = Fixture::new(json!({"auto_use_resets": 86_400}), usage).await;
+    fixture.registry.apply_saved_reset_rule("claude").await;
     let sent = fixture.sent();
     assert_eq!(sent.len(), 1);
     let used = fixture.uses.try_recv().unwrap();
@@ -219,8 +217,5 @@ async fn a_use_by_the_older_setting_is_announced() {
     assert_eq!(used.request_id, sent[0].1);
     assert_eq!((used.why, used.remaining), (Why::BeforeExpiry, Some(0)));
     let records = serde_json::to_value(fixture.journal.records().unwrap()).unwrap();
-    assert!(
-        records[0].get("automatic").is_none(),
-        "its records stay as they were"
-    );
+    assert_eq!(records[0]["automatic"], "before_expiry");
 }

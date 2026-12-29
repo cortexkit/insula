@@ -24,7 +24,7 @@ use subc_protocol::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{control_flags, parse_quota_config, send, ModuleError, DEFAULT_MODULE_ID};
+use crate::{control_flags, send, ModuleError, DEFAULT_MODULE_ID};
 
 const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
 /// The pause before a call without an answer is made again. It doubles with each
@@ -56,8 +56,6 @@ fn hidden(mut shape: Value) -> Value {
     shape
 }
 
-/// `saved_resets` of one provider. It has no default: while it's absent, the
-/// provider's older settings keep their effect. The module's docs page says so.
 /// Texts on the settings page never name a file or a key in it.
 fn saved_resets(provider: &str) -> Value {
     let choices: Vec<_> = SavedResetUse::ALL
@@ -65,14 +63,16 @@ fn saved_resets(provider: &str) -> Value {
         .map(|choice| json!({"const": choice.as_str(), "title": choice.title()}))
         .collect();
     leaf(
-        json!({"type": "string", "oneOf": choices}),
+        json!({"type": "string", "oneOf": choices, "default": "by_hand"}),
         "Use saved resets",
         &format!("When Usage Limits may use one of your saved {provider} resets by itself."),
     )
 }
 
 pub(super) fn schema_document() -> Value {
-    let seconds = || json!({"type":"integer", "minimum":0, "default":0});
+    // Core before 0.25.64 refuses the entire file if it contains an undeclared
+    // setting. Keep the old names so the person's other settings still apply.
+    let seconds = || json!({"type":"integer", "minimum":0});
     let string = || json!({"type":"string"});
     // Without a declared default: the code has them, and a review of any other
     // change then doesn't list three settings that nobody wrote.
@@ -103,14 +103,14 @@ pub(super) fn schema_document() -> Value {
             "codex": object("ChatGPT", "Saved resets of your ChatGPT accounts", json!({
                 "saved_resets": saved_resets("ChatGPT"),
                 "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
-                    "Seconds before a saved reset expires when it may be spent. Zero disables automatic spending of saved reset credit.")),
+                    "No longer used. Choose when to use saved resets instead.")),
                 "redeem_on_account_wall_min_reset_secs": hidden(leaf(seconds(), "Use a reset on a limited account",
-                    "Minimum seconds until the account resets naturally when another account still has capacity. Zero disables this exception; automatic reset use must be enabled.")),
+                    "No longer used.")),
             })),
             "claude": object("Claude", "Saved resets of your Claude accounts", json!({
                 "saved_resets": saved_resets("Claude"),
                 "auto_use_resets": hidden(leaf(seconds(), "Automatically use saved resets",
-                    "Seconds before a saved reset ends when it may be used, if the limit it restores has been used. Zero disables automatic use of saved resets.")),
+                    "No longer used. Choose when to use saved resets instead.")),
             })),
             "saved_resets": times,
             "muse": object("Meta Muse", "The Meta team whose usage is shown", json!({
@@ -211,11 +211,25 @@ impl From<Refusal> for Invalid {
     }
 }
 
-fn parse_effective(document: &Value) -> Result<QuotaConfig, Invalid> {
+fn parse_effective(
+    document: &Value,
+    is_default: impl Fn(&str) -> bool,
+) -> Result<QuotaConfig, Invalid> {
     // Schema validation runs first: the legacy parser intentionally tolerates
     // several bad field shapes in files read without the gate.
-    parse_quota_config(&document.to_string())
-        .map_err(|_| Invalid::document("settings could not be decoded"))
+    let mut document = document.clone();
+    for (provider, path) in [
+        ("codex", "/codex/saved_resets"),
+        ("claude", "/claude/saved_resets"),
+    ] {
+        // A missing source isn't proof that the daemon supplied the value.
+        if is_default(path) {
+            if let Some(fields) = document.get_mut(provider).and_then(Value::as_object_mut) {
+                fields.remove("saved_resets");
+            }
+        }
+    }
+    serde_json::from_value(document).map_err(|_| Invalid::document("settings could not be decoded"))
 }
 
 fn parse_view(module: &str, view: &ConfigView) -> Result<QuotaConfig, Invalid> {
@@ -236,7 +250,9 @@ fn parse_view(module: &str, view: &ConfigView) -> Result<QuotaConfig, Invalid> {
         &view.effective,
         &ValidationContext::new(module, None),
     )?;
-    parse_effective(&view.effective)
+    parse_effective(&view.effective, |path| {
+        view.sources.get(path) == Some(&Layer::Default)
+    })
 }
 
 fn review(module: &str, request: &ConfigReviewRequest) -> ConfigReviewReply {
@@ -277,10 +293,20 @@ fn review_fields(module: &str, request: &ConfigReviewRequest) -> Result<Vec<Fiel
         layers.push(LayerValue::new(Layer::User, document));
     }
     let tuple = schema().review_tuple(&layers, &ValidationContext::new(module, None))?;
-    parse_effective(&tuple.effective)?;
+    let proposed = parse_effective(&tuple.effective, |path| {
+        tuple.sources.get(path) == Some(&Layer::Default)
+    })?;
 
     let base = request.base.as_ref();
     let old = base.map_or(&Value::Null, |base| &base.effective);
+    let current = base
+        .map(|base| {
+            parse_effective(&base.effective, |path| {
+                base.sources.get(path) == Some(&Layer::Default)
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
     let mut paths = BTreeSet::new();
     for document in [old, &tuple.effective] {
         leaf_paths(document, "", &mut paths);
@@ -288,8 +314,18 @@ fn review_fields(module: &str, request: &ConfigReviewRequest) -> Result<Vec<Fiel
     Ok(paths
         .into_iter()
         .filter_map(|path| {
-            let old_value = old.pointer(&path);
-            let new_value = tuple.effective.pointer(&path);
+            let (old_choice, new_choice);
+            let (old_value, new_value) = if let Some(provider) = match path.as_str() {
+                "/codex/saved_resets" => Some("codex"),
+                "/claude/saved_resets" => Some("claude"),
+                _ => None,
+            } {
+                old_choice = json!(current.saved_reset_use(provider).as_str());
+                new_choice = json!(proposed.saved_reset_use(provider).as_str());
+                (Some(&old_choice), Some(&new_choice))
+            } else {
+                (old.pointer(&path), tuple.effective.pointer(&path))
+            };
             let old_source = base
                 .and_then(|base| base.sources.get(&path))
                 .copied()

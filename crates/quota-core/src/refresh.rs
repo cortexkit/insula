@@ -253,8 +253,6 @@ pub struct ProviderSlot {
     /// The credential changed but no successful usage belongs to the new label.
     /// Readers suppress the slot until a success closes the transition.
     pub label_in_flux: bool,
-    /// Whether fresh reads may zero the raw percentages stored in `entry`.
-    pub relax_eligible: bool,
     pub last_success_at: Option<Instant>,
     /// The same success, read from the WALL clock.
     ///
@@ -384,7 +382,6 @@ impl ProviderSlot {
             observation: None,
             last_accelerated_listed_version: None,
             label_in_flux: false,
-            relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
             value_expires_at: None,
@@ -419,10 +416,7 @@ impl ProviderSlot {
     ///
     /// Both callers today want the polling question and are right to use this:
     /// ranking which slot to serve, and counting fresh-versus-stale providers on
-    /// the health surface. The banked-reset relaxation gate also uses it, which
-    /// is safe while codex polls its own credits, and would need re-examining if
-    /// that ever changed -- zeroing a percent against an hour-old reading is
-    /// exactly the shape this doc exists to prevent.
+    /// the health surface.
     ///
     /// VALUE AGE IS `last_success_wall`, the field published as `fetchedAt`. Two
     /// defects came from asking this one instead: a dedup that published four
@@ -877,7 +871,6 @@ fn next_slot_after_attempt_inner(
             observation: prev.observation.clone(),
             last_accelerated_listed_version: prev.last_accelerated_listed_version,
             label_in_flux: true,
-            relax_eligible: false,
             last_success_at: None,
             last_success_wall: None,
             value_expires_at: None,
@@ -983,7 +976,6 @@ fn next_slot_after_attempt_inner(
                 entry,
                 // Either one can take it back: the reply because the account is
                 // full, the poll because its saved reset is gone.
-                relax_eligible: prev.relax_eligible && attempt.relax_eligible,
                 observation,
                 last_success_at: Some(completed),
                 last_attempt_at: Some(attempt_start),
@@ -1088,7 +1080,6 @@ fn next_slot_after_attempt_inner(
             observation,
             last_accelerated_listed_version: prev.last_accelerated_listed_version,
             label_in_flux: false,
-            relax_eligible: attempt.relax_eligible,
             // Scheduling records this fetch's completion even when the value
             // came from an upstream-owned cache observed at an earlier wall time.
             last_success_at: Some(completed),
@@ -1240,7 +1231,6 @@ fn next_slot_after_attempt_inner(
                 reported_failure: None,
                 observation,
                 label_in_flux,
-                relax_eligible: false,
                 last_success_at: if account_changed {
                     None
                 } else {
@@ -1703,8 +1693,7 @@ mod tests {
             let mut attempt = FetchAttempt::success(observed, "vault", usage)
                 .with_value_observed_at(at)
                 .with_saved_resets(Some(resets))
-                .with_account_info(Some(info))
-                .with_relax_eligible(count == 2);
+                .with_account_info(Some(info));
             let pool = serde_json::json!([{"id": count.to_string(), "label": "Credits",
                 "funding": "purchased", "basis": "reported"}]);
             attempt.pools = serde_json::from_value(pool).unwrap();
@@ -1727,8 +1716,6 @@ mod tests {
         let next = next_slot_after_attempt(&held, "codex", poll, start, end);
         assert_eq!(next.status, SlotStatus::Fresh);
         assert_eq!(next.last_success_wall, Some(replied_at));
-        assert!(held.relax_eligible);
-        assert!(!next.relax_eligible, "the poll found no reset to count on");
         assert_eq!(next.poll_window_used_percent, [Some(45.0); 2]);
         assert_eq!(next.window_replied_at, [Some(replied_at), None]);
         let entry = next.entry.unwrap();
@@ -1859,7 +1846,6 @@ mod tests {
             account_info: None,
             saved_resets: None,
             pools: None,
-            relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             vault_failure: None,
             credential_kind: None,
@@ -2057,13 +2043,8 @@ mod tests {
     /// The oldest it can be while everything is working is therefore
     /// `BASE_INTERVAL + FETCH_DEADLINE`, and the horizon has to exceed that.
     ///
-    /// Otherwise a provider ages out of `fresh` between its own successful
-    /// fetches -- current data, nothing failing, reported stale anyway -- and
-    /// the consequences run in opposite directions. Health would report the
-    /// whole registry as `stale`, understating what is being served; the
-    /// banked-reset relaxation, gated on the same freshness, would stop applying
-    /// for most of each cycle and publish the raw percent where consumers pace
-    /// on the effective one.
+    /// Otherwise health would call a healthy provider stale between its own
+    /// successful fetches.
     ///
     /// This bounds the healthy case only. A unit whose fetches keep *failing*
     /// serves its last window indefinitely by design, which is why staleness has

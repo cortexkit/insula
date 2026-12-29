@@ -251,10 +251,7 @@ async fn declaration_has_a_closed_annotated_schema_and_module_user_file() {
     );
     let compiled = Schema::new(document.clone()).expect("daemon settings schema must compile");
     let defaults = compiled.defaults();
-    assert_eq!(
-        defaults["codex"],
-        json!({"auto_use_resets": 0, "redeem_on_account_wall_min_reset_secs": 0})
-    );
+    assert_eq!(defaults["codex"], json!({"saved_resets": "by_hand"}));
     assert!(defaults.pointer("/muse/team_id").is_none());
     assert!(defaults.pointer("/litellm/base_url").is_none());
     for path in [
@@ -286,6 +283,7 @@ async fn declaration_has_a_closed_annotated_schema_and_module_user_file() {
         if path.contains("/codex/") {
             assert_eq!(leaf["type"], "integer");
             assert_eq!(leaf["minimum"], 0);
+            assert!(leaf.get("default").is_none());
         } else {
             assert_eq!(leaf["type"], "string");
             assert_eq!(leaf["x-ck-required"], false);
@@ -310,7 +308,187 @@ fn the_page_shows_one_saved_reset_choice_per_provider_and_no_number() {
         assert_eq!(shown, ["saved_resets"], "{provider}");
     }
     let compiled = Schema::new(document).expect("daemon settings schema must compile");
-    assert_eq!(compiled.defaults()["codex"]["auto_use_resets"], 0);
+    assert_eq!(
+        compiled.defaults()["codex"],
+        json!({"saved_resets":"by_hand"})
+    );
+    assert_eq!(
+        compiled.defaults()["claude"],
+        json!({"saved_resets":"by_hand"})
+    );
+}
+
+#[test]
+fn the_schema_accepts_all_three_old_numbers_without_defaulting_them() {
+    let document = json!({
+        "codex": {"auto_use_resets": 3600, "redeem_on_account_wall_min_reset_secs": 172800},
+        "claude": {"auto_use_resets": 7200}
+    });
+    assert_eq!(
+        crate::managed_settings::refused_setting(document.clone()),
+        None
+    );
+    let home = ConfigHome::new();
+    fs::write(&home.file, document.to_string()).unwrap();
+    assert!(crate::doctor::settings_problem(&home.file).is_none());
+}
+
+#[test]
+fn the_file_uses_a_written_choice_then_the_old_number_then_by_hand() {
+    let home = ConfigHome::new();
+    for (codex, claude, expected) in [
+        (
+            json!({"redeem_on_account_wall_min_reset_secs": 9000}),
+            json!({}),
+            ["by_hand", "by_hand"],
+        ),
+        (
+            json!({"auto_use_resets": 0}),
+            json!({"auto_use_resets": 0}),
+            ["by_hand", "by_hand"],
+        ),
+        (
+            json!({"auto_use_resets": 1}),
+            json!({"auto_use_resets": 1}),
+            ["when_work_stops", "before_expiry"],
+        ),
+        (
+            json!({"saved_resets": "by_hand", "auto_use_resets": 1}),
+            json!({"saved_resets": "by_hand", "auto_use_resets": 1}),
+            ["by_hand", "by_hand"],
+        ),
+        (
+            json!({"saved_resets": "before_expiry", "auto_use_resets": 1}),
+            json!({"saved_resets": "when_work_stops", "auto_use_resets": 1}),
+            ["before_expiry", "when_work_stops"],
+        ),
+        (
+            json!({"saved_resets": "someday", "auto_use_resets": 1}),
+            json!({"saved_resets": "someday", "auto_use_resets": 1}),
+            ["by_hand", "by_hand"],
+        ),
+    ] {
+        fs::write(
+            &home.file,
+            json!({"codex":codex,"claude":claude}).to_string(),
+        )
+        .unwrap();
+        let (live, _) = load_quota_config_file(&home.file);
+        assert_eq!(
+            ["codex", "claude"].map(|provider| live.saved_reset_use(provider).as_str()),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn daemon_views_use_the_source_to_distinguish_a_choice_from_the_default() {
+    let home = ConfigHome::new();
+    let mut wire = Wire::start(true, &home.file).await;
+    let first = wire.begin_get().await;
+    for (index, (status, source, choice, number, expected)) in [
+        (
+            ConfigStatus::Active,
+            Some(Layer::Default),
+            "by_hand",
+            0,
+            ["by_hand", "by_hand"],
+        ),
+        (
+            ConfigStatus::Active,
+            Some(Layer::Default),
+            "by_hand",
+            1,
+            ["when_work_stops", "before_expiry"],
+        ),
+        (
+            ConfigStatus::Pending,
+            Some(Layer::Default),
+            "by_hand",
+            1,
+            ["when_work_stops", "before_expiry"],
+        ),
+        (
+            ConfigStatus::Unstamped,
+            Some(Layer::Default),
+            "by_hand",
+            1,
+            ["when_work_stops", "before_expiry"],
+        ),
+        (
+            ConfigStatus::Active,
+            Some(Layer::User),
+            "by_hand",
+            1,
+            ["by_hand", "by_hand"],
+        ),
+        (
+            ConfigStatus::Active,
+            None,
+            "by_hand",
+            1,
+            ["by_hand", "by_hand"],
+        ),
+        (
+            ConfigStatus::Pending,
+            Some(Layer::User),
+            "before_expiry",
+            1,
+            ["before_expiry", "before_expiry"],
+        ),
+        (
+            ConfigStatus::Pending,
+            Some(Layer::User),
+            "someday",
+            1,
+            ["by_hand", "by_hand"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = index as u64 + 1;
+        let get = if index == 0 {
+            first
+        } else {
+            wire.get_after_hint(generation).await
+        };
+        let pending = status == ConfigStatus::Pending;
+        let mut delivered = view(
+            generation,
+            pending.then_some(generation),
+            json!({
+                "codex":{"saved_resets":choice,"auto_use_resets":number,"redeem_on_account_wall_min_reset_secs":9000},
+                "claude":{"saved_resets":choice,"auto_use_resets":number}
+            }),
+        );
+        delivered.status = status;
+        if let Some(source) = source {
+            delivered
+                .sources
+                .insert("/codex/saved_resets".into(), source);
+            delivered
+                .sources
+                .insert("/claude/saved_resets".into(), source);
+        }
+        let reply = if pending {
+            ConfigGetReply::new(None, Some(delivered))
+        } else {
+            ConfigGetReply::new(Some(delivered), None)
+        };
+        wire.send(FrameType::Response, get, &reply).await;
+        if pending {
+            let result = if choice == "someday" {
+                ConfigApplyResult::Nack
+            } else {
+                ConfigApplyResult::Ack
+            };
+            assert_eq!(wire.outcome().await.result, result);
+        }
+        let health = wire.health().await;
+        assert_eq!(health["codexSavedResets"], expected[0], "view {index}");
+        assert_eq!(health["claudeSavedResets"], expected[1], "view {index}");
+    }
 }
 
 /// An app shows these texts to a person who never opens the settings file.
@@ -375,16 +553,20 @@ fn the_docs_page_has_a_heading_for_each_setting_and_no_other() {
 #[tokio::test]
 async fn delivery_prefers_pending_acks_its_attempt_and_refetches_on_change() {
     let home = ConfigHome::new();
-    fs::write(&home.file, br#"{"codex":{"auto_use_resets":900}}"#).unwrap();
+    fs::write(&home.file, br#"{"codex":{"saved_resets":"before_expiry"}}"#).unwrap();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
     assert_eq!(
-        wire.health().await["codexResetsArmed"],
-        false,
+        wire.health().await["codexSavedResets"],
+        "by_hand",
         "the local file must not arm a managed module"
     );
-    let active = view(4, None, json!({"codex":{"auto_use_resets":0}}));
-    let pending = view(5, Some(11), json!({"codex":{"auto_use_resets":600}}));
+    let active = view(4, None, json!({"codex":{"saved_resets":"by_hand"}}));
+    let pending = view(
+        5,
+        Some(11),
+        json!({"codex":{"saved_resets":"when_work_stops"}}),
+    );
     let delivery = ConfigGetReply::new(Some(active), Some(pending));
     wire.send(FrameType::Response, get, &delivery).await;
     let first = wire.outcome().await;
@@ -394,8 +576,7 @@ async fn delivery_prefers_pending_acks_its_attempt_and_refetches_on_change() {
     );
     assert!(first.reasons.is_empty());
     let health = wire.health().await;
-    assert_eq!(health["codexAutoUseResetsSecs"], 600);
-    assert_eq!(health["codexResetsArmed"], true);
+    assert_eq!(health["codexSavedResets"], "when_work_stops");
     assert!(health["loadedAt"].is_string());
 
     let get = wire.get_after_hint(5).await;
@@ -412,7 +593,7 @@ async fn delivery_prefers_pending_acks_its_attempt_and_refetches_on_change() {
     );
 
     let get = wire.get_after_hint(6).await;
-    let active = view(6, None, json!({"codex":{"auto_use_resets":1200}}));
+    let active = view(6, None, json!({"codex":{"saved_resets":"before_expiry"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -420,7 +601,7 @@ async fn delivery_prefers_pending_acks_its_attempt_and_refetches_on_change() {
     )
     .await;
     // The health reply must be next: an active view without an attempt has no ACK.
-    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 1200);
+    assert_eq!(wire.health().await["codexSavedResets"], "before_expiry");
 }
 
 #[tokio::test]
@@ -428,7 +609,11 @@ async fn delivery_nacks_bad_values_and_disarms_until_a_good_view() {
     let home = ConfigHome::new();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
-    let good = view(20, None, json!({"codex":{"auto_use_resets":600}}));
+    let good = view(
+        20,
+        None,
+        json!({"codex":{"saved_resets":"when_work_stops"}}),
+    );
     wire.send(
         FrameType::Response,
         get,
@@ -436,13 +621,13 @@ async fn delivery_nacks_bad_values_and_disarms_until_a_good_view() {
     )
     .await;
     let health = wire.health().await;
-    assert_eq!(health["codexResetsArmed"], true);
+    assert_eq!(health["codexSavedResets"], "when_work_stops");
 
     let get = wire.get_after_hint(21).await;
     let pending = view(
         21,
         Some(9),
-        json!({"codex":{"auto_use_resets":600,"redeem_on_account_wall_min_reset_secs":"do-not-echo"}}),
+        json!({"codex":{"saved_resets":"when_work_stops","redeem_on_account_wall_min_reset_secs":"do-not-echo"}}),
     );
     wire.send(
         FrameType::Response,
@@ -459,12 +644,12 @@ async fn delivery_nacks_bad_values_and_disarms_until_a_good_view() {
     assert!(nack.reasons[0].contains("/codex/redeem_on_account_wall_min_reset_secs"));
     assert!(!nack.reasons[0].contains("do-not-echo"));
     let disarmed = wire.health().await;
-    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["codexSavedResets"], "by_hand");
     assert_eq!(disarmed["loadedAt"], health["loadedAt"]);
     assert_eq!(disarmed["lastError"], nack.reasons[0]);
 
     let get = wire.get_after_hint(22).await;
-    let good = view(22, None, json!({"codex":{"auto_use_resets":700}}));
+    let good = view(22, None, json!({"codex":{"saved_resets":"before_expiry"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -472,24 +657,32 @@ async fn delivery_nacks_bad_values_and_disarms_until_a_good_view() {
     )
     .await;
     let recovered = wire.health().await;
-    assert_eq!(recovered["codexResetsArmed"], true);
+    assert_eq!(recovered["codexSavedResets"], "before_expiry");
     assert!(recovered["lastError"].is_null());
 }
 
 #[tokio::test]
 async fn get_refusal_never_falls_back_to_an_armed_file() {
     let home = ConfigHome::new();
-    fs::write(&home.file, br#"{"codex":{"auto_use_resets":3600}}"#).unwrap();
+    fs::write(
+        &home.file,
+        br#"{"codex":{"saved_resets":"when_work_stops"}}"#,
+    )
+    .unwrap();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
-    let good = view(20, None, json!({"codex":{"auto_use_resets":600}}));
+    let good = view(
+        20,
+        None,
+        json!({"codex":{"saved_resets":"when_work_stops"}}),
+    );
     wire.send(
         FrameType::Response,
         get,
         &ConfigGetReply::new(Some(good), None),
     )
     .await;
-    assert_eq!(wire.health().await["codexResetsArmed"], true);
+    assert_eq!(wire.health().await["codexSavedResets"], "when_work_stops");
 
     let get = wire.get_after_hint(21).await;
     wire.send(
@@ -502,7 +695,7 @@ async fn get_refusal_never_falls_back_to_an_armed_file() {
     )
     .await;
     let health = wire.health().await;
-    assert_eq!(health["codexResetsArmed"], false);
+    assert_eq!(health["codexSavedResets"], "by_hand");
     assert!(health["lastError"].as_str().unwrap().contains("gated"));
     assert!(!health["lastError"]
         .as_str()
@@ -514,23 +707,31 @@ async fn get_refusal_never_falls_back_to_an_armed_file() {
 #[tokio::test]
 async fn a_hand_edit_that_breaks_the_file_switches_automatic_resets_off() {
     let home = ConfigHome::new();
-    fs::write(&home.file, br#"{"codex":{"auto_use_resets":600}}"#).unwrap();
+    fs::write(
+        &home.file,
+        br#"{"codex":{"saved_resets":"when_work_stops"}}"#,
+    )
+    .unwrap();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
-    let approved = view(20, None, json!({"codex":{"auto_use_resets":600}}));
+    let approved = view(
+        20,
+        None,
+        json!({"codex":{"saved_resets":"when_work_stops"}}),
+    );
     wire.send(
         FrameType::Response,
         get,
         &ConfigGetReply::new(Some(approved), None),
     )
     .await;
-    assert_eq!(wire.health().await["codexResetsArmed"], true);
+    assert_eq!(wire.health().await["codexSavedResets"], "when_work_stops");
 
-    fs::write(&home.file, br#"{"codex":{"auto_use_resets":0"#).unwrap();
+    fs::write(&home.file, br#"{"codex":{"saved_resets":"#).unwrap();
     let health = timeout(CONFIG_RELOAD_INTERVAL * 2, async {
         loop {
             let health = wire.health().await;
-            if health["codexResetsArmed"] == false {
+            if health["codexSavedResets"] == "by_hand" {
                 break health;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -546,11 +747,11 @@ async fn without_config_gate_loads_module_file_without_declaring() {
     let home = ConfigHome::new();
     fs::write(
         home._temp.path().join("cortexkit/quota-fixture.jsonc"),
-        br#"{"codex":{"auto_use_resets":300}}"#,
+        br#"{"codex":{"saved_resets":"before_expiry"}}"#,
     )
     .unwrap();
     let mut wire = Wire::start(false, &home.file).await;
-    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 300);
+    assert_eq!(wire.health().await["codexSavedResets"], "before_expiry");
 }
 
 #[test]
@@ -606,7 +807,7 @@ async fn migration_preserves_invalid_old_content_but_first_apply_refuses_it() {
     .await;
     assert_eq!(wire.outcome().await.result, ConfigApplyResult::Nack);
     let health = wire.health().await;
-    assert_eq!(health["codexResetsArmed"], false);
+    assert_eq!(health["codexSavedResets"], "by_hand");
     assert!(health["loadedAt"].is_null());
     assert!(health["lastError"]
         .as_str()
@@ -622,7 +823,7 @@ async fn the_claude_resets_leaf_is_declared_reviewed_and_applied_like_the_codex_
     let document = declaration.schema;
     assert_eq!(
         Schema::new(document.clone()).unwrap().defaults()["claude"],
-        json!({"auto_use_resets": 0})
+        json!({"saved_resets": "by_hand"})
     );
     assert_eq!(
         document["properties"]["claude"]["unevaluatedProperties"],
@@ -638,7 +839,7 @@ async fn the_claude_resets_leaf_is_declared_reviewed_and_applied_like_the_codex_
     wire.send(FrameType::Response, corr, &ConfigDeclareReply::new())
         .await;
     let get = wire.next_get().await;
-    let good = view(20, None, json!({"claude":{"auto_use_resets":600}}));
+    let good = view(20, None, json!({"claude":{"saved_resets":"before_expiry"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -646,8 +847,7 @@ async fn the_claude_resets_leaf_is_declared_reviewed_and_applied_like_the_codex_
     )
     .await;
     let health = wire.health().await;
-    assert_eq!(health["claudeAutoUseResetsSecs"], 600);
-    assert_eq!(health["claudeResetsArmed"], true);
+    assert_eq!(health["claudeSavedResets"], "before_expiry");
 
     // Anything but whole non-negative seconds is refused. The refusal names the
     // leaf without its value, and the rule is off until a good view.
@@ -674,18 +874,26 @@ async fn the_claude_resets_leaf_is_declared_reviewed_and_applied_like_the_codex_
             refused.reasons
         );
         assert!(!refused.reasons[0].contains("do-not-echo"));
-        assert_eq!(wire.health().await["claudeResetsArmed"], false, "{value}");
+        assert_eq!(
+            wire.health().await["claudeSavedResets"],
+            "by_hand",
+            "{value}"
+        );
 
         generation += 1;
         let get = wire.get_after_hint(generation).await;
-        let good = view(generation, None, json!({"claude":{"auto_use_resets":600}}));
+        let good = view(
+            generation,
+            None,
+            json!({"claude":{"saved_resets":"before_expiry"}}),
+        );
         wire.send(
             FrameType::Response,
             get,
             &ConfigGetReply::new(Some(good), None),
         )
         .await;
-        assert_eq!(wire.health().await["claudeResetsArmed"], true);
+        assert_eq!(wire.health().await["claudeSavedResets"], "before_expiry");
     }
 }
 
@@ -694,17 +902,22 @@ async fn review_lists_changed_leaves_or_one_pointer_refusal_without_applying() {
     let home = ConfigHome::new();
     let mut wire = Wire::start(true, &home.file).await;
     let _get = wire.begin_get().await;
-    let base = view(
+    let mut base = view(
         8,
         None,
         json!({
-            "codex":{"auto_use_resets":30,"redeem_on_account_wall_min_reset_secs":0},
-            "claude":{"auto_use_resets":0},
+            "codex":{"saved_resets":"by_hand","auto_use_resets":30},
+            "claude":{"saved_resets":"by_hand"},
         }),
     );
+    base.sources
+        .insert("/codex/saved_resets".into(), Layer::Default);
+    base.sources
+        .insert("/claude/saved_resets".into(), Layer::Default);
+    base.sources
+        .insert("/codex/auto_use_resets".into(), Layer::User);
     let candidate = br#"{
-        // The effective value is unchanged, but its source changes.
-        "codex":{"auto_use_resets":30},
+        "codex":{"saved_resets":"by_hand","auto_use_resets":30},
         "litellm":{"base_url":"https://quota.example"},
     }"#;
     let valid = wire.review(candidate, Some(base)).await;
@@ -719,14 +932,14 @@ async fn review_lists_changed_leaves_or_one_pointer_refusal_without_applying() {
             codex.new_source
         ),
         (
-            "/codex/auto_use_resets",
+            "/codex/saved_resets",
             ApplyKind::Live,
             Layer::Default,
             Layer::User
         )
     );
-    assert_eq!(codex.old, RecordedValue::new(json!(30)));
-    assert_eq!(codex.new, RecordedValue::new(json!(30)));
+    assert_eq!(codex.old, RecordedValue::new(json!("when_work_stops")));
+    assert_eq!(codex.new, RecordedValue::new(json!("by_hand")));
     let lite = &valid.fields[1];
     assert_eq!(
         (lite.path.as_str(), lite.apply),
@@ -745,7 +958,7 @@ async fn review_lists_changed_leaves_or_one_pointer_refusal_without_applying() {
     assert_eq!(invalid.refusals[0].code, "value_invalid");
     assert_eq!(invalid.refusals[0].paths, ["/codex/auto_use_resets"]);
     assert!(!invalid.refusals[0].reasons[0].contains("-15"));
-    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    assert_eq!(wire.health().await["codexSavedResets"], "by_hand");
 }
 
 #[tokio::test]
@@ -805,7 +1018,7 @@ async fn an_expired_get_disarms_and_reports_a_timeout() {
     let home = ConfigHome::new();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
-    let active = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    let active = view(1, None, json!({"codex":{"saved_resets":"when_work_stops"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -813,12 +1026,12 @@ async fn an_expired_get_disarms_and_reports_a_timeout() {
     )
     .await;
     let good = wire.health().await;
-    assert_eq!(good["codexResetsArmed"], true);
+    assert_eq!(good["codexSavedResets"], "when_work_stops");
 
     let _unanswered = wire.get_after_hint(2).await;
     tokio::time::advance(Duration::from_secs(31)).await;
     let timed_out = wire.health().await;
-    assert_eq!(timed_out["codexResetsArmed"], false);
+    assert_eq!(timed_out["codexSavedResets"], "by_hand");
     assert_eq!(timed_out["loadedAt"], good["loadedAt"]);
     assert_eq!(timed_out["lastError"], "config.get: request timed out");
 }
@@ -831,7 +1044,7 @@ async fn a_call_without_an_answer_is_made_again() {
     let mut wire = Wire::start(true, &home.file).await;
     let (_unanswered, first): (_, ConfigDeclareRequest) = wire.next_request().await;
     tokio::time::advance(Duration::from_secs(31)).await;
-    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    assert_eq!(wire.health().await["codexSavedResets"], "by_hand");
     tokio::time::advance(FIRST_WAIT).await;
     let (declare, again): (_, ConfigDeclareRequest) = wire.next_request().await;
     assert_eq!(again, first);
@@ -844,14 +1057,14 @@ async fn a_call_without_an_answer_is_made_again() {
     assert_eq!(timed_out["lastError"], "config.get: request timed out");
     // The pause has doubled, so nothing is asked before the health reply.
     tokio::time::advance(FIRST_WAIT).await;
-    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    assert_eq!(wire.health().await["codexSavedResets"], "by_hand");
     tokio::time::advance(FIRST_WAIT).await;
     let get = wire.next_get().await;
-    let active = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    let active = view(1, None, json!({"codex":{"saved_resets":"when_work_stops"}}));
     let reply = ConfigGetReply::new(Some(active), None);
     wire.send(FrameType::Response, get, &reply).await;
     let good = wire.health().await;
-    assert_eq!(good["codexResetsArmed"], true);
+    assert_eq!(good["codexSavedResets"], "when_work_stops");
     assert!(good["lastError"].is_null());
 }
 
@@ -861,8 +1074,12 @@ const FIRST_WAIT: Duration = Duration::from_millis(5_500);
 /// The daemon's answer while attempt 11 of generation 5 is pending.
 fn pending_delivery() -> ConfigGetReply {
     ConfigGetReply::new(
-        Some(view(4, None, json!({"codex":{"auto_use_resets":0}}))),
-        Some(view(5, Some(11), json!({"codex":{"auto_use_resets":600}}))),
+        Some(view(4, None, json!({"codex":{"saved_resets":"by_hand"}}))),
+        Some(view(
+            5,
+            Some(11),
+            json!({"codex":{"saved_resets":"when_work_stops"}}),
+        )),
     )
 }
 
@@ -890,7 +1107,7 @@ async fn a_refused_outcome_report_is_sent_once_more_and_then_disarms() {
     let get = wire.begin_get().await;
     let (report, first) = wire.report_after(get, &pending_delivery()).await;
     let applied = wire.health().await;
-    assert_eq!(applied["codexAutoUseResetsSecs"], 600);
+    assert_eq!(applied["codexSavedResets"], "when_work_stops");
 
     wire.refuse(report).await;
     let get = wire.next_get().await;
@@ -901,7 +1118,7 @@ async fn a_refused_outcome_report_is_sent_once_more_and_then_disarms() {
     wire.refuse(report).await;
     // The health reply must be next: no third report and no config.get.
     let disarmed = wire.health().await;
-    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["codexSavedResets"], "by_hand");
     assert_eq!(disarmed["lastError"], "config.applied: request refused");
 
     // The same attempt gets no new count, so one more failure is enough.
@@ -909,10 +1126,10 @@ async fn a_refused_outcome_report_is_sent_once_more_and_then_disarms() {
     let (report, third) = wire.report_after(get, &pending_delivery()).await;
     assert_eq!(third, first);
     let again = wire.health().await;
-    assert_eq!(again["codexAutoUseResetsSecs"], 600);
+    assert_eq!(again["codexSavedResets"], "when_work_stops");
     assert!(again["lastError"].is_null());
     wire.refuse(report).await;
-    assert_eq!(wire.health().await["codexResetsArmed"], false);
+    assert_eq!(wire.health().await["codexSavedResets"], "by_hand");
 }
 
 #[tokio::test(start_paused = true)]
@@ -924,13 +1141,13 @@ async fn a_timed_out_outcome_report_is_sent_once_more_and_then_disarms() {
 
     tokio::time::advance(Duration::from_secs(31)).await;
     let get = wire.next_get().await;
-    assert_eq!(wire.health().await["codexResetsArmed"], true);
+    assert_eq!(wire.health().await["codexSavedResets"], "when_work_stops");
     let (_unanswered, second) = wire.report_after(get, &pending_delivery()).await;
     assert_eq!(second, first);
 
     tokio::time::advance(Duration::from_secs(31)).await;
     let disarmed = wire.health().await;
-    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["codexSavedResets"], "by_hand");
     assert_eq!(disarmed["lastError"], "config.applied: request timed out");
 }
 
@@ -948,7 +1165,7 @@ async fn a_lost_report_and_then_an_accepted_one_keeps_the_new_settings() {
         .await;
     assert_eq!(wire.outcome().await, first);
     assert_eq!(wire.health().await, applied);
-    assert_eq!(applied["codexResetsArmed"], true);
+    assert_eq!(applied["codexSavedResets"], "when_work_stops");
     assert!(applied["lastError"].is_null());
 
     // The accepted report starts the count again: this failure is a first one.
@@ -968,15 +1185,19 @@ async fn another_view_after_a_failed_report_replaces_it_and_starts_the_count_aga
     wire.refuse(report).await;
 
     let get = wire.next_get().await;
-    let newer = view(6, Some(12), json!({"codex":{"auto_use_resets":900}}));
+    let newer = view(
+        6,
+        Some(12),
+        json!({"codex":{"saved_resets":"before_expiry"}}),
+    );
     let newer = ConfigGetReply::new(None, Some(newer));
     let (report, outcome) = wire.report_after(get, &newer).await;
     assert_eq!((outcome.generation, outcome.attempt), (6, 12));
     wire.refuse(report).await;
     let get = wire.next_get().await;
-    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 900);
+    assert_eq!(wire.health().await["codexSavedResets"], "before_expiry");
 
-    let active = view(7, None, json!({"codex":{"auto_use_resets":1200}}));
+    let active = view(7, None, json!({"codex":{"saved_resets":"when_work_stops"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -984,7 +1205,7 @@ async fn another_view_after_a_failed_report_replaces_it_and_starts_the_count_aga
     )
     .await;
     let health = wire.health().await;
-    assert_eq!(health["codexAutoUseResetsSecs"], 1200);
+    assert_eq!(health["codexSavedResets"], "when_work_stops");
     assert!(health["lastError"].is_null());
 }
 
@@ -999,7 +1220,7 @@ async fn a_notice_during_a_report_that_is_then_refused_starts_one_fetch() {
     wire.refuse(report).await;
 
     let get = wire.next_get().await;
-    let active = view(6, None, json!({"codex":{"auto_use_resets":900}}));
+    let active = view(6, None, json!({"codex":{"saved_resets":"before_expiry"}}));
     wire.send(
         FrameType::Response,
         get,
@@ -1007,7 +1228,7 @@ async fn a_notice_during_a_report_that_is_then_refused_starts_one_fetch() {
     )
     .await;
     // The health reply must be next: the notice and the refusal share a fetch.
-    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 900);
+    assert_eq!(wire.health().await["codexSavedResets"], "before_expiry");
 }
 
 #[tokio::test]
@@ -1027,7 +1248,7 @@ async fn a_failed_report_of_refused_settings_is_sent_once_more() {
     assert_eq!(second, first);
     wire.refuse(report).await;
     let health = wire.health().await;
-    assert_eq!(health["codexResetsArmed"], false);
+    assert_eq!(health["codexSavedResets"], "by_hand");
     assert_eq!(health["lastError"], "config.applied: request refused");
 }
 
@@ -1041,7 +1262,7 @@ async fn a_failed_get_after_a_failed_report_disarms() {
     let get = wire.next_get().await;
     wire.refuse(get).await;
     let disarmed = wire.health().await;
-    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["codexSavedResets"], "by_hand");
     assert_eq!(disarmed["lastError"], "config.get: request refused");
 }
 
@@ -1050,8 +1271,12 @@ async fn a_pending_view_without_an_attempt_leaves_the_active_view_in_force() {
     let home = ConfigHome::new();
     let mut wire = Wire::start(true, &home.file).await;
     let get = wire.begin_get().await;
-    let active = view(4, None, json!({"codex":{"auto_use_resets":300}}));
-    let mut pending = view(5, Some(11), json!({"codex":{"auto_use_resets":600}}));
+    let active = view(4, None, json!({"codex":{"saved_resets":"before_expiry"}}));
+    let mut pending = view(
+        5,
+        Some(11),
+        json!({"codex":{"saved_resets":"when_work_stops"}}),
+    );
     pending.attempt = None;
     wire.send(
         FrameType::Response,
@@ -1059,7 +1284,7 @@ async fn a_pending_view_without_an_attempt_leaves_the_active_view_in_force() {
         &ConfigGetReply::new(Some(active), Some(pending.clone())),
     )
     .await;
-    assert_eq!(wire.health().await["codexAutoUseResetsSecs"], 300);
+    assert_eq!(wire.health().await["codexSavedResets"], "before_expiry");
 
     let get = wire.get_after_hint(5).await;
     wire.send(
@@ -1069,7 +1294,7 @@ async fn a_pending_view_without_an_attempt_leaves_the_active_view_in_force() {
     )
     .await;
     let disarmed = wire.health().await;
-    assert_eq!(disarmed["codexResetsArmed"], false);
+    assert_eq!(disarmed["codexSavedResets"], "by_hand");
     assert_eq!(
         disarmed["lastError"],
         "config.get: reply did not include a settings view"
@@ -1131,7 +1356,7 @@ async fn a_reply_with_the_wrong_correlation_leaves_the_get_outstanding() {
     let deadline = delivery.deadline().unwrap();
     let before = live.status();
 
-    let stale_view = view(1, None, json!({"codex":{"auto_use_resets":600}}));
+    let stale_view = view(1, None, json!({"codex":{"saved_resets":"when_work_stops"}}));
     let stale = reply(
         declare.header.corr,
         serde_json::to_vec(&ConfigGetReply::new(Some(stale_view), None)).unwrap(),

@@ -23,9 +23,6 @@ use std::{
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::config::LiveQuotaConfig;
-#[cfg(any(test, feature = "test-hooks"))]
-use crate::config::QuotaConfig;
 use crate::credential_source::CredentialSource;
 use crate::provider::{AccountObservation, CredentialHandle, FetchAttempt, RateLimited};
 use crate::saved_resets::reading::LimitKind;
@@ -1115,14 +1112,6 @@ impl RateLimitEvidence {
     }
 }
 
-/// The wait after an automatic use failed before any request was sent. It is
-/// short because the reset may end within the 30 minutes of the spend bound.
-const AUTO_USE_LOOKUP_RETRY_SECS: i64 = 5 * 60;
-
-/// When the wait after a failed automatic use ends, and the reason logged until
-/// then.
-type AutoUseWait = (chrono::DateTime<chrono::Utc>, &'static str);
-
 /// What [`AnthropicProvider::prepare_spend`] read for one redemption request.
 /// It has no `Debug`: `bearer` must not be printed.
 struct PreparedSpend {
@@ -1132,13 +1121,8 @@ struct PreparedSpend {
 }
 
 /// The anthropic usage provider.
-///
-/// A clone shares every table, so a use of a saved reset can run on after the
-/// poll that decided it; see [`AnthropicProvider::start_auto_use`].
 #[derive(Clone)]
 pub struct AnthropicProvider {
-    /// Read at each decision, never kept, so a settings change applies live.
-    config: LiveQuotaConfig,
     http: reqwest::Client,
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
@@ -1170,19 +1154,6 @@ pub struct AnthropicProvider {
     /// The redemption journal shared with Codex, opened on the first spend.
     reset_coordinator:
         Arc<std::sync::OnceLock<Result<Arc<crate::codex_resets::ResetCoordinator>, String>>>,
-    /// Per account, the automatic use last started for it.
-    auto_uses: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
-    /// Per account, the time before which a failed automatic use is not
-    /// followed by another. Memory only: after a restart the journal still
-    /// holds a sent request back for the spend bound. A cooldown that Claude
-    /// stated for longer is forgotten then, so one more request can be sent in
-    /// it. Claude answers that with the cooldown again and nothing is used.
-    auto_use_backoff: Arc<Mutex<HashMap<String, AutoUseWait>>>,
-    /// Accounts an automatic request was sent for, until the scheduler takes
-    /// them; see [`UsageProvider::take_redeemed_accounts`].
-    redeemed: Arc<Mutex<Vec<String>>>,
-    /// Uses by the older setting, until the registry takes them.
-    automatic_uses: Arc<Mutex<Vec<crate::saved_resets::AutomaticUse>>>,
 }
 
 /// The shared rule's side of Claude: sending a use that it decided.
@@ -1201,11 +1172,8 @@ impl AnthropicProvider {
         journal_path: std::path::PathBuf,
         resolution_time: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Self {
-        let mut provider = Self::new_with_handle_loader(
-            QuotaConfig::default(),
-            Some(source),
-            Arc::new(VaultHandleLoader::default()),
-        );
+        let mut provider =
+            Self::new_with_handle_loader(Some(source), Arc::new(VaultHandleLoader::default()));
         provider.usage_url = format!("{base_url}/api/oauth/usage");
         provider.reset_organizations_url = format!("{base_url}/api/organizations");
         provider.subscription = crate::claude_subscription::SubscriptionCache::with_profile_url(
@@ -1223,38 +1191,6 @@ impl AnthropicProvider {
         provider
     }
 
-    /// Decide automatic uses on `config`. For tests only.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn with_config(mut self, config: LiveQuotaConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    /// Wait until every automatic use started so far has ended. For tests only.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub async fn settle_auto_uses(&self) {
-        let started: Vec<_> = self
-            .auto_uses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .collect();
-        for (_, task) in started {
-            task.await.expect("an automatic use must not panic");
-        }
-    }
-
-    /// Let `by` of every wait after a failed automatic use pass.
-    #[cfg(test)]
-    pub(crate) fn age_auto_use_wait(&self, by: chrono::Duration) {
-        let mut waits = self.auto_use_backoff.lock().unwrap();
-        for (until, _) in waits.values_mut() {
-            *until -= by;
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn subscription_fixture(
         source: Arc<dyn CredentialSource>,
@@ -1262,20 +1198,17 @@ impl AnthropicProvider {
         usage_url: String,
         subscription: Arc<crate::claude_subscription::SubscriptionCache>,
     ) -> Self {
-        let mut provider =
-            Self::new_with_handle_loader(QuotaConfig::default(), Some(source), loader);
+        let mut provider = Self::new_with_handle_loader(Some(source), loader);
         provider.usage_url = usage_url;
         provider.subscription = subscription;
         provider
     }
 
     pub(crate) fn new_with_handle_loader(
-        config: impl Into<LiveQuotaConfig>,
         credential_source: Option<Arc<dyn CredentialSource>>,
         handle_loader: Arc<VaultHandleLoader>,
     ) -> Self {
         Self {
-            config: config.into(),
             http: crate::http::provider_client(),
             credential_source,
             handle_loader,
@@ -1290,10 +1223,6 @@ impl AnthropicProvider {
             organizations: Arc::default(),
             reset_organizations_url: RESET_ORGANIZATIONS_URL.to_string(),
             reset_coordinator: Arc::default(),
-            auto_uses: Arc::default(),
-            auto_use_backoff: Arc::default(),
-            redeemed: Arc::default(),
-            automatic_uses: Arc::default(),
         }
     }
 
@@ -1626,246 +1555,6 @@ impl AnthropicProvider {
             })
     }
 
-    /// Apply `claude.auto_use_resets` to what one successful poll of an account
-    /// read. The use runs in its own task, so the reading is handed over
-    /// without waiting for it. One account has one such task at a time.
-    fn start_auto_use(
-        &self,
-        handle: &CredentialHandle,
-        account_id: Option<&str>,
-        held: Option<&crate::claude_resets::HeldResets>,
-        usage: &Usage,
-        count: Option<u32>,
-    ) {
-        let policy = self.config.claude();
-        let (true, Some(account_id), Some(held)) = (policy.is_enabled(), account_id, held) else {
-            return;
-        };
-        let limit_secs = policy.older_limit_secs();
-        let now = chrono::Utc::now();
-        let Some(choice) = crate::claude_resets::auto_use(account_id, held, usage, limit_secs, now)
-        else {
-            return;
-        };
-        let mut started = self
-            .auto_uses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if started
-            .get(account_id)
-            .is_some_and(|task| !task.is_finished())
-        {
-            return;
-        }
-        let (provider, handle, account) = (self.clone(), handle.clone(), account_id.to_string());
-        let (held, usage) = (held.clone(), usage.clone());
-        let task = tokio::spawn(async move {
-            provider
-                .run_auto_use(&handle, &account, choice, &held, &usage, count)
-                .await;
-        });
-        started.insert(account_id.to_string(), task);
-    }
-
-    /// Send the chosen use, or log why it is withheld when that changed.
-    /// `held` and `usage` are the reading that it was chosen from, and `count` is
-    /// how many resets it published.
-    async fn run_auto_use(
-        &self,
-        handle: &CredentialHandle,
-        account_id: &str,
-        choice: crate::claude_resets::AutoUse,
-        held: &crate::claude_resets::HeldResets,
-        usage: &Usage,
-        count: Option<u32>,
-    ) {
-        use crate::codex_resets::{
-            ClaudeSpendFence, ConsumeOutcome, SavedResetError, SPEND_BOUND_SECS,
-        };
-        let handle_id = handle.stable_id();
-        let what = format!(
-            "the {} saved reset ending {}",
-            choice.kind,
-            crate::rfc3339_canonical(choice.ends_at)
-        );
-        let now = chrono::Utc::now();
-        let last_wait = self
-            .auto_use_backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(account_id)
-            .copied();
-        let waiting = last_wait.filter(|(until, _)| *until > now);
-        let spend_bound = chrono::Duration::seconds(SPEND_BOUND_SECS);
-        let line = |reason| crate::claude_resets::withheld_line(account_id, reason, &what);
-        // Without a readable journal nothing would stop a second use. The
-        // cause is not logged: a decoding error can quote the journal's text.
-        let Ok(coordinator) = self.reset_coordinator() else {
-            // It stays so until a restart, so one line is enough.
-            if last_wait.is_none() {
-                self.back_off_auto_use(account_id, now + spend_bound, "journal_unusable");
-                eprintln!("{LOG_TAG} {}", line("journal_unusable"));
-            }
-            return;
-        };
-        let withhold = |reason| {
-            coordinator.announce_withheld(account_id, Some(&line(reason)));
-        };
-        // Something that may take a while to clear. The wait keeps its reason,
-        // so it is logged once and not again as a wait.
-        let withhold_and_wait = |reason, wait| {
-            self.back_off_auto_use(account_id, chrono::Utc::now() + wait, reason);
-            withhold(reason);
-        };
-        let lookup_retry = chrono::Duration::seconds(AUTO_USE_LOOKUP_RETRY_SECS);
-        if let Some(reason) = choice.withheld.or(waiting.map(|(_, reason)| reason)) {
-            return withhold(reason);
-        }
-        // With the setting and the time as they are at each call.
-        let may_repeat = |grant_id: &str| {
-            let limit_secs = self.config.claude().older_limit_secs();
-            crate::claude_resets::may_repeat(held, grant_id, usage, limit_secs, chrono::Utc::now())
-        };
-        let chosen_grant = choice.grant_id.clone();
-        let mut repeated_grant = None;
-        let mut repeats_own_use = false;
-        let fence =
-            coordinator.claude_spend_fence(account_id, &choice.request_id, &chosen_grant, now);
-        let (request_id, grant, action) = match fence {
-            Ok(ClaudeSpendFence::Open { request_id }) => {
-                (request_id, Some(choice.grant_id), "automatic use of")
-            }
-            // The journal supplies the grant that this request named first.
-            Ok(ClaudeSpendFence::Unfinished {
-                request_id,
-                grant_id,
-            }) => {
-                if !may_repeat(&grant_id) {
-                    return withhold("pending");
-                }
-                let same_use =
-                    crate::claude_resets::request_number(&choice.request_id, &request_id).is_some();
-                repeats_own_use = same_use;
-                let action = if same_use {
-                    "automatic use of"
-                } else {
-                    "an earlier unfinished request was repeated before"
-                };
-                repeated_grant = Some(grant_id);
-                (request_id, None, action)
-            }
-            Ok(ClaudeSpendFence::Recent) => return withhold("spend_bound"),
-            Ok(ClaudeSpendFence::LimitNotReached) => return withhold("limit_not_reached"),
-            Ok(ClaudeSpendFence::Answered) => return withhold("already_answered"),
-            Err(_) => return withhold_and_wait("journal_unusable", spend_bound),
-        };
-        let prepared = self
-            .prepare_spend(handle, account_id, &request_id, grant.is_some(), false)
-            .await;
-        let spent = match prepared {
-            Ok(prepared) => {
-                // READ AGAIN AT THE MOMENT OF DECIDING. The vault read and the
-                // organization lookup can take seconds, and a setting changed
-                // or refused in that time must stop this use. The coordinator
-                // asks once more when it holds the journal lock.
-                let permitted = || {
-                    self.config.check_user_file();
-                    let limit_secs = self.config.claude().older_limit_secs();
-                    let now = chrono::Utc::now();
-                    crate::claude_resets::qualifies(held, &chosen_grant, usage, limit_secs, now)
-                        && repeated_grant.as_deref().is_none_or(may_repeat)
-                };
-                if !permitted() {
-                    return;
-                }
-                let prepared = &prepared;
-                let spent = coordinator
-                    .redeem_claude_if_permitted(
-                        account_id,
-                        &request_id,
-                        chrono::Utc::now(),
-                        grant.as_deref(),
-                        permitted,
-                        move |request_id, grant| {
-                            self.post_spend(handle, prepared, request_id, grant)
-                        },
-                    )
-                    .await;
-                let Some(spent) = spent else { return };
-                if !spent.consume_attempted {
-                    return match spent.result {
-                        // A request on another path got in first.
-                        Ok(_)
-                        | Err(
-                            SavedResetError::RecentlyReset(_) | SavedResetError::RecentlySpent(_),
-                        ) => withhold("spend_bound"),
-                        Err(_) => withhold_and_wait("journal_unusable", spend_bound),
-                    };
-                }
-                spent
-            }
-            Err(decided) => {
-                return match decided.result {
-                    Ok(_) => withhold("spend_bound"),
-                    Err(SavedResetError::UnknownAccount) => {
-                        withhold_and_wait("account_changed", lookup_retry)
-                    }
-                    // The credential or the organization is not known.
-                    Err(_) => withhold_and_wait("lookup_failed", lookup_retry),
-                };
-            }
-        };
-        // Whatever the answer: after a lost one the reset may have happened.
-        self.redeemed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(account_id.to_string());
-        // To a first request, `already_redeemed` says that something else used
-        // the reset. A manual request that was only repeated here isn't insula's.
-        let own_use = match spent.result {
-            Ok((ConsumeOutcome::Reset, _)) => repeated_grant.is_none() || repeats_own_use,
-            Ok((ConsumeOutcome::AlreadyRedeemed, _)) => repeats_own_use,
-            _ => false,
-        };
-        if own_use {
-            self.automatic_uses
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(crate::saved_resets::AutomaticUse {
-                    provider: PROVIDER_NAME.to_string(),
-                    credential_ref: handle.vault_credential_id().map(str::to_string),
-                    request_id: request_id.clone(),
-                    why: crate::saved_resets::Why::BeforeExpiry,
-                    remaining: count.and_then(|count| count.checked_sub(1)),
-                });
-        }
-        let outcome = match spent.result {
-            Ok((outcome, _)) => outcome.as_code(),
-            Err(error) => {
-                let until = match &error {
-                    SavedResetError::ProviderCooldown(Some(until)) => *until,
-                    _ => chrono::Utc::now() + spend_bound,
-                };
-                self.back_off_auto_use(account_id, until, "backoff");
-                crate::claude_resets::failure_word(&error)
-            }
-        };
-        coordinator.announce_withheld(account_id, None);
-        eprintln!("{LOG_TAG} anthropic ({handle_id}): {action} {what}: {outcome}");
-    }
-
-    fn back_off_auto_use(
-        &self,
-        account_id: &str,
-        until: chrono::DateTime<chrono::Utc>,
-        reason: &'static str,
-    ) {
-        self.auto_use_backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(account_id.to_string(), (until, reason));
-    }
-
     /// Spend one of `account_id`'s saved resets of `kind`, on a caller's
     /// request. The automatic rule picks its own grant and never comes here.
     async fn spend_saved_reset(
@@ -2151,7 +1840,6 @@ impl AnthropicProvider {
                 let account_id = observed
                     .as_ref()
                     .and_then(|observed| observed.account_id.as_deref());
-                self.start_auto_use(handle, account_id, held.as_ref(), &usage, count);
                 let inventory = account_id
                     .zip(held.as_ref())
                     .map(|(account, held)| held.inventory(account, count, chrono::Utc::now()));
@@ -2188,24 +1876,6 @@ impl UsageProvider for AnthropicProvider {
         order: crate::saved_resets::SavedResetOrder,
     ) -> crate::saved_resets::OrderResult {
         self.send_order(order).await
-    }
-
-    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
-        std::mem::take(
-            &mut *self
-                .automatic_uses
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn take_redeemed_accounts(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .redeemed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
     }
 
     fn handles(&self) -> Result<Vec<CredentialHandle>, crate::provider::HandlesError> {
@@ -2279,7 +1949,6 @@ mod tests {
     fn vault_usage_defaults_to_the_anthropic_origin() {
         let (source, _) = source(Err(VaultGetError::Permanent));
         let provider = AnthropicProvider::new_with_handle_loader(
-            QuotaConfig::default(),
             Some(source),
             Arc::new(VaultHandleLoader::default()),
         );
@@ -2347,7 +2016,6 @@ mod tests {
 
     fn test_provider(source: Arc<dyn CredentialSource>, usage_url: String) -> AnthropicProvider {
         let mut provider = AnthropicProvider::new_with_handle_loader(
-            QuotaConfig::default(),
             Some(source),
             Arc::new(VaultHandleLoader::default()),
         );
@@ -3018,8 +2686,7 @@ mod tests {
             ("oauth:xai", "oauth"),
         ]);
         let (source, _) = source(Err(VaultGetError::Permanent));
-        let provider =
-            AnthropicProvider::new_with_handle_loader(QuotaConfig::default(), Some(source), loader);
+        let provider = AnthropicProvider::new_with_handle_loader(Some(source), loader);
         let handles = provider.handles().unwrap();
         assert_eq!(handles.len(), 2);
         assert!(handles.iter().all(CredentialHandle::is_vault));
@@ -3031,7 +2698,6 @@ mod tests {
     fn implicit_local_lane_survives_when_no_vault_handles_are_mapped() {
         let (source, _) = source(Err(VaultGetError::Permanent));
         let provider = AnthropicProvider::new_with_handle_loader(
-            QuotaConfig::default(),
             Some(source),
             Arc::new(VaultHandleLoader::default()),
         );

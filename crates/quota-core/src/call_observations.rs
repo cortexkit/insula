@@ -317,14 +317,6 @@ impl Registry {
             {
                 next.full_reply = refresh::FullReply::WaitsForPoll;
             }
-            // A full reply revokes the poll's promise of spare capacity. Only
-            // a poll may decide a saved reset will lift the wall; a report can
-            // withdraw relaxation but must never grant it.
-            if observation.provider == "codex"
-                && crate::model::windows(usage).any(|window| window.used_percent >= 99.0)
-            {
-                next.relax_eligible = false;
-            }
             next.last_success_wall = Some(incoming);
             next.last_success_at = Some(now);
             next.last_call_observation_at = Some(now);

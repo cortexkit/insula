@@ -358,36 +358,6 @@ fn check_entry_shape(
         entry.account.as_deref().unwrap_or("unlabeled")
     );
 
-    // A RELAXED READING MUST NAME THE CREDITS THAT BOUGHT IT.
-    //
-    // `rawUsedPercent` is present only when this module zeroed a real percent
-    // because a banked reset credit is available -- so it is a claim about credits,
-    // and `savedResets` is where that claim is evidenced. The producer cannot emit
-    // one without the other: every path that marks a slot relax-eligible also
-    // attaches the credit inventory, and the path where the inventory is missing
-    // returns before eligibility is ever set.
-    //
-    // Which is exactly why it is worth checking here. The invariant holds by
-    // CONSTRUCTION, and construction is what a refactor changes: the two are set on
-    // adjacent lines today and nothing but this rule would notice them parting.
-    // A consumer that met a zeroed percent with no credits behind it would route
-    // work to an account that is actually full.
-    //
-    // Presence is asserted, not credit COUNT: a credit consumed in the same tick
-    // that produced the reading can legitimately leave the count at zero, and a
-    // checker that cries wolf on a real sequence stops being read.
-    if entry.saved_resets.is_none() {
-        if let Some(relaxed) = entry.usage.as_ref().and_then(|usage| {
-            crate::model::windows(usage).find(|window| window.raw_used_percent.is_some())
-        }) {
-            findings.push(format!(
-                "{where_}: usedPercent {} is relaxed (rawUsedPercent {:?}) but no \
-                 savedResets states the credits that bought it",
-                relaxed.used_percent, relaxed.raw_used_percent
-            ));
-        }
-    }
-
     // An entry is a capacity reading or a stated failure. Carrying neither says
     // nothing at all while still occupying a row, so a consumer counting
     // published providers counts it and a consumer reading capacity finds none:
@@ -851,12 +821,6 @@ fn check_window(
     if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
         findings.push(format!("{where_}: usedPercent out of range: {percent}"));
     }
-    if let Some(raw) = window.raw_used_percent {
-        if !raw.is_finite() || !(0.0..=100.0).contains(&raw) {
-            findings.push(format!("{where_}: rawUsedPercent out of range: {raw}"));
-        }
-    }
-
     if let Some(text) = window.resets_at.as_deref() {
         match DateTime::parse_from_rfc3339(text) {
             Err(_) => findings.push(format!("{where_}: resetsAt is unparseable: {text}")),
@@ -927,9 +891,6 @@ fn check_window(
                 "{where_}: usedCount {used} exceeds totalCount {total}"
             ));
         }
-        // Only meaningful against the raw percent: a relaxed window reports an
-        // effective zero that the counts are not expected to match.
-        let reported = window.raw_used_percent.unwrap_or(percent);
         if total > 0.0 {
             // MiMo preserves the reported counts in overage, but still caps
             // the percent at 100, just like any other window on the wire.
@@ -939,9 +900,9 @@ fn check_window(
                 used
             };
             let implied = numerator / total * 100.0;
-            if (implied - reported).abs() > COUNT_PERCENT_TOLERANCE {
+            if (implied - percent).abs() > COUNT_PERCENT_TOLERANCE {
                 findings.push(format!(
-                    "{where_}: counts imply {implied:.1}% but the window reports {reported:.1}%"
+                    "{where_}: counts imply {implied:.1}% but the window reports {percent:.1}%"
                 ));
             }
         }
@@ -1319,23 +1280,6 @@ mod tests {
             },
         );
         entry.fetched_at = Some(stamped_at());
-        // A relaxed window carries the credit inventory that bought it, because
-        // production cannot emit one without the other: the path that marks a slot
-        // relax-eligible attaches the inventory, and the path with no inventory
-        // returns before eligibility is set. Attaching it HERE rather than in each
-        // relaxation test keeps the fixture reachable by construction -- a helper
-        // that can build an impossible entry makes every test written on it a test
-        // of a state the program never reaches.
-        if crate::model::windows(entry.usage.as_ref().expect("a healthy entry has usage"))
-            .any(|window| window.raw_used_percent.is_some())
-        {
-            entry.saved_resets = Some(cortexkit_provider_usage::SavedResets {
-                available_count: 1,
-                soonest_expires_at: None,
-                credits: Vec::new(),
-                kinds: Vec::new(),
-            });
-        }
         entry
     }
 
@@ -1559,16 +1503,11 @@ mod tests {
 
         let usage = mimo.usage.as_mut().unwrap();
         usage.secondary = Some(overage);
-        usage.primary.as_mut().unwrap().raw_used_percent = Some(120.0);
         let report = check_entries(&[mimo], now);
         assert!(report
             .findings
             .iter()
             .any(|finding| finding.contains("secondary: usedCount 120 exceeds totalCount 100")));
-        assert!(report
-            .findings
-            .iter()
-            .any(|finding| finding.contains("rawUsedPercent out of range")));
     }
 
     /// Except where a provider reports overage, a used count cannot exceed its total.
@@ -1867,34 +1806,6 @@ mod tests {
         assert_eq!(report.windows_checked, 1);
     }
 
-    /// `rawUsedPercent` needs its own bound, and its own test.
-    ///
-    /// It is a separate field with a separate source: where `usedPercent` can be
-    /// zeroed by the read-time relaxation, this carries the figure the provider
-    /// actually reported, so a consumer showing a user their real standing reads
-    /// this one. A rule guarding the neighbouring field says nothing about it.
-    ///
-    /// The bad value is paired with an in-range `usedPercent` so the finding has
-    /// exactly one cause: a fixture with both out of range would pass while this
-    /// rule did nothing.
-    #[test]
-    fn an_out_of_range_raw_percent_is_reported_at_both_ends() {
-        for bad in [-1.0, 101.0, f64::NAN] {
-            let mut w = window(40.0);
-            w.raw_used_percent = Some(bad);
-
-            let report = check_entries(&[entry(w)], at("2026-07-28T10:00:00Z"));
-
-            assert_eq!(
-                report.findings,
-                vec![format!(
-                    "codex/acct/primary: rawUsedPercent out of range: {bad}"
-                )],
-                "{bad} accepted"
-            );
-        }
-    }
-
     /// A reset timestamp that will not parse is a finding.
     ///
     /// Around a dozen providers carry the upstream's own reset string through
@@ -1938,28 +1849,6 @@ mod tests {
         assert_eq!(report.windows_checked, 1);
     }
 
-    /// The paired silent case, carrying a HEALTHY `rawUsedPercent`.
-    ///
-    /// Without a healthy instance of the field the rule inspects, an over-wide
-    /// version -- one firing whenever the field is present at all -- passes
-    /// every other test in this file, since no other fixture sets it.
-    ///
-    /// The value is deliberately not equal to `usedPercent`: this field exists
-    /// precisely because the two differ when a relaxation is in effect, and a
-    /// fixture where they agree would also pass a rule that compared them.
-    #[test]
-    fn a_raw_percent_inside_the_range_is_not_reported() {
-        let mut w = window(0.0);
-        w.raw_used_percent = Some(58.0);
-
-        let report = check_entries(&[entry(w)], at("2026-07-28T10:00:00Z"));
-
-        assert_eq!(report.findings, Vec::<String>::new());
-        // Not vacuous: the window really was examined, so the silence is the
-        // rule declining to fire rather than the sweep skipping it.
-        assert_eq!(report.windows_checked, 1);
-    }
-
     #[test]
     fn counts_disagreeing_with_the_percent_are_reported() {
         let mut w = window(40.0);
@@ -1970,54 +1859,6 @@ mod tests {
 
         assert!(
             report.findings.iter().any(|f| f.contains("counts imply")),
-            "{:?}",
-            report.findings
-        );
-    }
-
-    /// A relaxed window reports an effective zero beside the provider's real
-    /// percent, and the counts describe the real one. Comparing them against the
-    /// effective zero would report every banked-reset account as inconsistent.
-    #[test]
-    fn a_relaxed_window_is_checked_against_its_raw_percent() {
-        let mut w = window(0.0);
-        w.raw_used_percent = Some(70.0);
-        w.used_count = Some(700.0);
-        w.total_count = Some(1000.0);
-
-        let report = check_entries(&[entry(w)], at("2026-07-28T10:00:00Z"));
-
-        assert_eq!(report.findings, Vec::<String>::new());
-    }
-
-    /// A relaxed reading with no credit inventory behind it is reported.
-    ///
-    /// `rawUsedPercent` exists only because this module zeroed a real percent
-    /// against a banked reset credit, so it is a CLAIM ABOUT CREDITS and
-    /// `savedResets` is where that claim is evidenced. A consumer meeting a zeroed
-    /// percent with nothing behind it routes work to an account that is actually
-    /// 70% spent.
-    ///
-    /// The producer cannot currently emit this: every path that marks a slot
-    /// relax-eligible attaches the inventory on the adjacent line, and the path
-    /// without an inventory returns before eligibility is set. That is the reason
-    /// to check it rather than a reason not to -- an invariant held by construction
-    /// is held by whatever the next refactor does to those two lines, and nothing
-    /// else would notice them parting.
-    #[test]
-    fn a_relaxed_window_without_its_credits_is_reported() {
-        let mut w = window(0.0);
-        w.raw_used_percent = Some(70.0);
-        let mut e = entry(w);
-        // The helper attaches the inventory for exactly this shape, so strip it:
-        // the point of this test is the state the producer must never reach.
-        e.saved_resets = None;
-
-        let report = check_entries(&[e], at(FIXTURE_NOW));
-
-        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
-        assert!(
-            report.findings[0].contains("no savedResets"),
             "{:?}",
             report.findings
         );

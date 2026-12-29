@@ -58,8 +58,7 @@ async fn fixture() -> Fixture {
         &server.base,
         journal.path().join("redemptions.json"),
         Some(REDEEMED_AT.parse().unwrap()),
-    )
-    .with_config(config.clone());
+    );
     let registry = Registry::new(vec![Box::new(Lane(provider))]).with_live_config_for_test(config);
     registry.refresh_tick(&CancellationToken::new()).await;
     Fixture {
@@ -242,10 +241,9 @@ async fn usage_get_says_when_each_providers_resets_are_used() {
         |body: Vec<u8>| serde_json::from_slice::<Value>(&body).unwrap()["savedResetUse"].clone();
     for (document, codex, claude) in [
         (json!({}), "by_hand", "by_hand"),
-        // The older settings count as `before_expiry` when they are on.
         (
             json!({"codex": {"auto_use_resets": 60}, "claude": {"auto_use_resets": 60}}),
-            "before_expiry",
+            "when_work_stops",
             "before_expiry",
         ),
         (

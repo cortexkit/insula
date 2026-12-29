@@ -7,9 +7,7 @@ use crate::codex::{CodexProvider, ServedCodexContext};
 use crate::codex_resets::{
     CreditsHttpResponse, RedemptionJournal, ResetCoordinator, ResetRequest, ResetTransport,
 };
-use crate::config::CodexConfig;
 use crate::credential_source::{CredentialSource, VaultCredential, VaultGetError};
-use crate::moment::Moment;
 use crate::provider::{CredentialHandle, FetchAttempt, FetchError};
 use crate::vault_handles::VaultHandleLoader;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -467,10 +465,6 @@ impl Rig {
         ))
         .unwrap();
         let provider = CodexProvider::new_for_test(
-            CodexConfig {
-                auto_use_resets: 1,
-                ..CodexConfig::default()
-            },
             Some(Arc::clone(&reports) as Arc<dyn CredentialSource>),
             Arc::clone(&resets) as Arc<dyn ResetTransport>,
             Arc::new(coordinator),
@@ -503,7 +497,7 @@ impl Rig {
         tokio::time::timeout(
             Duration::from_secs(10),
             self.provider
-                .fetch_context(context, self.backend.base.clone(), Moment::now()),
+                .fetch_context(context, self.backend.base.clone()),
         )
         .await
         .expect("the usage reading must not wait for the monthly limit")
@@ -685,7 +679,7 @@ async fn a_remembered_limit_is_never_another_persons_and_never_hides_a_stop() {
 }
 
 #[tokio::test]
-async fn an_exhausted_monthly_limit_never_uses_a_saved_reset() {
+async fn a_poll_reports_an_exhausted_monthly_limit_alongside_saved_resets() {
     let usage = workspace().replace(r#""reached":false"#, r#""reached":true"#);
     let rig = Rig::new(
         usage,

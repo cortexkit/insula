@@ -40,10 +40,6 @@ pub enum Why {
     WorkWouldStop,
     /// The reset would have ended unused.
     BeforeExpiry,
-    /// This account was at its limit while another one may have had room. Only
-    /// `codex.redeem_on_account_wall_min_reset_secs`, an older setting, asks
-    /// for that.
-    AccountAtLimit,
 }
 
 impl Why {
@@ -51,18 +47,13 @@ impl Why {
         match self {
             Self::WorkWouldStop => "work_would_stop",
             Self::BeforeExpiry => "before_expiry",
-            Self::AccountAtLimit => "account_at_limit",
         }
     }
 
     pub(crate) fn parse(word: &str) -> Option<Self> {
-        [
-            Self::WorkWouldStop,
-            Self::BeforeExpiry,
-            Self::AccountAtLimit,
-        ]
-        .into_iter()
-        .find(|why| why.as_str() == word)
+        [Self::WorkWouldStop, Self::BeforeExpiry]
+            .into_iter()
+            .find(|why| why.as_str() == word)
     }
 }
 

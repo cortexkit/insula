@@ -497,9 +497,6 @@ impl SlotStore {
         current.attempt_sequence = sequence;
         // A wish made after this reservation belongs to a later poll.
         current.poll_wish_at = None;
-        // Admission means the previous relaxation proof is no longer current:
-        // serve its raw usage while the next upstream observation is in flight.
-        current.relax_eligible = false;
         Some((current.clone(), sequence))
     }
 

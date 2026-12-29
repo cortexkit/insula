@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::decide::{self, Bounds, Choice, Lane, LaneState, Provider, Terms};
 use super::grounds;
-use super::settings::{Rule, SavedResetPolicy};
+use super::settings::Rule;
 use super::{
     Answer, AutomaticUse, Gate, LimitReading, OrderResult, OrderedUse, Question, Reason, Refusal,
     SavedResetOrder, SavedResetUse, Why, PROVIDERS,
@@ -468,9 +468,9 @@ impl Registry {
     }
 
     fn saved_reset_rule(&self, provider: &str) -> Rule {
-        self.live_config.as_ref().map_or(Rule::OFF, |config| {
-            config.saved_reset_policy(provider).rule()
-        })
+        self.live_config
+            .as_ref()
+            .map_or(Rule::OFF, |config| config.saved_reset_rule(provider))
     }
 
     /// For work that would stop: check the setting, read every account fresh,
@@ -696,7 +696,7 @@ impl Registry {
         let name = provider.to_owned();
         let gate: Gate = Arc::new(move || {
             config.check_user_file();
-            let choice = config.saved_reset_policy(&name).rule().choice;
+            let choice = config.saved_reset_use(&name);
             let allowed = match needs {
                 SavedResetUse::WhenWorkStops => choice == SavedResetUse::WhenWorkStops,
                 _ => choice.before_expiry(),
@@ -1025,14 +1025,7 @@ impl Registry {
         let Some(config) = self.live_config.as_ref() else {
             return;
         };
-        let SavedResetPolicy::Rule(rule) = config.saved_reset_policy(provider) else {
-            return;
-        };
-        for ignored in config.ignored_reset_settings(provider) {
-            self.saved_resets.tell_once(format!(
-                "{ignored} is ignored because {provider}.saved_resets is set"
-            ));
-        }
+        let rule = config.saved_reset_rule(provider);
         let now = scheduler_now();
         let paused = lock(&self.saved_resets.paused_until)
             .get(provider)
