@@ -100,9 +100,10 @@ Build and publish jobs depend on this gate.
 ## Platforms and failure recovery
 
 Assets are named `ck-insula-<os>-<arch>.zip` with `.zip.sha256` sidecars:
-darwin-arm64, linux-x64, linux-arm64, windows-x64 and windows-arm64, the five
-targets `ck setup` supports. Each target runs the test suite natively on its own
-architecture before its binary is built.
+darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64 and windows-arm64.
+Each target runs the test suite natively on its own architecture. For Intel Macs
+that's a job of its own, which also starts the finished app, because the app is
+built, signed and packed on Apple silicon.
 The macOS app is signed with the Developer ID and carries Apple's notarization
 ticket. Every target also runs its built binary's `--version` on its
 runner.
