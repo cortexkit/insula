@@ -248,6 +248,20 @@ jobs:
           [ "${{ runner.os }}" = "Windows" ] && bin="$bin.exe"
           "$bin" --causes | cmp - crates/quota-module/causes-insula.json
 
+      # The runner has Homebrew, so starting the program here doesn't show that
+      # it needs a library that a person's Mac lacks.
+      - name: Verify macOS libraries
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          libraries=$(otool -L "target/${{ matrix.target }}/release/ck-insula" | tail -n +2)
+          echo "$libraries"
+          [ -n "$libraries" ]
+          if grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries"; then
+            echo "::error::the program needs a library that macOS doesn't have"
+            exit 1
+          fi
+
       # The Mac program ships inside an app, so that macOS names it "Usage Limits" and
       # not "ck-insula" wherever it asks a person something. Absent secrets fail the
       # next step instead of skipping it: an app without Apple's ticket hangs for
@@ -296,7 +310,7 @@ jobs:
       - name: Sign, notarize and package the macOS app
         if: runner.os == 'macOS'
         id: app
-        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: insula
           program: target/${{ matrix.target }}/release/ck-insula
