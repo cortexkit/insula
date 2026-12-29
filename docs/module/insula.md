@@ -79,7 +79,7 @@ When Usage Limits uses a saved ChatGPT reset by itself:
 
 At most one reset is used in 10 minutes, and one per account in 30 minutes. An account counts as at its limit only when OpenAI says so. An account that shows 100% while OpenAI still accepts requests doesn't count. Without AI Model Routing an account can stay like that until OpenAI refuses a request.
 
-Default: **Only by hand**. The page shows OpenAI's own percent with every choice.
+Default: **Only by hand**.
 
 ### `/claude/saved_resets`
 
@@ -101,7 +101,7 @@ Only in the settings file. No saved reset is used for a limit that comes back so
 
 ### `/codex/auto_use_resets`
 
-No longer used as a time in seconds. If you haven't chosen `/codex/saved_resets`, an old number above 0 means `when_work_stops`. An explicit choice, including `by_hand`, wins.
+No longer used. If you never chose anything for `/codex/saved_resets`, a number above 0 counts as `when_work_stops`. Any choice of yours, also `by_hand`, goes before it.
 
 ### `/codex/redeem_on_account_wall_min_reset_secs`
 
@@ -109,7 +109,7 @@ No longer used. This number never affects the choice.
 
 ### `/claude/auto_use_resets`
 
-No longer used as a time in seconds. If you haven't chosen `/claude/saved_resets`, an old number above 0 means `before_expiry`. An explicit choice, including `by_hand`, wins.
+No longer used. If you never chose anything for `/claude/saved_resets`, a number above 0 counts as `before_expiry`. Any choice of yours, also `by_hand`, goes before it.
 
 ### `/muse/team_id`
 
