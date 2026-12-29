@@ -3309,8 +3309,8 @@ and leave the rest to age on their own
 
 Entries are emitted per credential handle, so a provider that resolves zero
 handles emits nothing. The ordinary case is a vault that is wired but has not
-answered a listing yet (`vaultHandleState: "awaiting"`, normally one turn
-after a restart): every vault-aware provider is held back as unfinished and
+answered with a recognised listing yet (`vaultHandleState: "awaiting"`, normally
+one turn after a restart): every vault-aware provider is held back as unfinished and
 publishes no entries, not even from a local lane, because a local credential
 usually resolves no identity and would replace every labelled account with one
 unlabelled row. Such providers are listed in `withoutHandles`. **Retain, do not
@@ -3357,8 +3357,19 @@ entries; that is the only way a provider is cleared outright.
 
 A provider **not** named is **unknown, never empty**. Its entries are as usable
 as any other. A cold start names nobody. A provider that can read from the vault
-cannot claim completeness until the vault answers a listing with permission to
-enumerate credentials. Local readings may still be shown.
+cannot claim completeness on a short vault list, even if it has no vault rows.
+Local readings may still be shown.
+
+For 20 seconds from the first list or access refusal after a start, insula waits
+for all the categories it declares. After that, one declared category is enough:
+a person may have removed the others. Insula checks each list, including after
+the service reconnects. A list with none of the declared categories is short.
+After the wait, a build with only permissions added by hand can read the rows
+those permissions cover. If insula already has a recognised list, it keeps that
+list instead, and the retained readings can go stale. In either case, the short
+list withholds completeness for all vault-aware providers until the next
+recognised list. Health reports `degraded` with cause `vault_no_access` as for
+an access refusal, except while awaiting the first list during startup.
 
 <a id="computer-without-a-vault"></a>
 On a computer without a vault the local sign-ins are the whole set, so these
@@ -3392,6 +3403,8 @@ only the claim differs.
 `an_enumeration_failure_withdraws_completeness_but_keeps_the_entries`,
 `duplicate_handles_resolving_one_account_stay_complete`,
 `a_degraded_account_is_named_and_keeps_the_provider_complete`,
+`vault_recognition_short_rows_serve_without_a_complete_vault_provider_or_healthy_vault`,
+`vault_recognition_retains_accounts_and_repolls_after_a_short_list_without_waiting_for_backoff`,
 `without_a_vault_the_local_sign_ins_are_all_there_are`,
 `any_other_answer_says_that_there_may_be_a_vault`; CI also runs the
 `completeness-envelopes` example.
@@ -3408,7 +3421,8 @@ a tombstone rather than delete outright, the asymmetry favours it: a wrongly
 pruned account comes back only when someone notices it is gone.
 
 When a vault listing fails after one has succeeded, the last installed listing
-is kept and completeness is computed against it. `vaultEnumerationFailure` is
+is kept. Unless the vault lacks declared access, completeness is computed against
+the retained list. `vaultEnumerationFailure` is
 then non-null and `retainedVaultSnapshotAgeSecs` gives the retained listing's
 age. A consumer that prunes accounts can read both to judge how current the
 claim is.
@@ -3556,7 +3570,7 @@ Module health comes from `health.check`, not from the array:
 | Status | When |
 |---|---|
 | `failing` | the slot store is poisoned (a serving or refresher task panicked while holding it) |
-| `degraded` | `refresherStalled` or `fetchBlackout` is true, or `vaultEnumerationFailure` is `principal is not granted` (the vault gives insula no permission) or `the vault is locked`, or the vault has given no usable answer for more than a minute since insula started (`vaultHandleState` stays `awaiting`) |
+| `degraded` | `refresherStalled` or `fetchBlackout` is true, or the vault lacks declared access outside the startup wait (`vaultEnumerationFailure` is `principal is not granted`), or `the vault is locked`, or the vault has given no usable answer for more than a minute since insula started (`vaultHandleState` stays `awaiting`) |
 | `ok` | otherwise |
 
 Per-provider failures never change the module status: most providers lack

@@ -40,6 +40,7 @@ mod replaced_records;
 mod request_scheduling;
 mod stored_keys;
 mod two_sign_ins;
+mod vault_recognition;
 mod waits;
 
 fn handle(id: &str) -> CredentialHandle {

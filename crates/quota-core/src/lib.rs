@@ -133,7 +133,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use credential_source::{CredentialSource, VaultGetError};
+use credential_source::{CredentialSource, ScopedInventory, VaultGetError};
 use health::HealthSnapshot;
 use model::ProviderUsage;
 use provider::{CredentialHandle, FetchAttempt, UsageProvider};
@@ -1479,6 +1479,7 @@ impl Registry {
             let vault_unconfirmed = vault.as_ref().is_some_and(|listing| {
                 !listing.no_vault_here()
                     && (listing.handle_state() != vault_handles::VaultHandleState::Answered
+                        || listing.unrecognised()
                         || listing.listing_generation() != store.vault_listing_generation)
             });
             let enumerated_ok: Vec<bool> = self
@@ -2054,21 +2055,22 @@ impl Registry {
         };
 
         let mut authoritative_vault_install = false;
+        let mut recognised_again = false;
         let mut reactivated_ids = HashSet::new();
         if let (Some(source), Some(loader)) = (
             self.credential_source.as_ref(),
             self.vault_handle_loader.as_ref(),
         ) {
-            let listing = if slept {
-                source.refresh_scoped_after_sleep().await
-            } else {
-                source.refresh_scoped().await
-            };
-            match listing {
-                Some(Ok(snapshot)) => {
+            match source.refresh_inventory(slept).await {
+                Some(Ok(ScopedInventory::Recognised(snapshot))) => {
+                    let was_unrecognised = loader.unrecognised();
                     let installed = loader.install_snapshot(snapshot, turn_start);
                     authoritative_vault_install = installed.authoritative;
+                    recognised_again = was_unrecognised && installed.authoritative;
                     reactivated_ids = installed.reactivated_ids;
+                }
+                Some(Ok(ScopedInventory::Unrecognised(snapshot))) => {
+                    loader.note_unrecognised(snapshot, turn_start);
                 }
                 // No credential module on this daemon: there is no vault
                 // inventory here, so a loader still waiting for its first answer
@@ -2218,6 +2220,20 @@ impl Registry {
                         slot.next_due_at,
                         turn_start,
                     ) else {
+                        if recognised_again
+                            && row.state != "needs_reauth"
+                            && (slot.unread_vault_count > 0 || running(&key))
+                        {
+                            // The credential can be reached again even at the
+                            // same record version. Keep any provider rate limit.
+                            slot.wish_for_poll_at(turn_start);
+                            store.publish_if_current(
+                                &key,
+                                slot.incarnation,
+                                slot.attempt_sequence,
+                                slot,
+                            );
+                        }
                         continue;
                     };
                     slot.last_accelerated_listed_version = acceleration
