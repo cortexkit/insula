@@ -124,173 +124,92 @@ const LEGACY_JOURNAL: &str = r#"[
   }
 ]"#;
 
-fn listed(credits: &[(&str, DateTime<Utc>)]) -> CreditsSnapshot {
-    CreditsSnapshot {
-        available: credits
-            .iter()
-            .map(|(id, expires_at)| ResetCredit {
-                id: (*id).into(),
-                expires_at: *expires_at,
-            })
-            .collect(),
-        reported_available_count: credits.len() as u64,
-        available_expiries: credits.iter().map(|(_, expires_at)| *expires_at).collect(),
-    }
-}
-
 async fn automatic_credit_tick(
     coordinator: &ResetCoordinator,
     server: &Server,
-    credit_id: &str,
-) -> ResetTickResult {
-    let now = Utc::now();
+    credit: &str,
+) -> crate::saved_resets::OrderResult {
+    use crate::saved_resets::{Gate, HeldReset, OrderedUse, Why};
+    let open: Gate = Arc::new(|| true);
+    let request = server.request();
     coordinator
-        .process_tick(
+        .send_automatic(
+            CODEX_PROVIDER,
             ACCOUNT,
-            ResetTickInput {
-                armed: true,
-                now,
-                earliest_expiry: Some(now + chrono::Duration::minutes(10)),
-                credit_id: Some(credit_id.into()),
-                credits: listed(&[]),
-                auto_use_resets_secs: 3600,
-                account_wall_min_reset_secs: 0,
-                account_wall_redemption_lift: None,
-                facts: UsageFacts {
-                    raw_percents: vec![50.0],
-                    any_used_floor: true,
-                    at_wall: false,
-                    wall_clear: true,
-                    limit_window_without_reset: false,
-                    wall_lifts_at: None,
+            &OrderedUse::New {
+                reset: HeldReset {
+                    id: credit.into(),
+                    kind: None,
+                    ends_at: None,
+                    usable: true,
+                    left: 1,
+                    first_request_id: None,
                 },
-                elapsed_since_attempt_start: Duration::ZERO,
+                why: Why::WorkWouldStop,
             },
-            &ReqwestResetTransport::new(crate::http::provider_client()),
-            &server.request(),
+            &open,
+            crate::scheduler_now() + Duration::from_secs(30),
+            |id, credit| async move {
+                let transport = ReqwestResetTransport::new(crate::http::provider_client());
+                let body = transport
+                    .consume_manual(&request, &id, Some(&credit))
+                    .await
+                    .map_err(|error| automatic::SendError::from_failure(&error))?;
+                normalize_consume_response(&body).map_err(|_| automatic::SendError::InDoubt)
+            },
         )
         .await
 }
 
 #[tokio::test]
-async fn codex_reset_credit_id_survives_automatic_retry_after_restart() {
+async fn a_legacy_codex_pending_record_must_be_finished_by_hand() {
+    use crate::saved_resets::OrderResult;
     let (_temp, journal) = journal();
-    let first = ResetCoordinator::new(journal.clone()).unwrap();
-    let failing = Server::new(503, "unavailable").await;
-    let pending = automatic_credit_tick(&first, &failing, "credit-original").await;
-    assert!(pending.consume_attempted && pending.pending);
-    let original = failing.only_payload();
-    assert_eq!(original["credit_id"], "credit-original");
-    drop(first);
-
-    let restarted =
-        ResetCoordinator::new(RedemptionJournal::new(journal.path().to_path_buf())).unwrap();
-    let accepting = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
-    // The latest inventory offers a different credit, not the one already sent.
-    let retried = automatic_credit_tick(&restarted, &accepting, "credit-current").await;
-    assert_eq!(accepting.only_payload(), original);
-    assert_eq!(retried.outcome, Some(ConsumeOutcome::AlreadyRedeemed));
-    let records: serde_json::Value =
-        serde_json::from_slice(&fs::read(journal.path()).unwrap()).unwrap();
-    assert_eq!(records.as_array().unwrap().len(), 1);
-    assert_eq!(records[0]["attempt_count"], 2);
-    assert!(records[0].get("codex_credit_id").is_none());
-}
-
-/// The first request may never have arrived. While its credit is still listed,
-/// the repeat may be what uses it, so it goes out only where a new use would, and
-/// ten minutes after every other request. An older record names no credit, and
-/// then OpenAI would choose one.
-#[tokio::test]
-async fn a_repeat_that_could_use_a_credit_needs_what_a_new_use_needs() {
-    for named in [Some("credit-a"), None] {
-        let (_temp, journal) = journal();
-        let now = Utc::now();
-        let write = |other_minutes_ago: i64| {
-            let at = |minutes| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
-            let mut lost = serde_json::json!({"account_id": ACCOUNT, "redeem_request_id": "lost",
-                "created_at": at(12), "last_attempt_at": at(12), "attempt_count": 1,
-                "status": "pending", "outcome": null});
-            if let Some(credit) = named {
-                lost["codex_credit_id"] = credit.into();
-            }
-            let other = at(other_minutes_ago);
-            let pressed = serde_json::json!({"account_id": "other", "redeem_request_id": ID,
-                "created_at": other, "last_attempt_at": other, "attempt_count": 1,
-                "status": "resolved", "outcome": "reset", "resolved_at": other, "manual": true});
-            let records = serde_json::json!([lost, pressed]).to_string();
-            fs::write(journal.path(), records).unwrap();
-        };
-        let server = Server::new(200, r#"{"code":"reset"}"#).await;
-        let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
-        let tick = |ends_in: chrono::Duration| {
-            let ends_at = now + ends_in;
-            let input = ResetTickInput {
-                armed: true,
-                now,
-                earliest_expiry: Some(ends_at),
-                credit_id: Some("credit-a".into()),
-                credits: listed(&[("credit-a", ends_at)]),
-                auto_use_resets_secs: 3600,
-                account_wall_min_reset_secs: 0,
-                account_wall_redemption_lift: None,
-                facts: UsageFacts {
-                    raw_percents: vec![5.0],
-                    any_used_floor: true,
-                    at_wall: false,
-                    wall_clear: true,
-                    limit_window_without_reset: false,
-                    wall_lifts_at: None,
-                },
-                elapsed_since_attempt_start: Duration::ZERO,
-            };
-            let (coordinator, server) = (&coordinator, &server);
-            async move {
-                let transport = ReqwestResetTransport::new(crate::http::provider_client());
-                coordinator
-                    .process_tick(ACCOUNT, input, &transport, &server.request())
-                    .await
-            }
-        };
-
-        // The account has room and the credit lasts for days. Then the credit ends
-        // soon, but somebody used another account's a minute ago.
-        for (other_minutes_ago, ends_in) in [
-            (11, chrono::Duration::days(5)),
-            (1, chrono::Duration::minutes(10)),
-        ] {
-            write(other_minutes_ago);
-            let before = journal.records().unwrap();
-            let result = tick(ends_in).await;
-            assert!(result.pending && !result.consume_attempted, "{named:?}");
-            assert_eq!(server.count(), 0, "{named:?} {other_minutes_ago}");
-            assert_eq!(journal.records().unwrap(), before, "{named:?}");
-        }
-
-        write(11);
-        let result = tick(chrono::Duration::minutes(10)).await;
-        assert_eq!(result.outcome, Some(ConsumeOutcome::Reset), "{named:?}");
-        assert_eq!(server.only_payload()["redeem_request_id"], "lost");
-    }
-}
-
-#[tokio::test]
-async fn codex_reset_credit_id_is_omitted_when_retrying_a_legacy_pending_record() {
-    let (_temp, journal) = journal();
+    let journal = journal.with_resolution_time(now());
     fs::write(
         journal.path(),
         r#"[{"account_id":"synthetic-account","redeem_request_id":"legacy-auto-0001",
              "created_at":"2026-07-01T11:59:00Z","status":"pending","outcome":null}]"#,
     )
     .unwrap();
-    let coordinator = ResetCoordinator::new(journal).unwrap();
-    let server = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
-    let result = automatic_credit_tick(&coordinator, &server, "credit-current").await;
-    assert_eq!(result.outcome, Some(ConsumeOutcome::AlreadyRedeemed));
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    let server = Server::new(200, r#"{"code":"reset"}"#).await;
+    assert!(matches!(
+        automatic_credit_tick(&coordinator, &server, "credit-current").await,
+        OrderResult::HeldBack(_)
+    ));
+    assert!(coordinator
+        .unfinished(CODEX_PROVIDER, Utc::now())
+        .unwrap()
+        .is_empty());
+    assert_eq!(server.count(), 0);
+    let pending = journal.records().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].status, JournalStatus::Pending);
+
+    let bounds = coordinator
+        .automatic_bounds(CODEX_PROVIDER, [ACCOUNT, "other"].into_iter(), Utc::now())
+        .unwrap();
+    assert!(bounds.refusal(ACCOUNT, Utc::now()).is_some());
+    assert!(bounds.refusal("other", Utc::now()).is_none());
+
+    assert_eq!(
+        redeem(&coordinator, &server, ID).await.result.unwrap().0,
+        ConsumeOutcome::Reset
+    );
     assert_eq!(
         server.only_payload(),
-        serde_json::json!({"redeem_request_id": "legacy-auto-0001"}),
+        serde_json::json!({"redeem_request_id":"legacy-auto-0001"})
     );
+    assert_eq!(
+        journal.records().unwrap()[0].status,
+        JournalStatus::Resolved
+    );
+    assert!(matches!(
+        automatic_credit_tick(&coordinator, &server, "credit-new").await,
+        OrderResult::Used { .. }
+    ));
+    assert_eq!(server.count(), 2);
 }
 
 #[tokio::test]
@@ -312,13 +231,18 @@ async fn codex_reset_credit_id_is_omitted_for_a_press_without_a_known_credit() {
 async fn codex_reset_credit_id_is_replayed_when_a_manual_press_resumes_an_automatic_spend() {
     let (_temp, journal) = journal();
     let at = now() - chrono::Duration::seconds(SPEND_BOUND_SECS + 1);
-    let Reservation::New(original) = journal
-        .reserve_with_credit(ACCOUNT, at, Some("credit-original"), false)
-        .unwrap()
-    else {
-        panic!("the automatic reservation must be new");
-    };
-    journal.record_attempt(ACCOUNT, &original, at).unwrap();
+    let original = "earlier-automatic-request";
+    fs::write(
+        journal.path(),
+        serde_json::json!([{
+            "account_id": ACCOUNT, "redeem_request_id": original,
+            "created_at": at.to_rfc3339(), "last_attempt_at": at.to_rfc3339(),
+            "attempt_count": 1, "status": "pending", "codex_credit_id": "credit-original",
+            "automatic": "before_expiry"
+        }])
+        .to_string(),
+    )
+    .unwrap();
     let coordinator = ResetCoordinator::new(journal).unwrap();
     let server = Server::new(200, r#"{"code":"already_redeemed"}"#).await;
     assert_eq!(
@@ -414,32 +338,6 @@ async fn after_a_refusal_the_next_press_names_the_credit_that_ends_first_then() 
     );
 }
 
-/// A refused press has no answer to fetch. `codex.auto_use_resets` must not send it
-/// again on every poll, and after 30 minutes it uses the credit that is listed then.
-#[tokio::test]
-async fn the_older_setting_does_not_repeat_a_press_that_was_refused() {
-    for (minutes_ago, sends) in [(5, false), (31, true)] {
-        let (_temp, journal) = journal();
-        let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
-        let refusing = Server::new(400, "no such credit").await;
-        let at = Utc::now() - chrono::Duration::minutes(minutes_ago);
-        let refused = press(&coordinator, &refusing, ID, Some("credit-a"), at).await;
-        assert!(refused.result.is_err());
-
-        let accepting = Server::new(200, r#"{"code":"reset"}"#).await;
-        automatic_credit_tick(&coordinator, &accepting, "credit-b").await;
-        assert_eq!(accepting.count(), usize::from(sends), "{minutes_ago}");
-        if sends {
-            let payload = accepting.only_payload();
-            assert_eq!(payload["credit_id"], "credit-b");
-            assert_ne!(payload["redeem_request_id"], ID);
-            let pending = JournalStatus::Pending;
-            let records = journal.records().unwrap();
-            assert!(records.iter().all(|record| record.status != pending));
-        }
-    }
-}
-
 /// The same for a request of insula's own, also through the Codex CLI's sign-in:
 /// its credit is gone from the list, and a repeat could only be refused again.
 #[tokio::test]
@@ -521,16 +419,6 @@ async fn saved_reset_resend_after_restart_returns_stored_outcome_without_second_
         ID,
         "the client id is the durable redeem id"
     );
-    restarted
-        .journal
-        .inspect_account(ACCOUNT, now() + chrono::Duration::days(30))
-        .unwrap();
-    assert_eq!(redeem(&restarted, &server, ID).await.result, Ok(decided));
-    assert_eq!(
-        server.count(),
-        1,
-        "automatic pruning must preserve manual replay ids"
-    );
 }
 
 #[tokio::test]
@@ -603,24 +491,7 @@ async fn saved_reset_ignores_sibling_headroom_and_provider_floor() {
         .resolve("sibling", "sibling-request", ConsumeOutcome::Reset)
         .unwrap();
     let coordinator = ResetCoordinator::new(journal).unwrap();
-    coordinator.observe_headroom(
-        "sibling",
-        &UsageFacts {
-            raw_percents: vec![5.0],
-            any_used_floor: true,
-            at_wall: false,
-            wall_clear: true,
-            limit_window_without_reset: false,
-            wall_lifts_at: None,
-        },
-        true,
-        None,
-        Instant::now(),
-    );
     let server = Server::new(200, r#"{"code":"reset"}"#).await;
-    assert!(coordinator
-        .sibling_with_headroom(ACCOUNT, Instant::now())
-        .is_some());
     assert_eq!(
         redeem(&coordinator, &server, ID)
             .await
@@ -638,20 +509,28 @@ fn saved_reset_manual_reservation_blocks_automatic_bound_and_floor() {
     journal
         .resolve(ACCOUNT, ID, ConsumeOutcome::NoCredit)
         .unwrap();
-    assert_eq!(
-        journal.reserve(ACCOUNT, now()).unwrap(),
-        Reservation::SpendBound
-    );
-    assert!(matches!(
-        journal.reserve("other", now()).unwrap(),
-        Reservation::ProviderFloor(_)
-    ));
-    assert!(matches!(
-        journal
-            .reserve(ACCOUNT, now() + chrono::Duration::minutes(30))
-            .unwrap(),
-        Reservation::New(_)
-    ));
+    let coordinator = ResetCoordinator::new(journal).unwrap();
+    let keys = [ACCOUNT, "other"];
+    let bound = |elapsed| {
+        coordinator
+            .automatic_bounds(
+                CODEX_PROVIDER,
+                keys.into_iter(),
+                now() + chrono::Duration::minutes(elapsed),
+            )
+            .unwrap()
+    };
+    assert!(bound(0).refusal(ACCOUNT, now()).is_some());
+    assert!(bound(0).refusal("other", now()).is_some());
+    assert!(bound(10)
+        .refusal("other", now() + chrono::Duration::minutes(10))
+        .is_none());
+    assert!(bound(29)
+        .refusal(ACCOUNT, now() + chrono::Duration::minutes(29))
+        .is_some());
+    assert!(bound(30)
+        .refusal(ACCOUNT, now() + chrono::Duration::minutes(30))
+        .is_none());
 }
 
 #[tokio::test]
@@ -806,41 +685,11 @@ async fn external_audit_a_stale_pending_retry_respects_a_newer_redemptions_spend
     assert_eq!(retry.result, Err(SavedResetError::RecentlySpent(now)));
     assert!(!retry.consume_attempted);
 
-    // An armed tick for the same account, which is not at its wall and has
-    // no credit about to expire: nothing here calls for a redemption.
-    let tick = coordinator
-        .process_tick(
-            ACCOUNT,
-            ResetTickInput {
-                armed: true,
-                now,
-                earliest_expiry: None,
-                credit_id: None,
-                credits: listed(&[]),
-                auto_use_resets_secs: 3600,
-                account_wall_min_reset_secs: 0,
-                account_wall_redemption_lift: None,
-                facts: UsageFacts {
-                    raw_percents: vec![5.0],
-                    any_used_floor: true,
-                    at_wall: false,
-                    wall_clear: true,
-                    limit_window_without_reset: false,
-                    wall_lifts_at: None,
-                },
-                elapsed_since_attempt_start: Duration::ZERO,
-            },
-            &transport,
-            &server.request(),
-        )
-        .await;
-    assert_eq!(
-        server.count(),
-        0,
-        "a consume POST was sent inside the spend bound of the newer redemption \
-         (consume_attempted={})",
-        tick.consume_attempted
-    );
+    let bounds = coordinator
+        .automatic_bounds(CODEX_PROVIDER, std::iter::once(ACCOUNT), now)
+        .unwrap();
+    assert!(bounds.refusal(ACCOUNT, now).is_some());
+    assert_eq!(server.count(), 0);
 }
 
 #[tokio::test]

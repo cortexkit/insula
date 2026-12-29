@@ -228,8 +228,6 @@ pub struct FetchAttempt {
     /// the provider was asked and reports none while the entry states nothing
     /// else.
     pub pools: Option<Vec<Pool>>,
-    /// The slot may relax raw percentages only while this success remains fresh.
-    pub relax_eligible: bool,
     pub credential_resolution: CredentialResolution,
     pub(crate) vault_failure: Option<VaultGetError>,
     /// Origin when the lane can use more than one kind of credential.
@@ -287,7 +285,6 @@ impl FetchAttempt {
             account_info: None,
             saved_resets: None,
             pools: None,
-            relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             vault_failure: None,
             credential_kind: None,
@@ -315,7 +312,6 @@ impl FetchAttempt {
             account_info: None,
             saved_resets: None,
             pools: None,
-            relax_eligible: false,
             credential_resolution: CredentialResolution::Verified,
             vault_failure: None,
             credential_kind: None,
@@ -396,7 +392,6 @@ impl FetchAttempt {
             account_info: None,
             saved_resets: None,
             pools: None,
-            relax_eligible: false,
             credential_resolution: CredentialResolution::Unverified,
             vault_failure: Some(error),
             credential_kind: None,
@@ -484,28 +479,6 @@ impl FetchAttempt {
         self
     }
 
-    /// Record that a banked-reset tick found this account eligible for read-time
-    /// relaxation.
-    ///
-    /// **This is not a general-purpose flag, and a provider should not reach for
-    /// it.** Setting it true makes the read path publish `usedPercent: 0` for an
-    /// account whose real usage is higher, moving the reported figure to
-    /// `rawUsedPercent`. Consumers pace on the zero, so an unearned true tells a
-    /// router that an exhausted account is idle.
-    ///
-    /// The only thing entitled to set it is a reset tick that established every
-    /// condition in `codex_resets::reporting_eligible` — armed, below the wall,
-    /// no consume attempted this tick, nothing pending in the journal, and the
-    /// journal writable. Passing a bare `true` from anywhere else asserts all
-    /// five without having checked any.
-    ///
-    /// The type cannot enforce that, which is why it is said here: the value
-    /// arrives as a `bool` and every caller looks identical at this boundary.
-    pub fn with_relax_eligible(mut self, relax_eligible: bool) -> Self {
-        self.relax_eligible = relax_eligible;
-        self
-    }
-
     /// Adapt an existing single-credential provider body while preserving its
     /// normalization and error mapping. The refresher still rebuilds the served
     /// entry from this envelope.
@@ -531,7 +504,6 @@ impl FetchAttempt {
                     account_info,
                     saved_resets,
                     pools: entry.spend,
-                    relax_eligible: false,
                     credential_resolution: CredentialResolution::Verified,
                     vault_failure: None,
                     credential_kind: None,
@@ -582,13 +554,6 @@ pub trait UsageProvider: Send + Sync {
         )
     }
 
-    /// Accounts for which this provider sent an automatic saved-reset request
-    /// since the last call. The scheduler polls them at once: the held reading
-    /// is from before the reset, and reply readings can't replace it.
-    fn take_redeemed_accounts(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     /// The journal that every use of this provider's saved resets goes through,
     /// opened when it's first needed. `None` for a provider without saved
     /// resets, or when the journal can't be used.
@@ -603,12 +568,6 @@ pub trait UsageProvider: Send + Sync {
         _order: crate::saved_resets::SavedResetOrder,
     ) -> crate::saved_resets::OrderResult {
         crate::saved_resets::OrderResult::Failed
-    }
-
-    /// The saved resets that this provider's older settings used since the last
-    /// call, for the notice to the person.
-    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
-        Vec::new()
     }
 
     /// Whether this provider authenticates with a web session cookie, which it

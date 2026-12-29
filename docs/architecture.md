@@ -27,7 +27,7 @@ The library. Its public entry point is `Registry` in
 | `codex_resets.rs` | the banked-reset policy and the redemption journal |
 | `model.rs`, `money.rs` | wire types re-exported from `cortexkit-provider-usage`, and exact money amounts |
 | `http.rs`, `env.rs`, `text.rs`, `json_scan.rs`, `subprocess.rs` | shared request, error-excerpt, environment, file and parsing helpers |
-| `config.rs` | `QuotaConfig` (including `codex.auto_use_resets`, `codex.redeem_on_account_wall_min_reset_secs` and `claude.auto_use_resets`, and per provider `saved_resets`), the `LiveQuotaConfig` handle every consumer reads at the moment it decides, and the `ConfigReloader` that keeps it in step with the file |
+| `config.rs` | `QuotaConfig` (including each provider's saved-reset choice), the `LiveQuotaConfig` handle every consumer reads at the moment it decides, and the `ConfigReloader` that keeps it in step with the file |
 | `saved_resets.rs`, `saved_resets/` | The one rule for using saved resets by itself, for ChatGPT and Claude: the settings, what insula's own poll of an account says, the pure decision, and the desk that polls, decides and sends. The provider's part is in `codex_automatic.rs` and `anthropic_automatic.rs`, the journal's in `codex_resets/automatic.rs` |
 | `wire_sanity.rs`, `unread_keys.rs` | internal-consistency rules for published windows, and logging of response fields no adapter reads |
 
@@ -248,8 +248,7 @@ observer, which fans changes out to quota samples and `usage.watch` notices.
 mutex and never waits on a fetch. It selects a reading per verified account or
 seat, emits separate credential lines for unnamed deposits, and preserves the
 unnamed fallback for unresolved sign-ins and local lanes. It adds the vault
-id's suffix and the listing's equality marker, adjusts published limits where
-enabled saved resets make more quota available, computes
+id's suffix and the listing's equality marker, computes
 `completeProviders`, and returns the envelope. `usage.drops` pages the drop
 ring. `health.check` combines `Registry::health()` with the vault client's and
 the serving counters into the status, detail and metrics described in

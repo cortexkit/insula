@@ -218,20 +218,6 @@ pub fn rfc3339_canonical(timestamp: chrono::DateTime<chrono::Utc>) -> String {
     timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false)
 }
 
-/// Apply the banked-reset relaxation to an entry about to be published, if this
-/// slot has earned it.
-///
-/// The eligibility test lives here rather than at the call sites deliberately.
-/// This transform publishes a zero where the provider reported real usage, so a
-/// caller that applies it without the gate tells consumers an exhausted account
-/// is idle. With the check outside, that mistake is a missing `if` at a new call
-/// site and compiles cleanly; with it inside, the transform cannot be reached
-/// without the slot being consulted.
-///
-/// Both conditions matter. `relax_eligible` records that the fetch which
-/// produced this entry had banked credits and had not spent one; `is_fresh`
-/// bounds how long that finding is trusted, because a stale slot's eligibility
-/// describes an observation that may no longer hold.
 /// Disclose that an entry is a preserved reading served through a failure.
 ///
 /// Stamped in the same walk as `fetched_at`, which is the ONE place every
@@ -387,31 +373,6 @@ fn withhold_expired_reading(
         .map(|program| causes::UsageCause::NoRecentReading { program }.to_wire(None));
     slot.entry = Some(entry);
     slot.status = SlotStatus::Degraded;
-}
-
-fn relax_usage_for_read(entry: &mut ProviderUsage, slot: &ProviderSlot, read_now: Instant) {
-    if !(slot.relax_eligible && slot.is_fresh(read_now)) {
-        return;
-    }
-    let Some(usage) = entry.usage.as_mut() else {
-        return;
-    };
-    // The effective percent consumers pace on becomes 0 (a banked reset
-    // guarantees the window resets before the wall), while the
-    // provider-reported truth moves to `raw_used_percent` so human-facing
-    // UIs can show real usage alongside the effective number. Windows
-    // already at 0 stay un-annotated: there is no divergence to surface.
-    //
-    // Enumerated through the shared helper so a slot added to the wire type
-    // cannot be missed here: publishing a raw percent as the effective one
-    // would have a consumer pace against a wall this account's credits are
-    // about to remove.
-    for window in model::windows_mut(usage) {
-        if window.used_percent != 0.0 {
-            window.raw_used_percent = Some(window.used_percent);
-            window.used_percent = 0.0;
-        }
-    }
 }
 
 /// A constant, arbitrary ordering key for a credential handle.
@@ -823,12 +784,10 @@ impl Registry {
         let vault_handle_loader = Arc::new(vault_handles::VaultHandleLoader::default());
         let mut registry = Self::new(vec![
             Box::new(codex::CodexProvider::new_with_handle_loader(
-                config.clone(),
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
             )),
             Box::new(anthropic::AnthropicProvider::new_with_handle_loader(
-                config.clone(),
                 credential_source.clone(),
                 Arc::clone(&vault_handle_loader),
             )),
@@ -1042,18 +1001,12 @@ impl Registry {
         registry
     }
 
-    /// Whether Codex uses saved resets by itself, by the shared rule or by the
-    /// older settings. Its polls then keep their normal pace, because reply
-    /// readings can't decide a use.
+    /// Codex polls keep their normal pace when automatic resets are on:
+    /// reply readings can't decide a use.
     pub(crate) fn codex_resets_armed(&self) -> bool {
-        self.live_config.as_ref().is_some_and(|config| {
-            config.codex().is_enabled()
-                || config
-                    .saved_reset_policy(codex::PROVIDER_NAME)
-                    .rule()
-                    .choice
-                    .before_expiry()
-        })
+        self.live_config
+            .as_ref()
+            .is_some_and(|config| config.saved_reset_use(codex::PROVIDER_NAME).before_expiry())
     }
 
     /// The live config this registry's providers read, if it was built with one.
@@ -1544,17 +1497,9 @@ impl Registry {
             (store.snapshot(), enumerated_ok, vault, number)
         };
         let vault = vault.as_ref();
-        // The published figure is OpenAI's own unless `codex.auto_use_resets` is
-        // on and `codex.saved_resets` is absent. Checked here too, because a poll
-        // from before a change of the settings may still carry the relaxation.
-        let codex_unrelaxed = self
-            .live_config
-            .as_ref()
-            .is_some_and(|config| !config.codex().is_enabled());
         let read_at = chrono::Utc::now();
         for (key, slot) in &mut snapshot {
             withhold_expired_reading(key, slot, read_at);
-            slot.relax_eligible &= !(codex_unrelaxed && key.provider == codex::PROVIDER_NAME);
             // Read before the mutable borrow: the disclosure describes the SLOT,
             // and the entry it lands on is a clone of an earlier successful read.
             // The WALL reading taken at the success, not a monotonic age added to
@@ -1740,7 +1685,6 @@ impl Registry {
                             entry.account = None;
                             entry.person_id = None;
                             name_entry_lane(&mut entry, key, slot, vault);
-                            relax_usage_for_read(&mut entry, slot, read_now);
                             out.push(entry);
                             // An ended record can have a verdict straight from
                             // the listing before the first fetch is admitted.
@@ -1807,7 +1751,6 @@ impl Registry {
                         entry.account = None;
                         entry.person_id = None;
                         name_entry_lane(&mut entry, primary_key, primary, vault);
-                        relax_usage_for_read(&mut entry, primary, read_now);
                         out.push(entry);
                     }
                 }
@@ -1999,7 +1942,6 @@ impl Registry {
                     entry.account = Some(Self::published_account_in(vault, name, &account_id));
                     entry.person_id = person_id;
                     name_entry_lane(&mut entry, key, slot, vault);
-                    relax_usage_for_read(&mut entry, slot, read_now);
                     out.push(entry);
                 }
             }
@@ -2251,14 +2193,6 @@ impl Registry {
             if slept {
                 let due = turn_start + refresh::AFTER_SLEEP;
                 store.mark_healthy_due(turn_start, due, self.codex_resets_armed(), running);
-            }
-            for provider in &self.providers {
-                for account in provider.fetcher.take_redeemed_accounts() {
-                    store.mark_account_due(&provider.name, &account, turn_start);
-                }
-                for used in provider.fetcher.take_automatic_uses() {
-                    self.saved_resets.announce(used);
-                }
             }
             if authoritative_vault_install {
                 for (key, mut slot) in store.snapshot() {

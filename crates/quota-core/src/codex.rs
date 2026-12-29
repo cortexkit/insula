@@ -53,11 +53,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::codex_resets::{
-    account_wall_redemption_lift, normalize_credits, response_now, withheld_line,
-    CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport, ResetCoordinator, ResetCredit,
-    ResetRequest, ResetTickInput, ResetTickLogger, ResetTransport, UsageFacts,
+    normalize_credits, response_now, CreditsHttpResponse, CreditsSnapshot, ReqwestResetTransport,
+    ResetCoordinator, ResetRequest, ResetTransport,
 };
-use crate::config::{CodexConfig, LiveQuotaConfig};
 use crate::credential_source::{CredentialSource, VaultCredential};
 use crate::model::{Amount, Pool, PoolBasis, PoolFunding};
 use crate::moment::Moment;
@@ -76,7 +74,6 @@ pub const PROVIDER_NAME: &str = "codex";
 const DEFAULT_BASE: &str = "https://chatgpt.com/backend-api";
 const USAGE_PATH: &str = "/wham/usage";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const ARMED_USAGE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Resolved credentials for the usage call.
 #[derive(Clone, PartialEq)]
@@ -425,7 +422,7 @@ struct RateLimit {
     secondary_window: Option<WindowSnapshot>,
     /// The upstream's own statement that this account's limit is reached, and
     /// the ONLY thing that puts a Codex account at its wall for the banked-reset
-    /// policy (see `UsageFacts::from_usage`). Absent and `null` both decode to
+    /// policy. Absent and `null` both decode to
     /// `None`, which is read as not at the wall: no credit is spent on it.
     #[serde(default)]
     limit_reached: Option<bool>,
@@ -702,7 +699,7 @@ pub struct CodexUsageSnapshot {
     pub monthly_limit_wanted: bool,
 }
 
-/// Normalize a full `/wham/usage` JSON body without relaxing any percentages.
+/// Normalize a full `/wham/usage` JSON body.
 pub fn normalize_usage_snapshot(body: &[u8]) -> Result<CodexUsageSnapshot, FetchError> {
     let response: UsageResponse = crate::unread_keys::decode_reporting_unread(PROVIDER_NAME, body)
         .map_err(|e| FetchError::Decode(format!("usage response not decodable: {e}")))?;
@@ -904,23 +901,7 @@ pub(crate) fn normalize_credits_tick(
     })
 }
 
-pub(crate) fn unarmed_usage_attempt(
-    observed: Option<AccountObservation>,
-    source: &str,
-    snapshot: CodexUsageSnapshot,
-    read_at: DateTime<Utc>,
-) -> FetchAttempt {
-    usage_attempt(observed, source, snapshot, read_at)
-}
-
 /// Build a successful attempt from a usage snapshot, carrying its credit pools.
-///
-/// Every success path goes through here rather than calling
-/// `FetchAttempt::success` directly. The armed path returns from six places
-/// depending on how far the reset coordinator gets, and attaching pools at each
-/// one would make the field appear and disappear by code path -- a consumer
-/// would read that as an account gaining and losing its credit product between
-/// polls, which is the one thing a balance must never do.
 ///
 /// `read_at` is when the usage reply arrived. The poll can wait seconds longer
 /// for the saved resets, and a model reply that reports newer usage meanwhile
@@ -951,50 +932,23 @@ pub(crate) fn usage_attempt(
     attempt
 }
 
-pub(crate) fn reset_trigger_credit(
-    credits: &CreditsSnapshot,
-    now: DateTime<Utc>,
-) -> Option<&ResetCredit> {
-    credits.earliest_usable_credit(now)
-}
-
-fn reset_credentials_eligible(config: &CodexConfig, credentials: &CodexCredentials) -> bool {
-    config.is_enabled()
-        && credentials.is_oauth
-        && credentials
-            .account_id
-            .as_deref()
-            .is_some_and(|account_id| !account_id.trim().is_empty())
-}
-
 /// The codex usage provider.
 pub struct CodexProvider {
     http: reqwest::Client,
-    /// The live config handle, shared with the reloader. Read on every
-    /// decision, never copied into the provider: a copy would keep spending
-    /// banked resets after the operator set `auto_use_resets` to 0.
-    reset_config: LiveQuotaConfig,
     reset_transport: Arc<dyn ResetTransport>,
-    /// Built on the first turn that finds resets armed, then kept for the
-    /// life of the process, so arming at runtime needs no restart and a host
-    /// that never arms never touches the redemption journal. A build failure
-    /// is kept too: a journal directory that cannot be written is not retried
-    /// every turn, and each armed tick reports it instead.
+    // Open the journal only when the shared rule or a manual request needs it.
     reset_coordinator: std::sync::OnceLock<Result<Arc<ResetCoordinator>, String>>,
     credential_source: Option<Arc<dyn CredentialSource>>,
     handle_loader: Arc<VaultHandleLoader>,
     codex_home_override: Option<PathBuf>,
     #[cfg(test)]
     vault_base_override: Option<String>,
-    reset_tick_logger: ResetTickLogger,
     /// Each person's last readable workspace credit-limit pool, so a reading
     /// whose limit couldn't be parsed keeps it rather than dropping it (see
     /// [`CodexUsageSnapshot::spend_control_unreadable`]). Process memory only.
     last_budget: std::sync::Mutex<std::collections::HashMap<monthly_limit::SeatPerson, Pool>>,
     /// Monthly credit limits read from their own endpoint.
     monthly_limits: Arc<monthly_limit::MonthlyLimits>,
-    /// Uses by the older settings, until the registry takes them.
-    automatic_uses: std::sync::Mutex<Vec<crate::saved_resets::AutomaticUse>>,
     /// What each sign-in's newest poll listed, for a press by hand: the
     /// journal's key of the seat, the credits, and how far OpenAI's clock is
     /// ahead. By sign-in, because two people of one workspace that is published
@@ -1003,9 +957,6 @@ pub struct CodexProvider {
     held_credits: std::sync::Mutex<
         std::collections::HashMap<String, (String, CreditsSnapshot, chrono::Duration)>,
     >,
-    /// Accounts for which the older settings sent a use, until the registry
-    /// takes them; see [`UsageProvider::take_redeemed_accounts`].
-    redeemed: std::sync::Mutex<Vec<String>>,
 }
 
 impl CodexProvider {
@@ -1036,40 +987,27 @@ impl CodexProvider {
             auth_failure,
         }
     }
-    pub fn new(
-        reset_config: impl Into<LiveQuotaConfig>,
-        credential_source: Option<Arc<dyn CredentialSource>>,
-    ) -> Self {
-        Self::new_with_handle_loader(
-            reset_config,
-            credential_source,
-            Arc::new(VaultHandleLoader::default()),
-        )
+    pub fn new(credential_source: Option<Arc<dyn CredentialSource>>) -> Self {
+        Self::new_with_handle_loader(credential_source, Arc::new(VaultHandleLoader::default()))
     }
 
     pub(crate) fn new_with_handle_loader(
-        reset_config: impl Into<LiveQuotaConfig>,
         credential_source: Option<Arc<dyn CredentialSource>>,
         handle_loader: Arc<VaultHandleLoader>,
     ) -> Self {
         let http = crate::http::provider_client();
-        let live_config: LiveQuotaConfig = reset_config.into();
         Self {
             reset_transport: Arc::new(ReqwestResetTransport::new(http.clone())),
             http,
-            reset_config: live_config,
             reset_coordinator: std::sync::OnceLock::new(),
             credential_source,
             handle_loader,
             codex_home_override: None,
             #[cfg(test)]
             vault_base_override: None,
-            reset_tick_logger: ResetTickLogger::default(),
             last_budget: std::sync::Mutex::new(std::collections::HashMap::new()),
             monthly_limits: Arc::default(),
-            automatic_uses: std::sync::Mutex::default(),
             held_credits: std::sync::Mutex::default(),
-            redeemed: std::sync::Mutex::default(),
         }
     }
 
@@ -1120,40 +1058,17 @@ impl CodexProvider {
     /// transport, the coordinator and the Codex home are substituted.
     #[cfg(test)]
     pub(crate) fn new_for_test(
-        reset_config: impl Into<LiveQuotaConfig>,
         credential_source: Option<Arc<dyn CredentialSource>>,
         reset_transport: Arc<dyn ResetTransport>,
         reset_coordinator: Arc<ResetCoordinator>,
         handle_loader: impl Into<Arc<VaultHandleLoader>>,
         codex_home_override: PathBuf,
     ) -> Self {
-        let mut provider =
-            Self::new_with_handle_loader(reset_config, credential_source, handle_loader.into());
+        let mut provider = Self::new_with_handle_loader(credential_source, handle_loader.into());
         provider.reset_transport = reset_transport;
         provider.reset_coordinator = std::sync::OnceLock::from(Ok(reset_coordinator));
         provider.codex_home_override = Some(codex_home_override);
         provider
-    }
-
-    /// The redemption coordinator, if one has been built.
-    fn coordinator(&self) -> Option<&Arc<ResetCoordinator>> {
-        self.reset_coordinator
-            .get()
-            .and_then(|built| built.as_ref().ok())
-    }
-
-    /// Build the coordinator the first time resets are found armed.
-    ///
-    /// Called while listing the turn's handles, before any fetch in the turn,
-    /// so the coordinator learns every served lane before it can authorize a
-    /// redemption. A coordinator that started mid-turn would know none of the
-    /// sibling accounts, and the sibling rules would have nothing to hold a
-    /// redemption back with. Once built it is kept while resets are disarmed,
-    /// and keeps observing lanes, so re-arming finds current sibling readings.
-    fn ensure_coordinator_if_armed(&self) {
-        if self.reset_config.codex().is_enabled() {
-            let _ = self.open_coordinator();
-        }
     }
 
     /// The coordinator, built now if it wasn't before.
@@ -1223,16 +1138,6 @@ impl CodexProvider {
 
     fn resolved_codex_home(&self) -> Option<PathBuf> {
         self.codex_home_override.clone().or_else(codex_home)
-    }
-
-    /// The reset coordinator's key for `account_id` read through `handle`.
-    ///
-    /// A vault sign-in that is one seat of a split (or single-person known)
-    /// ChatGPT workspace keys on its person as well; the local `auth.json`
-    /// lane and a merged workspace key on the account alone, as before seats.
-    pub(crate) fn seat_for(&self, handle: Option<&CredentialHandle>, account_id: &str) -> String {
-        let person = self.seat_person_for(handle, account_id);
-        crate::codex_resets::seat_key(account_id, person.as_deref())
     }
 
     fn seat_person_for(
@@ -1344,12 +1249,7 @@ impl CodexProvider {
         Ok(self.reset_request(&context, base_url, account_id))
     }
 
-    async fn fetch_context(
-        &self,
-        context: ServedCodexContext,
-        base_url: String,
-        attempt_started: Moment,
-    ) -> FetchAttempt {
+    async fn fetch_context(&self, context: ServedCodexContext, base_url: String) -> FetchAttempt {
         let source = context.source;
         let credentials = context.credentials();
         let preserve_provider_status = context.vault_handle.is_some();
@@ -1378,23 +1278,6 @@ impl CodexProvider {
             person_id: person,
             ..context.observation()
         });
-        if let Some(coordinator) = self.coordinator() {
-            coordinator.observe_handle_identity(
-                &context
-                    .vault_handle
-                    .clone()
-                    .unwrap_or_else(CredentialHandle::implicit),
-                seat.as_deref(),
-            );
-        }
-        // Read once here for the choices made before the network calls (the
-        // usage timeout, and whether this account counts as a redeemer for its
-        // siblings). The redemption itself reads the policy again below.
-        let reset_config = self.reset_config.codex();
-        let reset_eligible = account_id.is_some_and(|account_id| {
-            reset_credentials_eligible(&reset_config, &credentials) && !account_id.trim().is_empty()
-        });
-
         let Some(account_id) = account_id else {
             let usage = send_codex_request(
                 usage_request(usage_url, &credentials, REQUEST_TIMEOUT),
@@ -1407,18 +1290,11 @@ impl CodexProvider {
             if let Err(error) = &usage {
                 self.report_auth_failure(&context, error);
             }
-            if reset_config.is_enabled() {
-                let facts = usage.as_ref().ok().map(|snapshot| {
-                    UsageFacts::from_usage(&snapshot.usage, snapshot.limit_reached)
-                });
-                self.reset_tick_logger
-                    .emit(None, facts.as_ref(), None, None, false, false);
-            }
             return match usage {
                 Ok(snapshot) => {
                     let plan_type = snapshot.plan_type.clone();
                     let reading = automatic::limit_reading(&snapshot, None, Utc::now());
-                    unarmed_usage_attempt(observed, source, snapshot, read_at)
+                    usage_attempt(observed, source, snapshot, read_at)
                         .with_limit_reading(reading)
                         .with_account_info(context.account_info(plan_type))
                 }
@@ -1429,22 +1305,16 @@ impl CodexProvider {
         let monthly_limit_url = monthly_limit::url(&base_url, account_id);
         let reset_request = self.reset_request(&context, base_url, account_id);
         let seat = seat.as_deref().unwrap_or(account_id);
-        let usage_timeout = if reset_eligible {
-            ARMED_USAGE_TIMEOUT
-        } else {
-            REQUEST_TIMEOUT
-        };
         let usage_future = async {
             let reply = send_codex_request(
-                usage_request(usage_url, &credentials, usage_timeout),
+                usage_request(usage_url, &credentials, REQUEST_TIMEOUT),
                 &self.http,
                 preserve_provider_status,
             )
             .await;
             (reply, Moment::now())
         };
-        // Metadata reads are always allowed for account-scoped OAuth contexts;
-        // only the coordinator below can authorize a consume POST.
+        // Metadata reads are always allowed for account-scoped OAuth contexts.
         let credits_future = self.reset_transport.fetch_credits(&reset_request);
         let ((usage_http, read), credits_http) = tokio::join!(usage_future, credits_future);
         let read_at = read.wall;
@@ -1471,16 +1341,6 @@ impl CodexProvider {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.report_auth_failure(&context, &error);
-                let credits = credits_snapshot.as_ref().ok().map(|(credits, _)| credits);
-                let earliest_expiry = credits.and_then(CreditsSnapshot::earliest_available_expiry);
-                self.reset_tick_logger.emit(
-                    Some(seat),
-                    None,
-                    credits,
-                    earliest_expiry,
-                    false,
-                    false,
-                );
                 return FetchAttempt::failure(observed, Some(source.to_string()), error);
             }
         };
@@ -1494,208 +1354,28 @@ impl CodexProvider {
             );
             monthly_limit::publish(&mut usage_snapshot.pools, limit);
         }
-        let facts = UsageFacts::from_usage(&usage_snapshot.usage, usage_snapshot.limit_reached);
         let reading =
             automatic::limit_reading(&usage_snapshot, credits_snapshot.as_ref().ok(), local_now);
-        let account_wall_redemption_lift =
-            credits_snapshot.as_ref().ok().and_then(|(credits, _)| {
-                account_wall_redemption_lift(
-                    &usage_snapshot.usage,
-                    credits.reported_available_count,
-                )
-            });
-        // HERE, BEFORE ANY ELIGIBILITY CHECK. An account holding no banked credit
-        // returns below without ever reaching the coordinator, and that is exactly
-        // the account whose headroom should stop a walled sibling spending one.
-        //
-        // The credit half asks the same question the tick below asks before it
-        // reaches the coordinator -- armed, and holding a credit it may safely
-        // spend -- so an account the policy picks to redeem is one that would.
-        if let Some(coordinator) = self.coordinator() {
-            let redeemable_credit = reset_eligible
-                && credits_snapshot
-                    .as_ref()
-                    .is_ok_and(|(credits, now)| reset_trigger_credit(credits, *now).is_some());
-            coordinator.observe_handle(
-                &context
-                    .vault_handle
-                    .clone()
-                    .unwrap_or_else(CredentialHandle::implicit),
-                seat,
-                &facts,
-                redeemable_credit,
-                account_wall_redemption_lift,
-                read,
-            );
-        }
-        let (credits, now) = match credits_snapshot {
-            Ok(snapshot) => snapshot,
+        let saved_resets = match credits_snapshot {
+            Ok((credits, _)) => Some(credits.saved_resets()),
             Err(error) => {
                 eprintln!(
                     "{LOG_TAG} warning: codex credits GET failed account_id={seat}: {error}; usage metadata unavailable"
                 );
-                self.reset_tick_logger
-                    .emit(Some(seat), Some(&facts), None, None, false, false);
-                let account_info = context.account_info(usage_snapshot.plan_type.clone());
-                return usage_attempt(observed, source, usage_snapshot, read_at)
-                    .with_limit_reading(reading)
-                    .with_account_info(account_info);
+                None
             }
         };
-        let saved_resets = Some(credits.saved_resets());
         let account_info = context.account_info(usage_snapshot.plan_type.clone());
-        let Some(credit) = reset_trigger_credit(&credits, now) else {
-            if let Some(coordinator) = self.coordinator() {
-                let withheld = (reset_eligible
-                    && self.reset_config.codex().is_enabled()
-                    && credits.reported_available_count > 0
-                    && facts.at_wall_or_full())
-                .then(|| {
-                    let detail = if credits.available_expiries.is_empty() {
-                        "no usable expiry was reported"
-                    } else if credits.available.is_empty() {
-                        "no available credit has an id"
-                    } else {
-                        "the credit is inside the expiry safety margin"
-                    };
-                    withheld_line(seat, "not_redeemable_yet", detail)
-                });
-                coordinator.announce_withheld(seat, withheld.as_deref());
-            }
-            self.reset_tick_logger.emit(
-                Some(seat),
-                Some(&facts),
-                Some(&credits),
-                None,
-                false,
-                false,
-            );
-            return usage_attempt(observed, source, usage_snapshot, read_at)
-                .with_limit_reading(reading)
-                .with_account_info(account_info)
-                .with_saved_resets(saved_resets);
-        };
-
-        let earliest_expiry = credit.expires_at;
-        if !reset_eligible {
-            self.reset_tick_logger.emit(
-                Some(seat),
-                Some(&facts),
-                Some(&credits),
-                Some(earliest_expiry),
-                false,
-                false,
-            );
-            return usage_attempt(observed, source, usage_snapshot, read_at)
-                .with_limit_reading(reading)
-                .with_account_info(account_info)
-                .with_saved_resets(saved_resets);
-        }
-
-        let coordinator = match self.reset_coordinator.get() {
-            Some(Ok(coordinator)) => coordinator,
-            built => {
-                // `None`: resets were armed after this turn listed its handles,
-                // so the coordinator starts on the next turn, once it has seen
-                // every lane. Skipping one tick is the safe side of that race.
-                if let Some(Err(error)) = built {
-                    eprintln!(
-                        "{LOG_TAG} warning: codex reset journal path unavailable: {error}; tick disarmed"
-                    );
-                }
-                self.reset_tick_logger.emit(
-                    Some(seat),
-                    Some(&facts),
-                    Some(&credits),
-                    Some(earliest_expiry),
-                    false,
-                    false,
-                );
-                return usage_attempt(observed, source, usage_snapshot, read_at)
-                    .with_limit_reading(reading)
-                    .with_account_info(account_info)
-                    .with_saved_resets(saved_resets);
-            }
-        };
-        // READ AGAIN AT THE MOMENT OF DECIDING. The usage and credits requests
-        // above can take seconds, and a reload in that time must reach this
-        // redemption: an operator who has just set `auto_use_resets` to 0 must
-        // not have a credit spent on the strength of the value it replaced. The
-        // same goes for a settings file that somebody broke in that time.
-        self.reset_config.check_user_file();
-        let reset_config = self.reset_config.codex();
-        let result = coordinator
-            .process_tick(
-                seat,
-                ResetTickInput {
-                    armed: reset_config.is_enabled(),
-                    now,
-                    earliest_expiry: Some(earliest_expiry),
-                    credit_id: Some(credit.id.clone()),
-                    credits: credits.clone(),
-                    auto_use_resets_secs: reset_config.auto_use_resets,
-                    account_wall_min_reset_secs: reset_config.account_wall_min_reset_secs(),
-                    account_wall_redemption_lift,
-                    facts: facts.clone(),
-                    // An age that the clocks can't tell counts as too old to
-                    // send anything on.
-                    elapsed_since_attempt_start: attempt_started
-                        .age(Moment::now())
-                        .unwrap_or(Duration::MAX),
-                },
-                self.reset_transport.as_ref(),
-                &reset_request,
-            )
-            .await;
-        if result.consume_attempted {
-            // Also when no answer came: the reset may have happened. The poll
-            // that follows at once can't use another one. The journal holds back
-            // each new use of the account for 30 minutes. One without an answer
-            // goes out again 60 seconds later at the earliest, under its own id,
-            // and while its credit is still there only if a new use would be sent.
-            self.redeemed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(account_id.to_string());
-        }
-        if let Some((request_id, why)) = result.used {
-            let used = crate::saved_resets::AutomaticUse {
-                provider: PROVIDER_NAME.to_string(),
-                credential_ref: context
-                    .vault_handle
-                    .as_ref()
-                    .and_then(CredentialHandle::vault_credential_id)
-                    .map(str::to_string),
-                request_id,
-                why,
-                remaining: u32::try_from(credits.reported_available_count)
-                    .ok()
-                    .and_then(|count| count.checked_sub(1)),
-            };
-            self.automatic_uses
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(used);
-        }
-        self.reset_tick_logger.emit(
-            Some(seat),
-            Some(&facts),
-            Some(&credits),
-            Some(earliest_expiry),
-            result.armed,
-            result.relax_eligible,
-        );
         usage_attempt(observed, source, usage_snapshot, read_at)
             .with_limit_reading(reading)
             .with_account_info(account_info)
             .with_saved_resets(saved_resets)
-            .with_relax_eligible(result.relax_eligible)
     }
 }
 
 impl Default for CodexProvider {
     fn default() -> Self {
-        Self::new(CodexConfig::default(), None)
+        Self::new(None)
     }
 }
 
@@ -1737,119 +1417,81 @@ impl UsageProvider for CodexProvider {
             handles.push(CredentialHandle::implicit());
         }
         handles.extend(vault);
-        self.ensure_coordinator_if_armed();
-        if let Some(coordinator) = self.coordinator() {
-            coordinator.register_handles(&handles);
-        }
         Ok(handles)
     }
 
     async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
-        let attempt = async {
-            let attempt_started = Moment::now();
-            if handle.is_vault() {
-                let Some(credential_source) = self.credential_source.as_ref() else {
-                    return FetchAttempt::unverified_vault_failure(
-                        crate::credential_source::VaultGetError::Permanent,
+        if handle.is_vault() {
+            let Some(credential_source) = self.credential_source.as_ref() else {
+                return FetchAttempt::unverified_vault_failure(
+                    crate::credential_source::VaultGetError::Permanent,
+                );
+            };
+            let credential = match crate::credential_source::get_vault_credential(
+                credential_source,
+                handle,
+                crate::credential_source::VAULT_READ_MIN_TTL_MS,
+            )
+            .await
+            {
+                Ok(credential) => credential,
+                Err(error) => return FetchAttempt::unverified_vault_failure(error),
+            };
+            let fallback_observation = Some(AccountObservation::new(
+                canonical_account_id(credential.account_id.clone()),
+                Some(credential.record_version),
+            ));
+            let context = match ServedCodexContext::vault(handle.clone(), credential) {
+                Ok(context) => context,
+                Err(error) => {
+                    return FetchAttempt::failure(fallback_observation, None, error);
+                }
+            };
+            self.fetch_context(context, self.vault_base()).await
+        } else {
+            let codex_home = self.resolved_codex_home();
+            let resolved = tokio::task::spawn_blocking(move || {
+                let home = require_codex_home(codex_home)?;
+                let auth_path = home.join("auth.json");
+                let data = crate::env::read_credential_file(
+                    &auth_path,
+                    "codex auth.json",
+                    crate::causes::Program::Codex,
+                )?;
+                let credentials = parse_credentials(&data)?;
+                let config_toml = read_local_config(&home)?;
+                Ok::<_, FetchError>((ServedCodexContext::local(credentials), config_toml))
+            })
+            .await;
+            let (context, config_toml) = match resolved {
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(error)) => return FetchAttempt::failure(None, None, error),
+                Err(_) => {
+                    return FetchAttempt::failure(
+                        None,
+                        None,
+                        FetchError::Decode("codex credential resolution task panicked".to_string()),
                     );
-                };
-                let credential = match crate::credential_source::get_vault_credential(
-                    credential_source,
-                    handle,
-                    crate::credential_source::VAULT_READ_MIN_TTL_MS,
-                )
-                .await
-                {
-                    Ok(credential) => credential,
-                    Err(error) => return FetchAttempt::unverified_vault_failure(error),
-                };
-                let fallback_observation = Some(AccountObservation::new(
-                    canonical_account_id(credential.account_id.clone()),
-                    Some(credential.record_version),
-                ));
-                let context = match ServedCodexContext::vault(handle.clone(), credential) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        return FetchAttempt::failure(fallback_observation, None, error);
-                    }
-                };
-                self.fetch_context(context, self.vault_base(), attempt_started)
-                    .await
-            } else {
-                let codex_home = self.resolved_codex_home();
-                let resolved = tokio::task::spawn_blocking(move || {
-                    let home = require_codex_home(codex_home)?;
-                    let auth_path = home.join("auth.json");
-                    let data = crate::env::read_credential_file(
-                        &auth_path,
-                        "codex auth.json",
-                        crate::causes::Program::Codex,
-                    )?;
-                    let credentials = parse_credentials(&data)?;
-                    let config_toml = read_local_config(&home)?;
-                    Ok::<_, FetchError>((ServedCodexContext::local(credentials), config_toml))
-                })
+                }
+            };
+            let mut attempt = self
+                .fetch_context(context, resolve_base_url(config_toml.as_deref()))
                 .await;
-                let (context, config_toml) = match resolved {
-                    Ok(Ok(resolved)) => resolved,
-                    Ok(Err(error)) => {
-                        if self.reset_config.codex().is_enabled() {
-                            self.reset_tick_logger
-                                .emit(None, None, None, None, false, false);
-                        }
-                        return FetchAttempt::failure(None, None, error);
-                    }
-                    Err(_) => {
-                        if self.reset_config.codex().is_enabled() {
-                            self.reset_tick_logger
-                                .emit(None, None, None, None, false, false);
-                        }
-                        return FetchAttempt::failure(
-                            None,
-                            None,
-                            FetchError::Decode(
-                                "codex credential resolution task panicked".to_string(),
-                            ),
-                        );
-                    }
-                };
-                let mut attempt = self
-                    .fetch_context(
-                        context,
-                        resolve_base_url(config_toml.as_deref()),
-                        attempt_started,
-                    )
-                    .await;
-                // insula never renews this sign-in, and nothing else in the entry
-                // says that it isn't one of the vault's.
-                if attempt.sign_in_rejected {
-                    attempt.usage = Err(FetchError::known(
-                        "Run `codex login`, or `codex logout` if unused. The Codex CLI's \
+            // insula never renews this sign-in, and nothing else in the entry
+            // says that it isn't one of the vault's.
+            if attempt.sign_in_rejected {
+                attempt.usage = Err(FetchError::known(
+                    "Run `codex login`, or `codex logout` if unused. The Codex CLI's \
                          auth.json was refused."
-                            .to_string(),
-                        crate::causes::KnownCause::LocalLoginEnded(
-                            crate::causes::Program::Codex,
-                            crate::causes::LoginLegacy::Unauthorized,
-                        ),
-                    ));
-                }
-                attempt
+                        .to_string(),
+                    crate::causes::KnownCause::LocalLoginEnded(
+                        crate::causes::Program::Codex,
+                        crate::causes::LoginLegacy::Unauthorized,
+                    ),
+                ));
             }
+            attempt
         }
-        .await;
-        if attempt.usage.is_err() {
-            if let Some(coordinator) = self.coordinator() {
-                if let Some(observed) = &attempt.observed {
-                    let seat = observed
-                        .account_id
-                        .as_deref()
-                        .map(|account_id| self.seat_for(Some(handle), account_id));
-                    coordinator.observe_handle_identity(handle, seat.as_deref());
-                }
-                coordinator.observe_handle_failure(handle);
-            }
-        }
-        attempt
     }
 
     fn reset_journal(&self) -> Option<Arc<ResetCoordinator>> {
@@ -1861,24 +1503,6 @@ impl UsageProvider for CodexProvider {
         order: crate::saved_resets::SavedResetOrder,
     ) -> crate::saved_resets::OrderResult {
         self.send_order(order).await
-    }
-
-    fn take_redeemed_accounts(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .redeemed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-
-    fn take_automatic_uses(&self) -> Vec<crate::saved_resets::AutomaticUse> {
-        std::mem::take(
-            &mut *self
-                .automatic_uses
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
     }
 
     async fn use_saved_reset(
@@ -1894,7 +1518,7 @@ impl UsageProvider for CodexProvider {
         // The journal keys the spend on the seat, so request-id replay and the
         // spend bound are per person within a split workspace.
         let seat = crate::codex_resets::seat_key(account_id, person_id);
-        // Manual intent is independent of auto_use_resets, but both paths must
+        // Manual intent is independent of the automatic choice, but both must
         // share this coordinator's journal lock for whole-file writes.
         let coordinator = match self.open_coordinator() {
             Ok(coordinator) => coordinator,
@@ -2138,7 +1762,6 @@ mod tests {
                 .unwrap(),
         );
         let mut provider = CodexProvider::new_for_test(
-            CodexConfig::default(),
             None,
             transport.clone(),
             journal,
@@ -2250,7 +1873,6 @@ mod tests {
             .unwrap(),
         );
         let provider = CodexProvider::new_for_test(
-            CodexConfig::default(),
             None,
             Arc::clone(&transport) as Arc<dyn ResetTransport>,
             coordinator,
@@ -2335,7 +1957,6 @@ mod tests {
             ResetCoordinator::new(RedemptionJournal::new(home.join("redemptions.json"))).unwrap(),
         );
         let provider = CodexProvider::new_for_test(
-            CodexConfig::default(),
             None,
             Arc::new(ReqwestResetTransport::new(reqwest::Client::new())),
             coordinator,
@@ -2391,7 +2012,6 @@ mod tests {
                 .unwrap(),
         );
         let provider = CodexProvider::new_for_test(
-            CodexConfig::default(),
             None,
             Arc::clone(&transport) as Arc<dyn ResetTransport>,
             coordinator,
@@ -2412,7 +2032,6 @@ mod tests {
                     source: "oauth",
                 },
                 base_url,
-                Moment::now(),
             )
             .await;
 
@@ -2438,7 +2057,6 @@ mod tests {
                     is_oauth: true,
                 }),
                 local_url,
-                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2461,7 +2079,6 @@ mod tests {
                     source: "vault",
                 },
                 vault_url,
-                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2479,7 +2096,7 @@ mod tests {
         let source: Arc<dyn CredentialSource> = Arc::new(ReportingSource {
             reports: Arc::clone(&reports),
         });
-        let provider = CodexProvider::new(CodexConfig::default(), Some(source));
+        let provider = CodexProvider::new(Some(source));
         let attempt = provider
             .fetch_context(
                 ServedCodexContext {
@@ -2494,7 +2111,6 @@ mod tests {
                     source: "vault",
                 },
                 base_url,
-                Moment::now(),
             )
             .await;
         assert!(matches!(
@@ -2586,7 +2202,6 @@ mod tests {
                 .unwrap(),
         );
         let provider = CodexProvider::new_for_test(
-            CodexConfig::default(),
             Some(Arc::new(VaultSource)),
             Arc::new(ReqwestResetTransport::new(crate::http::provider_client())),
             coordinator,
@@ -2726,7 +2341,6 @@ mod tests {
                     source: "vault",
                 },
                 base_url,
-                Moment::now(),
             )
             .await;
         let published = attempt
@@ -2809,7 +2423,7 @@ mod tests {
         let source: Arc<dyn CredentialSource> = Arc::new(ReportingSource {
             reports: Arc::clone(&reports),
         });
-        let provider = CodexProvider::new(CodexConfig::default(), Some(source));
+        let provider = CodexProvider::new(Some(source));
         let context = ServedCodexContext {
             bearer: "secret".to_string(),
             canonical_account_id: Some("acct".to_string()),
@@ -2858,7 +2472,6 @@ mod tests {
             .unwrap(),
         );
         CodexProvider::new_for_test(
-            CodexConfig::default(),
             Some(source),
             transport as Arc<dyn ResetTransport>,
             coordinator,
@@ -3095,44 +2708,13 @@ mod tests {
     }
 
     #[test]
-    fn banked_resets_require_enabled_oauth_with_account_id() {
-        let enabled = CodexConfig {
-            auto_use_resets: 60,
-            ..CodexConfig::default()
-        };
-        let oauth = CodexCredentials {
-            bearer: "oauth".to_string(),
-            account_id: Some("acct".to_string()),
-            email: None,
-            is_oauth: true,
-        };
-        assert!(reset_credentials_eligible(&enabled, &oauth));
-
-        let mut api_key = oauth.clone();
-        api_key.is_oauth = false;
-        assert!(!reset_credentials_eligible(&enabled, &api_key));
-
-        let mut no_account = oauth.clone();
-        no_account.account_id = None;
-        assert!(!reset_credentials_eligible(&enabled, &no_account));
-        assert!(!reset_credentials_eligible(&CodexConfig::default(), &oauth));
-    }
-
-    #[test]
-    fn f7_legacy_whitespace_account_id_is_preserved_but_cannot_arm_resets() {
+    fn a_whitespace_account_id_is_preserved_when_parsing_credentials() {
         let raw = br#"{
             "auth_mode": "chatgpt",
             "tokens": { "access_token": "oauth", "account_id": "   " }
         }"#;
         let credentials = parse_credentials(raw).unwrap();
         assert_eq!(credentials.account_id.as_deref(), Some("   "));
-        assert!(!reset_credentials_eligible(
-            &CodexConfig {
-                auto_use_resets: 60,
-                ..CodexConfig::default()
-            },
-            &credentials
-        ));
     }
 
     /// An auth.json that exists and parses but carries no token is a credential
@@ -3593,11 +3175,7 @@ mod individual_limit_tests {
     }
 
     fn budget_provider() -> CodexProvider {
-        CodexProvider::new_with_handle_loader(
-            CodexConfig::default(),
-            None,
-            Arc::new(VaultHandleLoader::default()),
-        )
+        CodexProvider::new_with_handle_loader(None, Arc::new(VaultHandleLoader::default()))
     }
 
     fn settle(provider: &CodexProvider, account: &str, spend_control: &str) -> CodexUsageSnapshot {

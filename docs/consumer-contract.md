@@ -668,18 +668,16 @@ samples and `usage.watch` invalidations.
 
 **Reports never spend money:** only Codex's own poll constructs reset-policy
 facts. A report's 100% or `limit_reached: true` never reaches the reset coordinator
-or authorizes a consume POST. A Codex report with any held window at 99% or
-higher revokes existing saved-reset output relaxation; reports never grant that
-eligibility. Lower readings leave the poll's latch unchanged. While accepted
+or authorizes a consume POST. While accepted
 readings keep arriving, a healthy poll waits until one normal poll interval after
 the newest one, and never past 15 minutes after the last poll. So an entry stays
 within about one interval old whether it was last refreshed by a report or a poll,
 and call silence restores normal cadence within one interval; endpoint
 failure/429 backoff is never shortened. A Claude reply that says 100% for a window
 that the last poll had below it doesn't hold the next poll, once per period: replies
-state whole percents, and 100 can stand for 99.1. **Codex exception:** live `codex.auto_use_resets` being armed keeps the
-normal Codex poll cadence, so every sibling is read within 600 seconds. Config
-reloads change this decision without a restart.
+state whole percents, and 100 can stand for 99.1. Codex keeps its normal poll
+cadence when its saved-reset choice allows automatic use. A settings change
+applies without a restart.
 
 **Proven by:** `usage_observe_admits_broca_and_claustrum_before_decoding_rows`,
 `usage_observe_forbids_untrusted_scoped_writers_before_row_decoding`,
@@ -788,8 +786,8 @@ poll until one interval after the newest reading, and never past fifteen minutes
 after its last completed poll. Once calls stop, its ordinary schedule resumes
 within one interval; cold accounts are never deferred. After a saved reset was
 used, readings defer nothing until a poll that started after the use has been taken
-in. Codex keeps its normal cadence while live `auto_use_resets`
-is armed. Failure backoff and vault-repair acceleration take precedence
+in. Codex keeps its normal cadence when its saved-reset choice allows automatic
+use. Failure backoff and vault-repair acceleration take precedence
 over this deferral: an account backing off after a 429 polls on the backoff
 schedule even while call readings arrive.
 
@@ -1190,8 +1188,12 @@ producer guarantees it instead:
 
 | Field | Meaning | Absent means |
 |---|---|---|
-| `usedPercent` | share of the window used, 0 to 100; the effective figure after banked-reset relaxation ([6.6](#usedpercent-can-be-lower-than-what-the-provider-reported)) | (always present) |
-| `rawUsedPercent` | what the upstream reported, present only when it differs from `usedPercent` | the two agree |
+| `usedPercent` | share of the window used, 0 to 100 | (always present) |
+
+`rawUsedPercent` remains in the shared wire type, but insula never sends it.
+
+| Field | Meaning | Absent means |
+|---|---|---|
 | `resetsAt` | when the window resets, as the upstream stated it | no reset was stated ([6.7](#an-exhausted-window-may-carry-no-reset-at-all)) |
 | `windowMinutes` | the window's length, when the upstream states a cadence or its field name implies one | no stated length; never "unlimited" |
 | `windowKind` | the period named by the upstream's own label, key or field: `hourly`, `five_hour`, `daily`, `weekly` or `monthly` | not named; never "some other kind" |
@@ -1246,7 +1248,7 @@ counts against the window. `subset` means only some models count and the
 window does not enumerate them. An omitted field means insula did not state a
 scope, whether it could not determine the scope or the window is not a model
 quota. Treat absence and unrecognized strings as unknown, never as `all`.
-Reply readings and banked-reset relaxation do not change the poll's scope.
+Reply readings do not change the poll's scope.
 The same field appears in `quota_sampled` bodies served by `events_get`.
 
 For named `subset` windows, use `(provider, id)` to identify the pool, not the
@@ -1324,8 +1326,7 @@ percentage is lower. This lane does not publish a non-text window or wallet pool
 `the_remote_lane_folds_models_into_the_same_pools_the_local_probe_publishes`,
 `duration_only_windows_stay_unnamed`,
 `model_scope_is_all_on_account_wide_fixture_windows`,
-`call_observation_preserves_poll_inventory_and_publishes_drop_and_value_time`,
-`relaxation_is_read_time_only_and_expires_at_the_freshness_horizon`, and
+`call_observation_preserves_poll_inventory_and_publishes_drop_and_value_time`, and
 `cached_body_digest_matches_notice` (`crates/quota-module/src/bus.rs`).
 
 #### Provider-specific window shapes
@@ -1626,147 +1627,6 @@ the figure is computed against, for example after a plan change). **No field on
 this wire states that a provider is refusing requests.** Treat 100% as *expect
 no headroom* and let the provider's own error prove refusal.
 
-<a id="usedpercent-can-be-lower-than-what-the-provider-reported"></a>
-
-#### `usedPercent` can be lower than what the provider reported
-
-Everything in this part belongs to the older settings `codex.auto_use_resets`,
-`codex.redeem_on_account_wall_min_reset_secs` and `claude.auto_use_resets`. Once
-`codex.saved_resets` is set, with any of its values, there is no relaxation:
-`usedPercent` is OpenAI's own figure and `rawUsedPercent` is absent.
-[The next part](#saved-resets-one-rule-for-chatgpt-and-claude) has the rule that
-then applies.
-
-Codex grants banked quota-reset credits (`savedResets`), and when
-`codex.auto_use_resets` is above zero this module may spend one. It spends one
-in exactly two cases:
-
-- **the account is at its wall**: the upstream itself reports the limit as
-  reached. A `usedPercent` near 100 is not the wall, and a response that does
-  not say whether the limit is reached is treated as not at the wall. Even then
-  by default the credit is kept while any other account of the provider may have room: one
-  whose fresh reading does not report its limit reached, or one not read
-  recently. At most one account redeems at a time; among several walled
-  accounts it is the one whose own reset is furthest away;
-- **a credit is about to expire**, within the configured window, whether or not
-  the account is at its wall, because an expired credit is lost either way.
-
-A request whose answer never came is sent again under its own id. While its credit
-is still listed, or if the request named none, that happens only when a new use would
-be allowed now (the account is at its wall, or the credit is about to expire) and at
-least ten minutes after every other request: if the first one never arrived, the
-repeat is what uses the credit. Once the credit is gone from the list, the repeat is
-harmless and needs neither.
-
-With [`codex.redeem_on_account_wall_min_reset_secs`](installing.md#configuration)
-above zero, the wall trigger can also apply despite a sibling with room or an
-unknown reading. The walled account must report a saved reset, and the latest
-`resetsAt` among its windows at their limit must be at least that many seconds
-away. If any such window lacks a reset time, the exception does not apply.
-Among accounts that qualify for the exception, the one with the latest such
-reset redeems first. The exception does not arm redemption, change the expiry
-trigger, or bypass the spending limits. Redemption restarts the window at the
-time of redemption instead of keeping the account's original reset schedule.
-
-While an account holds an unspent credit and is clear of its wall by a margin
-(the upstream affirms the limit is not reached and every window is below 99%),
-its published `usedPercent` is **zero**, and the upstream's figure moves to
-`rawUsedPercent`. A window at 99% or more is always published as reported. The
-relaxation is applied at read time and only to a fresh, healthy entry.
-
-- `usedPercent` is the effective number: pace, route and price on it.
-- `rawUsedPercent` is what the upstream said: show it where a zero beside real
-  consumption would look like a bug. Do not pace on it; routing away from an
-  account with a credit to spend wastes the credit.
-- An account can jump from 0% to a high number in one poll when its credits run
-  out or the conditions stop holding. That is a correct reading.
-
-Claude also publishes a `savedResets` inventory. This module spends a Claude
-saved reset when a caller asks through `usage.use_saved_reset`. When
-[`claude.auto_use_resets`](installing.md#configuration) is above zero (it is off
-by default), it also spends one that ends within that many seconds. Claude must
-say that the reset can be used now, and a window that it restores must be at
-least 1% used:
-
-- `session`: the 5-hour window;
-- `weekly`: the weekly window for all models;
-- `full`: either of these two;
-- `model_weekly`: a weekly window of one model (`extraRateWindows`).
-
-If several resets meet these conditions, the one that Claude names as its next
-reset is used first. If Claude names none, the one that ends first is used. If
-Claude names one that does not meet the conditions, nothing is sent. A reset in
-its last 60 seconds is not used, because the request could arrive too late.
-
-Anything unknown means that nothing is used: an end time that cannot be read, a
-missing `usable_now`, settings that cannot be read or applied, or an organization
-that cannot be determined.
-
-An earlier request comes first. If Claude has not decided it, it is repeated
-under its own id and grant, unless Claude still lists that grant in a form that
-cannot be read. If Claude declined it (`ineligible` or
-`unavailable`), it is repeated only for the same grant. For another grant it is
-marked abandoned and the new request starts. Either way at least 30 minutes pass
-between two requests.
-
-Claude can answer `not_limited`: that reset works only while its limit is
-reached. Nothing was used, so the reset is asked for again after the 30 minutes,
-under a new request id that ends in a number (`-2`, `-3`, ...). `reset` and
-`already_used` are final.
-
-When a reset inside the time limit is not used, the log says why, once until the
-reason changes:
-`claude reset withheld for account_id=<id> reason=<code>: ...`. The codes are:
-
-| Code | Meaning |
-|---|---|
-| `window_not_used` | no window that the reset restores is at least 1% used |
-| `not_usable_now` | Claude does not say that the reset can be used now |
-| `not_next_grant` | Claude names another reset as the next one |
-| `spend_bound` | a request for this account was sent in the last 30 minutes |
-| `limit_not_reached` | Claude answered in the last 30 minutes that this reset needs its limit reached (`not_limited`) |
-| `backoff` | the last automatic request failed; it waits until the cooldown that Claude stated ends, or for 30 minutes |
-| `pending` | an earlier request is not finished, and its own reset does not meet the conditions or cannot be read |
-| `already_answered` | the request for this use has its final answer |
-| `account_changed` | the credential now belongs to another account; tried again after 5 minutes |
-| `lookup_failed` | the credential or the organization could not be read; tried again after 5 minutes |
-| `journal_unusable` | the redemption journal could not be read or written |
-
-The account does not have to be at its limit. After each automatic request the
-account is polled again at once. Both ways to spend share the
-30-minute bound and the journal. Claude windows are never relaxed: `usedPercent`
-is always what Claude reported.
-
-**Proven by:** `relaxation_is_read_time_only_and_expires_at_the_freshness_horizon`,
-`degraded_slots_and_other_providers_never_relax`,
-`real_codex_account_spends_its_reset_only_once_its_limit_is_reported`,
-`an_absent_limit_reached_is_not_the_wall`,
-`a_walled_account_withholds_when_sibling_is_stale_or_unaffirmed`,
-`account_wall_policy_live_reload_posts_once_with_a_roomy_sibling`,
-`the_expiry_trigger_still_spends_on_an_account_not_at_its_wall`,
-`redemption_journal_reuses_pending_id_after_restart`,
-`a_repeat_that_could_use_a_credit_needs_what_a_new_use_needs`,
-`an_expiring_weekly_grant_is_used_once_under_its_deterministic_id`,
-`of_two_qualifying_grants_the_one_named_next_is_used_first`,
-`nothing_is_sent_while_the_grant_named_next_does_not_qualify`,
-`automatic_use_is_off_by_default_and_at_zero`,
-`the_time_window_opens_at_the_setting_and_not_before`,
-`the_time_window_closes_sixty_seconds_before_the_end`,
-`the_time_window_includes_the_setting_and_excludes_sixty_seconds`,
-`a_pending_request_whose_grant_is_unreadable_is_not_repeated`,
-`a_failed_lookup_is_tried_again_after_five_minutes`,
-`no_spend_when_the_end_time_is_unreadable`,
-`no_spend_when_usable_now_is_missing`,
-`no_spend_when_the_settings_cannot_be_read_or_applied`,
-`no_spend_when_the_organization_cannot_be_determined`,
-`a_declined_request_is_not_repeated_for_a_different_grant`,
-`a_declined_request_for_the_same_grant_is_repeated_once_in_30_minutes`,
-`a_manual_and_an_automatic_use_block_each_other_for_30_minutes`,
-`not_limited_first_and_reset_later_uses_the_grant_once`,
-`the_number_of_a_request_after_not_limited_survives_a_restart`,
-`a_lost_reply_after_not_limited_repeats_the_newest_id`,
-`the_published_reading_is_the_same_with_the_setting_on_and_off`.
-
 <a id="saved-resets-one-rule-for-chatgpt-and-claude"></a>
 
 #### Saved resets: one rule for ChatGPT and Claude
@@ -1852,9 +1712,8 @@ brings back. The line has no reset id.
 `a_rounded_100_is_not_the_limit`,
 `the_account_that_comes_back_last_uses_the_reset_that_ends_first`,
 `one_use_in_ten_minutes_per_provider_and_in_thirty_per_account`,
-`a_use_in_doubt_is_repeated_under_its_id_after_a_restart`,
-`once_routing_has_called_only_its_question_counts` and
-`the_zero_percent_relaxation_belongs_to_the_older_setting`.
+`a_use_in_doubt_is_repeated_under_its_id_after_a_restart` and
+`once_routing_has_called_only_its_question_counts`.
 
 <a id="an-exhausted-window-may-carry-no-reset-at-all"></a>
 
@@ -3274,12 +3133,9 @@ fixture-verified only.
 **`savedResets`** carries `availableCount` (credits held), `soonestExpiresAt`
 (the next expiry), `credits` (each with its own `expiresAt`) and, where the
 provider says what each credit restores, `kinds`. Credits are granted to one
-account, never to a provider. Codex credits can be redeemed by this module
-automatically ([6.6](#usedpercent-can-be-lower-than-what-the-provider-reported))
-and on request, through
-[`usage.use_saved_reset`](#usageuse_saved_reset-explicit-phone-redemption). The
-same is true of Claude credits, which are used automatically only shortly before
-they end.
+account, never to a provider. Codex and Claude resets can be used
+[automatically](#saved-resets-one-rule-for-chatgpt-and-claude) or on request through
+[`usage.use_saved_reset`](#usageuse_saved_reset-explicit-phone-redemption).
 Claude's inventory counts unpaused, started, unexpired grants with resets left
 on an eligible account (paused, future, expired and ineligible grants are
 excluded); a grant Claude marks not usable right now still counts. A credit
@@ -3570,9 +3426,9 @@ completeness until that inventory has been reconciled.
 ```
 
 It says per provider when insula uses a saved reset by itself: `by_hand`,
-`before_expiry` or `when_work_stops`. An absent member or an unknown value means
-`by_hand`. While a provider's `saved_resets` isn't set, its older setting shows as
-`before_expiry` when it is on. Settings that can't be read show as `by_hand`. The
+`before_expiry` or `when_work_stops`. It always states the choice in force.
+An absent member or an unknown value means `by_hand`. Settings that can't be
+read show as `by_hand`. The
 answer `switched_off` to a question always wins over an older `savedResetUse`.
 
 **Proven by:** `usage_get_says_when_each_providers_resets_are_used`.
@@ -3686,7 +3542,6 @@ because two identity-less credentials cannot be shown to be one account.
 `ordinary_consumption_is_not_a_drop`,
 `a_plan_that_starts_or_ends_is_not_a_quota_drop`,
 `a_slot_that_changes_from_a_month_to_a_week_is_not_a_quota_drop`,
-`relaxation_engaging_is_not_a_drop`,
 `the_fold_window_folds_siblings_and_spares_a_later_reset`,
 `the_refresher_attributes_a_drop_to_the_account_it_observed`.
 
@@ -3774,7 +3629,7 @@ fields are provider-scoped:
 | `credentialRef` | lane | the vault record of the lane that served this entry |
 | `fetchedAt` | account | that slot's own last success |
 | `savedResets` | account | reset credits are granted to **one** account |
-| `usage` (incl. `rawUsedPercent`) | account | measured against that account's own limits |
+| `usage` | account | measured against that account's own limits |
 | `spend` | account | credit is bought per account |
 | `error` | account | that lane's failure, not the provider's |
 
@@ -3804,7 +3659,7 @@ not happened, never zero.
 | Metric | Type | Meaning |
 |---|---|---|
 | `buildCommit` | string | the commit the running binary was built from |
-| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexAutoUseResetsSecs` (number), `codexRedeemOnAccountWallMinResetSecs` (effective threshold in seconds, `0` when off), `codexResetsArmed` (boolean), `claudeAutoUseResetsSecs` (number), `claudeResetsArmed` (boolean), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. With managed settings insula also looks at the person's own file, every five seconds and just before each automatic use. While that file exists and the daemon couldn't use it, automatic resets are off: it isn't a readable, regular file, isn't valid JSONC, has a key twice in one place, or has a setting or a value that insula's schema doesn't allow. Then `lastError` names what is wrong, and so does the health `detail` if they would be on otherwise. The daemon still delivers the last approved settings. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values; an invalid `codex.redeem_on_account_wall_min_reset_secs` disables only that setting. |
+| `quotaConfig` | object or `null` | live settings from the daemon (`source: "daemon"`) or the older-daemon file fallback `cortexkit/<module_id>.jsonc` (`source: "file"`). The object has `codexSavedResets` and `claudeSavedResets` (each `by_hand`, `before_expiry` or `when_work_stops`), `loadedAt` (RFC 3339 time of the last usable apply, including a missing fallback file, or `null` if never), and `lastError` (latest config error, or `null`). Managed settings serve defaults until a usable view applies. If a later delivery or fetch is refused or gets no answer, automatic resets are off until the next usable one, and the other settings keep their last good values. With managed settings insula also looks at the person's own file, every five seconds and just before each automatic use. While that file exists and the daemon couldn't use it, automatic resets are off: it isn't a readable, regular file, isn't valid JSONC, has a key twice in one place, or has a setting or a value that insula's schema doesn't allow. Then `lastError` names what is wrong, and so does the health `detail` if they would be on otherwise. The daemon still delivers the last approved settings. In file mode, a stat, read or parse failure disarms automatic resets and keeps other settings at their last good values. |
 | `providersTotal` | number | providers registered |
 | `fresh` | number | providers serving a reading inside the freshness horizon |
 | `stale` | number | providers serving a reading preserved through transient failure |
@@ -4160,8 +4015,8 @@ that subscription. Two or more teams on the same plan are ambiguous: nothing is
 served, and their IDs and names are logged once (and again only when that list
 changes). Teams beyond the request budget are not guessed at. To choose
 explicitly, set the optional string `muse.team_id` in the quota config, for
-example `{"muse":{"team_id":"424242424242"}}`; it reloads live on the same
-schedule as `codex.auto_use_resets`, and then only that team is read. A web
+example `{"muse":{"team_id":"424242424242"}}`; it reloads without a restart,
+and then only that team is read. A web
 reading that serves is remembered like a full one, so later idle answers cost
 no further requests. It is remembered for that choice of team: when
 `muse.team_id` or the login's plan changes, the next idle answer reads the web

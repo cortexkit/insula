@@ -41,7 +41,6 @@ pub fn notice(used: &AutomaticUse, one_of_several: bool) -> Value {
     let why = match used.why {
         Why::WorkWouldStop => "All accounts were at their limit.",
         Why::BeforeExpiry => "It would have expired soon.",
-        Why::AccountAtLimit => "The account was at its limit.",
     };
     let left = match used.remaining {
         None => String::new(),
@@ -213,11 +212,6 @@ mod tests {
                 "severity": "attention",
                 "key": key("codex"), "client_id": key("codex"),
             })
-        );
-        let older = used("codex", None, Why::AccountAtLimit, None);
-        assert_eq!(
-            notice(&older, false)["body"],
-            "The account was at its limit."
         );
     }
 

@@ -68,6 +68,10 @@ impl RedemptionRecord {
         self.status == JournalStatus::Pending && !self.claude_declined
     }
 
+    fn needs_manual(&self) -> bool {
+        self.is_codex() && self.status == JournalStatus::Pending && self.codex_credit_id.is_none()
+    }
+
     /// Insula started it, under this rule or under the older settings. Every
     /// Claude record says `manual`, so there the id tells.
     fn by_insula(&self) -> bool {
@@ -107,9 +111,10 @@ fn bounds_of<'r, 'k>(
             if record.spend_bound_covers(provider, key) {
                 let until = bounds.account_until.entry(key.to_owned()).or_insert(latest);
                 *until = (*until).max(latest + account_bound);
+                if record.needs_manual() {
+                    bounds.needs_manual.insert(key.to_owned());
+                }
             }
-            // One that didn't name its reset can't be repeated by insula, so it
-            // holds back for the bound and no longer; see `reserve_use`.
             if record.is_for(provider, key) && record.undecided() && record.selector().is_some() {
                 bounds.unfinished.insert(key.to_owned());
             }
@@ -155,9 +160,8 @@ impl RedemptionJournal {
         let claude = provider == CLAUDE_PROVIDER;
         // What is left here is over or can be taken up again. A request that
         // Claude declined used nothing: for the same grant it's asked again
-        // under its own id. A ChatGPT request by hand can lack a name. It's older
-        // than the bound, and if it had been carried out, a reading taken now
-        // couldn't list this credit for an account that is still at its limit.
+        // under its own id. A nameless ChatGPT request is held by `bounds_of`
+        // until a person finishes it: guessing which credit it used is unsafe.
         for record in &mut records {
             if !record.is_for(provider, key) || record.status != JournalStatus::Pending {
                 continue;
@@ -297,7 +301,23 @@ impl ResetCoordinator {
         now: DateTime<Utc>,
     ) -> Result<Bounds, JournalError> {
         let _guard = self.journal_io.lock().unwrap_or_else(|p| p.into_inner());
-        bounds_of(self.journal.records()?.iter(), provider, keys, now)
+        let records = self.journal.records()?;
+        if provider == CODEX_PROVIDER {
+            let held: HashSet<_> = records
+                .iter()
+                .filter(|r| r.needs_manual())
+                .map(|r| (r.seat_key(), r.redeem_request_id.clone()))
+                .collect();
+            let mut announced = self
+                .pending_without_credit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (key, _) in held.difference(&announced) {
+                eprintln!("{LOG_TAG} codex reset withheld for account_id={} reason=pending_without_credit: Use a saved reset of this account by hand to finish the earlier request.", key.escape_debug());
+            }
+            *announced = held;
+        }
+        bounds_of(records.iter(), provider, keys, now)
     }
 
     /// `provider`'s requests that may have been carried out and named their

@@ -43,10 +43,14 @@ Before you go back to a version without `codex.saved_resets`,
 remove those settings from the managed settings. An older version refuses settings with a key
 that it does not know, and then uses its defaults.
 
+A version that still uses the old reset numbers can start following those
+numbers again. Check them before going back. Set them to `0` to keep automatic
+resets off.
+
 ### Going back to 0.11.0 or older with an unfinished ChatGPT reset
 
-If `codex.auto_use_resets` is above 0, `codex.saved_resets` isn't set and a ChatGPT
-record in the journal is pending, set `codex.auto_use_resets` to 0 before you go
+If `codex.auto_use_resets` is above 0 and a ChatGPT record in the journal is
+pending, set `codex.auto_use_resets` to 0 before you go
 back and leave it there: those versions send such a request again at once, and can
 use the reset although the account has room. Or finish the record first by using a
 saved reset of that account by hand, at the earliest 30 minutes after the last
@@ -156,65 +160,10 @@ has the whole rule. For ChatGPT, only OpenAI's own `limit_reached` puts an
 account at its limit. A window at 100% without it doesn't count, and without AI
 Model Routing such an account can stay like that until OpenAI refuses a request.
 
-An unknown value, or a time that isn't a whole number of seconds, switches
-automatic use off for that provider and is reported as a settings error. Once
-`saved_resets` is set for a provider, whatever its value, the older settings
-below have no effect for it, and the log says so once. While it is absent, they
-work exactly as they always did.
+An unknown choice, or a time that isn't a whole number of seconds, switches
+automatic use off for that provider and is reported as a settings error.
 
-The older Codex settings:
-
-```jsonc
-{
-  "codex": {
-    // Seconds before a banked Codex reset credit expires at which insula may
-    // redeem it. 0 (the default) never redeems and never relaxes usedPercent.
-    // Clamped to 30 days.
-    "auto_use_resets": 86400,
-    // Optional: let a walled account spend a saved reset rather than wait
-    // at least one day for its own reset, even if another account has room.
-    "redeem_on_account_wall_min_reset_secs": 86400
-  }
-}
-```
-
-`redeem_on_account_wall_min_reset_secs` is off when absent or set to `0`, and
-does not arm redemption on its own: `auto_use_resets` must also be above `0`.
-With `86400` as shown, an account with a saved reset can redeem when its wall
-won't lift for at least one day. The wall lifts when the last window at its limit
-resets. If any of those windows has no reset time, the exception does not apply.
-Redemption restarts the window at the time you redeem, giving up the account's
-original scheduled reset. An invalid value (anything other than a nonnegative
-integer) disables the exception and is reported as a config error without
-changing `auto_use_resets`.
-
-The older Claude setting:
-
-```jsonc
-{
-  "claude": {
-    // Seconds before a Claude saved reset ends at which insula may use it.
-    // 0 (the default) never uses one. Clamped to 30 days.
-    "auto_use_resets": 7200
-  }
-}
-```
-
-It is off by default. When it is on, insula uses a saved reset that would
-otherwise end unused. It does so only when Claude says that the reset can be
-used now and the limit it restores is at least 1% used. The account does not
-have to be at its limit. At most one reset is used per account in 30 minutes,
-and a manual use counts too. `usedPercent` is never changed. insula checks after
-each Claude poll. Two polls can be 15 minutes apart, so set at least an hour
-(`3600`). A larger value uses resets earlier, not better. The value must be a
-whole number of seconds. Managed settings refuse anything else, and in the file
-of an older daemon anything else means `0`. When a reset that ends soon is not
-used, the log
-[says why](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).
-
-Each use spends one of the account's Claude saved resets. Codex redemption
-spends real Codex credit; see [`SECURITY.md`](../SECURITY.md) and
-[`consumer-contract.md`](consumer-contract.md#usedpercent-can-be-lower-than-what-the-provider-reported).
+Each use spends a saved reset. See [SECURITY.md](../SECURITY.md).
 Arm one host per account: the redemption journal is per host, so two hosts
 armed for the same Codex or Claude account do not coordinate.
 

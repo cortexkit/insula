@@ -96,7 +96,7 @@ mod usage_watch_tests;
 /// How often the config file is checked for an edit. Each check reads the small
 /// file; it is parsed again only when its bytes changed.
 /// Five seconds is well inside one refresher turn (60 s), so an operator who
-/// sets `codex.auto_use_resets` to 0 stops every redemption decided after the
+/// chooses `by_hand` stops every automatic use decided after the
 /// next check; a tick already past its decision is not recalled.
 const CONFIG_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1444,11 +1444,8 @@ fn health_report(
     // above only because that literal is at `json!`'s recursion limit.
     let quota_config = quota_config_status.as_ref().map(|status| {
         json!({
-            "codexAutoUseResetsSecs": status.config.codex.auto_use_resets,
-            "codexRedeemOnAccountWallMinResetSecs": status.config.codex.account_wall_min_reset_secs(),
-            "codexResetsArmed": status.config.codex.is_enabled(),
-            "claudeAutoUseResetsSecs": status.config.claude.auto_use_resets,
-            "claudeResetsArmed": status.config.claude.is_enabled(),
+            "codexSavedResets": status.config.saved_reset_use("codex").as_str(),
+            "claudeSavedResets": status.config.saved_reset_use("claude").as_str(),
             "source": match status.source {
                 ConfigSource::Daemon => "daemon",
                 ConfigSource::File => "file",
@@ -2631,26 +2628,15 @@ fn manifest(
                         near expiry"
                     .to_string(),
             },
-            // Config-resolved rather than constant: the arming threshold is
-            // codex.auto_use_resets in quota settings, which apply while
-            // the module runs, so the effective value is the last one the
-            // reloader applied (health reports it under `quotaConfig`). Naming the
-            // source rather than a number keeps the declaration from
-            // claiming a cadence it cannot know.
             cadence: Some(SignalCadence::Derived {
-                source: "codex.saved_resets in quota settings, or \
-                         codex.auto_use_resets while that is absent, applied live; \
+                source: "the ChatGPT saved-reset choice, applied live; \
                          health.check quotaConfig reports the value in force"
                     .to_string(),
             }),
             domain: Some("provider-usage".to_string()),
             note: Some(
-                "Spends a banked OpenAI reset credit, which ZEROES the account's used \
-                 percent upstream. Off unless codex.saved_resets or the older \
-                 auto_use_resets asks for it. While auto_use_resets is \
-                 engaged, the entry publishes usedPercent 0 beside the real figure in \
-                 rawUsedPercent -- that pair is the per-observation discriminator, and \
-                 it is on the wire whether or not this declaration is read."
+                "Uses a saved OpenAI reset and then reads the account again. \
+                 Off unless the ChatGPT saved-reset choice allows automatic use."
                     .to_string(),
             ),
         },
@@ -2664,18 +2650,14 @@ fn manifest(
                     .to_string(),
             },
             cadence: Some(SignalCadence::Derived {
-                source: "claude.saved_resets in quota settings, or \
-                         claude.auto_use_resets while that is absent, applied live; \
+                source: "the Claude saved-reset choice, applied live; \
                          health.check quotaConfig reports the value in force"
                     .to_string(),
             }),
             domain: Some("provider-usage".to_string()),
             note: Some(
-                "Spends a saved Claude reset, which lowers the account's used percent \
-                 upstream before the window's own reset time. Off unless \
-                 claude.saved_resets or the older claude.auto_use_resets asks for \
-                 it. Nothing on the reading marks it: \
-                 usedPercent is Claude's own figure, and savedResets drops by one."
+                "Uses a saved Claude reset and then reads the account again. \
+                 Off unless the Claude saved-reset choice allows automatic use."
                     .to_string(),
             ),
         },
@@ -4393,7 +4375,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.codex.auto_use_resets, 86_400);
+        assert_eq!(config.saved_reset_use("codex").as_str(), "when_work_stops");
     }
 
     #[test]
@@ -4442,25 +4424,21 @@ mod tests {
             metrics.unwrap()["quotaConfig"].clone()
         };
         let armed = quota_config(&registry);
-        assert_eq!(armed["codexAutoUseResetsSecs"], 3600);
-        assert_eq!(armed["codexRedeemOnAccountWallMinResetSecs"], 86400);
-        assert_eq!(armed["codexResetsArmed"], true);
+        assert_eq!(armed["codexSavedResets"], "when_work_stops");
+        assert_eq!(armed["claudeSavedResets"], "by_hand");
+        assert_eq!(armed.as_object().unwrap().len(), 5);
         assert!(armed["loadedAt"].is_string(), "{armed}");
-
-        std::fs::write(&path, "{ \"codex\": { \"auto_use_resets\": 3600 } }").unwrap();
-        assert!(reloader.check().is_some());
-        let unset = quota_config(&registry);
-        assert_eq!(unset["codexRedeemOnAccountWallMinResetSecs"], 0);
-        assert_eq!(unset["codexResetsArmed"], true);
 
         // JSONC with a comment, and a different length so the edit is seen
         // whatever the timestamp resolution.
-        std::fs::write(&path, "{ // off\n \"codex\": { \"auto_use_resets\": 0 } }").unwrap();
+        std::fs::write(
+            &path,
+            "{ // off\n \"codex\": { \"saved_resets\": \"by_hand\", \"auto_use_resets\": 3600 } }",
+        )
+        .unwrap();
         assert!(reloader.check().is_some());
         let disarmed = quota_config(&registry);
-        assert_eq!(disarmed["codexAutoUseResetsSecs"], 0);
-        assert_eq!(disarmed["codexRedeemOnAccountWallMinResetSecs"], 0);
-        assert_eq!(disarmed["codexResetsArmed"], false);
+        assert_eq!(disarmed["codexSavedResets"], "by_hand");
         assert_eq!(disarmed["lastError"], serde_json::Value::Null);
 
         let _ = std::fs::remove_file(path);
@@ -4472,7 +4450,8 @@ mod tests {
         let path = temp_config_path("health-broken-file");
         let _ = std::fs::remove_file(&path);
         let live = LiveQuotaConfig::daemon_managed().with_user_file(user_file_check(path.clone()));
-        let armed = json!({"codex": {"auto_use_resets": 3600}, "muse": {"team_id": "team"}});
+        let armed =
+            json!({"codex": {"saved_resets": "when_work_stops"}, "muse": {"team_id": "team"}});
         live.apply_managed(Ok(serde_json::from_value(armed).unwrap()));
         let health = || {
             let HealthReport {
@@ -4490,7 +4469,7 @@ mod tests {
         };
         let (detail, config) = health();
         assert_eq!(detail, None, "a missing file is in order");
-        assert_eq!(config["codexResetsArmed"], true);
+        assert_eq!(config["codexSavedResets"], "when_work_stops");
 
         std::fs::write(&path, r#"{"codex": {"auto_use_resets": 0"#).unwrap();
         live.check_user_file();
@@ -4502,8 +4481,7 @@ mod tests {
                  `ck doctor` names the file."
             )
         );
-        assert_eq!(config["codexResetsArmed"], false);
-        assert_eq!(config["codexAutoUseResetsSecs"], 0);
+        assert_eq!(config["codexSavedResets"], "by_hand");
         assert_eq!(config["lastError"], "the settings file isn't valid JSONC");
         assert_eq!(live.muse().team_id.as_deref(), Some("team"));
 
@@ -4516,13 +4494,13 @@ mod tests {
             detail.contains("a value that isn't allowed, in codex.saved_resets"),
             "{detail}"
         );
-        assert_eq!(config["codexResetsArmed"], false);
+        assert_eq!(config["codexSavedResets"], "by_hand");
 
         std::fs::write(&path, "{ // any valid file\n}").unwrap();
         live.check_user_file();
         let (detail, config) = health();
         assert_eq!(detail, None);
-        assert_eq!(config["codexResetsArmed"], true);
+        assert_eq!(config["codexSavedResets"], "when_work_stops");
         let _ = std::fs::remove_file(path);
     }
 
@@ -4544,16 +4522,14 @@ mod tests {
         std::fs::write(&path, r#"{ "claude": { "auto_use_resets": 86400 } }"#).unwrap();
         let (live, mut reloader) = load_quota_config_file(&path);
         let armed = quota_config(&live);
-        assert_eq!(armed["claudeAutoUseResetsSecs"], 86400);
-        assert_eq!(armed["claudeResetsArmed"], true);
-        assert_eq!(armed["codexResetsArmed"], false);
+        assert_eq!(armed["claudeSavedResets"], "before_expiry");
+        assert_eq!(armed["codexSavedResets"], "by_hand");
 
         std::fs::write(&path, r#"{ "codex": { "auto_use_resets": 3600 } }"#).unwrap();
         assert!(reloader.check().is_some());
         let off = quota_config(&live);
-        assert_eq!(off["claudeAutoUseResetsSecs"], 0);
-        assert_eq!(off["claudeResetsArmed"], false);
-        assert_eq!(off["codexResetsArmed"], true);
+        assert_eq!(off["claudeSavedResets"], "by_hand");
+        assert_eq!(off["codexSavedResets"], "when_work_stops");
         let _ = std::fs::remove_file(path);
     }
 

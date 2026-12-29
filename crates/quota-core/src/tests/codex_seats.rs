@@ -6,7 +6,7 @@
 //! saved-reset rules apply per person; until then it stays one merged row.
 
 use super::*;
-use crate::codex_resets::{seat_key, ManualReservation, Reservation, SavedResetError};
+use crate::codex_resets::{seat_key, ManualReservation, SavedResetError};
 use crate::vault_handles::CodexWorkspacePeople;
 
 const WORKSPACE: &str = "workspace-synthetic-shared";
@@ -448,31 +448,6 @@ fn the_split_decision_reads_every_codex_row_of_the_workspace() {
     assert_eq!(loader.codex_seat_person(UNSETTLED, WORKSPACE), None);
 }
 
-/// The Codex provider keys its reset rules on the seat for a vault sign-in of
-/// a known workspace, and on the account alone for the local lane.
-#[test]
-fn the_codex_provider_keys_resets_on_the_seat() {
-    let loader = listed(vec![
-        seat_row(ORIGINAL, Some(FIRST), "active"),
-        seat_row(OTHER_SEAT, Some(SECOND), "active"),
-    ]);
-    let provider = crate::codex::CodexProvider::new_with_handle_loader(
-        crate::config::CodexConfig::default(),
-        None,
-        loader,
-    );
-    let seat = CredentialHandle::scoped(ORIGINAL, "oauth");
-    assert_eq!(
-        provider.seat_for(Some(&seat), WORKSPACE),
-        seat_key(WORKSPACE, Some(FIRST))
-    );
-    assert_eq!(
-        provider.seat_for(Some(&CredentialHandle::implicit()), WORKSPACE),
-        WORKSPACE
-    );
-    assert_eq!(provider.seat_for(None, WORKSPACE), WORKSPACE);
-}
-
 #[test]
 fn malformed_person_ids_in_a_direct_listing_keep_the_workspace_merged() {
     for malformed in ["person with spaces", "person=x"] {
@@ -489,36 +464,6 @@ fn first_seat() -> String {
 
 fn second_seat() -> String {
     seat_key(WORKSPACE, Some(SECOND))
-}
-
-/// Seat one is at its limit while seat two of the same workspace has room:
-/// seat one keeps its banked reset, exactly as two separate accounts would.
-#[tokio::test]
-async fn a_walled_seat_keeps_its_reset_while_another_seat_has_room() {
-    let temp = ResetTempDir::new("seat-sibling-room");
-    let coordinator = ResetCoordinator::new(temp.journal()).unwrap();
-    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
-    coordinator.observe_headroom(
-        &second_seat(),
-        &reset_facts(44.0, false),
-        false,
-        None,
-        Instant::now(),
-    );
-    let result = coordinator
-        .process_tick(
-            &first_seat(),
-            walled_tick_far_from_expiry(reset_now()),
-            &transport,
-            &request_for(WORKSPACE),
-        )
-        .await;
-    assert_eq!(
-        transport.posts.load(Ordering::SeqCst),
-        0,
-        "a seat's banked reset was spent while another seat had room"
-    );
-    assert!(!result.trigger.exhaustion_trigger);
 }
 
 #[test]
@@ -616,76 +561,52 @@ fn a_seat_spend_holds_the_merged_row_after_a_merge() {
     ));
 }
 
-async fn leave_a_pending_attempt_and_check_the_automatic_bound(
+fn leave_a_pending_attempt_and_check_the_automatic_bound(
     journal: &RedemptionJournal,
     pending_key: &str,
     next_key: &str,
 ) {
     let now = Utc::now();
-    // Outside the ten-minute provider-wide floor but inside the seat's bound.
-    let attempted_at = now - chrono::Duration::minutes(20);
-    let Reservation::New(id) = journal.reserve(pending_key, attempted_at).unwrap() else {
-        panic!("expected a new reservation for {pending_key}");
+    let attempted_at = now - chrono::Duration::days(30);
+    let ManualReservation::Pending { request_id, .. } = journal
+        .reserve_manual(pending_key, "old-request-0001", attempted_at)
+        .unwrap()
+    else {
+        panic!("expected a new reservation");
     };
     journal
-        .record_attempt(pending_key, &id, attempted_at)
+        .record_attempt(pending_key, &request_id, attempted_at)
         .unwrap();
-    let before = journal.records().unwrap();
     let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
-    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
-    let result = coordinator
-        .process_tick(
-            next_key,
-            reset_tick_input(now, reset_facts(50.0, false)),
-            &transport,
-            &request_for(WORKSPACE),
-        )
-        .await;
-    assert!(result.journal_ok && result.trigger.expiry_trigger);
-    assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
-    assert_eq!(journal.records().unwrap(), before);
-    assert_eq!(
-        journal.reserve(next_key, now).unwrap(),
-        Reservation::SpendBound
-    );
-    assert_eq!(
-        journal.reserve(pending_key, now).unwrap(),
-        Reservation::ExistingPending(id)
+    let bounds = coordinator
+        .automatic_bounds("codex", [next_key, "unrelated"].into_iter(), now)
+        .unwrap();
+    assert!(bounds.refusal(next_key, now).is_some());
+    assert!(bounds.needs_manual.contains(next_key));
+    assert!(bounds.refusal("unrelated", now).is_none());
+    assert!(
+        matches!(journal.reserve_manual(pending_key, "another-press", now).unwrap(), ManualReservation::Pending { request_id: original, .. } if original == request_id)
     );
 }
 
-#[tokio::test]
-async fn a_pending_merged_spend_blocks_automatic_spend_on_a_seat() {
+#[test]
+fn a_pending_merged_spend_blocks_automatic_spend_on_a_seat() {
     let temp = ResetTempDir::new("pending-merged-then-split");
-    let journal = temp.journal();
-    leave_a_pending_attempt_and_check_the_automatic_bound(&journal, WORKSPACE, &first_seat()).await;
-
-    // The pending request must not stop an unrelated workspace from spending.
-    let other = "workspace-synthetic-other";
-    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
-    let transport = MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
-    let result = coordinator
-        .process_tick(
-            other,
-            reset_tick_input(Utc::now(), reset_facts(50.0, false)),
-            &transport,
-            &request_for(other),
-        )
-        .await;
-    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
-    assert_eq!(result.outcome, Some(ConsumeOutcome::Reset));
-    assert_eq!(journal.records().unwrap().len(), 2);
+    leave_a_pending_attempt_and_check_the_automatic_bound(
+        &temp.journal(),
+        WORKSPACE,
+        &first_seat(),
+    );
 }
 
-#[tokio::test]
-async fn a_pending_seat_spend_blocks_automatic_spend_on_the_merged_row() {
+#[test]
+fn a_pending_seat_spend_blocks_automatic_spend_on_the_merged_row() {
     let temp = ResetTempDir::new("pending-split-then-merged");
     leave_a_pending_attempt_and_check_the_automatic_bound(
         &temp.journal(),
         &first_seat(),
         WORKSPACE,
-    )
-    .await;
+    );
 }
 
 /// A journal written before seats existed: its records carry no person and
@@ -762,92 +683,36 @@ fn a_legacy_account_with_a_seat_suffix_counts_for_bounds_but_never_replays() {
         .unwrap();
     };
     write(&colliding_key, "old-request-0001");
-    assert_eq!(
-        journal
-            .inspect_account(&colliding_key, now)
-            .unwrap()
-            .pending_id,
-        None,
-        "a legacy account spelling must not replay as a different account's seat"
-    );
-    assert!(matches!(
-        journal.reserve(&colliding_key, now).unwrap(),
-        Reservation::ProviderFloor(_)
-    ));
-    assert!(matches!(
-        journal
-            .reserve(
-                &seat_key(&colliding_key, Some(SECOND)),
-                now + chrono::Duration::minutes(11)
-            )
-            .unwrap(),
-        Reservation::SpendBound
-    ));
+    let coordinator = ResetCoordinator::new(journal.clone()).unwrap();
+    assert!(coordinator
+        .saved_reset_outcome(&colliding_key, "old-request-0001")
+        .unwrap()
+        .is_none());
+    assert!(!coordinator
+        .automatic_bounds("codex", [colliding_key.as_str()].into_iter(), now)
+        .unwrap()
+        .needs_manual
+        .contains(&colliding_key));
+    let actual_seat = seat_key(&colliding_key, Some(SECOND));
+    let after_floor = now + chrono::Duration::minutes(31);
+    assert!(coordinator
+        .automatic_bounds("codex", [actual_seat.as_str()].into_iter(), after_floor)
+        .unwrap()
+        .refusal(&actual_seat, after_floor)
+        .is_some());
 
     let malformed = "legacy\tworkspace";
     write(malformed, "old-request-0001");
-    assert!(matches!(
-        journal.reserve(malformed, now).unwrap(),
-        Reservation::SpendBound
-    ));
+    assert!(coordinator
+        .automatic_bounds("codex", [malformed].into_iter(), after_floor)
+        .unwrap()
+        .refusal(malformed, after_floor)
+        .is_some());
 
     write(WORKSPACE, "old-request-0001");
-    assert!(matches!(
-        journal.reserve(&seat_key(WORKSPACE, None), now).unwrap(),
-        Reservation::ExistingPending(id) if id == "old-request-0001"
-    ));
-}
-
-/// A legacy account can be spelled like a real seat of another workspace. Its
-/// redemption is still another account's, and that seat's own reading says
-/// nothing about it, so it fences the seat for the whole cross-account bound.
-#[tokio::test]
-async fn a_legacy_account_spelled_like_a_seat_still_fences_that_seat() {
-    let seat = first_seat();
-    for (account, expected_posts) in [
-        (seat.as_str(), 0),
-        // Control: a real account read after its reset releases the fence.
-        ("other-workspace", 1),
-    ] {
-        let temp = ResetTempDir::new("legacy-account-cross-account-fence");
-        let journal = temp.journal();
-        // Past the provider-wide floor, inside the cross-account bound.
-        let at = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-        std::fs::write(
-            journal.path(),
-            serde_json::to_vec(&serde_json::json!([{
-                "account_id": account,
-                "redeem_request_id": "old-request-0001",
-                "created_at": at,
-                "last_attempt_at": at,
-                "attempt_count": 1,
-                "status": "resolved",
-                "outcome": "reset",
-                "resolved_at": at
-            }]))
-            .unwrap(),
-        )
-        .unwrap();
-        let coordinator = ResetCoordinator::new(journal).unwrap();
-        let transport =
-            MockResetTransport::new(MockConsumeBehavior::Outcome(ConsumeOutcome::Reset));
-        if account != seat {
-            observe_walled(&coordinator, account, lifts_in_days(2));
-        }
-        observe_walled(&coordinator, &seat, lifts_in_days(5));
-        tick_account(
-            &coordinator,
-            &transport,
-            &seat,
-            exhaustion_tick(lifts_in_days(5)),
-        )
-        .await;
-        assert_eq!(
-            transport.posts.load(Ordering::SeqCst),
-            expected_posts,
-            "earlier reset recorded for {account:?}"
-        );
-    }
+    assert!(
+        matches!(journal.reserve_manual(WORKSPACE, "another-press", after_floor).unwrap(), ManualReservation::Pending { request_id, .. } if request_id == "old-request-0001")
+    );
 }
 
 // ---- usage.use_saved_reset through the real Codex provider ----
@@ -926,10 +791,6 @@ async fn real_seats(seats: &[(&'static str, Option<&'static str>)]) -> RealSeats
     )));
     let journal = temp.journal().with_resolution_time(reset_now());
     let provider = crate::codex::CodexProvider::new_for_test(
-        crate::config::CodexConfig {
-            auto_use_resets: 0,
-            ..crate::config::CodexConfig::default()
-        },
         Some(Arc::new(SeatVaultSource::new(seats))),
         transport.clone(),
         Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
@@ -1041,7 +902,6 @@ fn just_started(seats: &RealSeats) -> Registry {
     let loader = Arc::new(VaultHandleLoader::default());
     loader.await_first_answer();
     let provider = crate::codex::CodexProvider::new_for_test(
-        crate::config::CodexConfig::default(),
         Some(Arc::new(SeatVaultSource::new(SPLIT))),
         seats.transport.clone(),
         Arc::new(ResetCoordinator::new(seats.journal.clone()).unwrap()),
@@ -1200,7 +1060,6 @@ async fn a_seat_spend_refuses_a_sign_in_that_changed_person() {
     // The listing still says the first person, but the record now serves the second.
     let replaced = CredentialHandle::scoped(ORIGINAL, "oauth");
     let provider = crate::codex::CodexProvider::new_for_test(
-        crate::config::CodexConfig::default(),
         Some(Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(SECOND))]))),
         seats.transport.clone(),
         Arc::new(ResetCoordinator::new(seats.journal.clone()).unwrap()),
@@ -1223,13 +1082,14 @@ async fn a_seat_spend_refuses_a_sign_in_that_changed_person() {
 #[tokio::test]
 async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed_seat() {
     use crate::config::{CodexConfig, LiveQuotaConfig, QuotaConfig};
+    use crate::saved_resets::settings::SavedResetChoice;
 
     let temp = ResetTempDir::new("seat-automatic-identity");
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let server = spawn_walled_usage_server(listener, 4);
+    let server = spawn_walled_usage_server(listener, 5);
     let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
     let source = Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(FIRST))]));
     let config = LiveQuotaConfig::daemon_managed();
@@ -1238,7 +1098,6 @@ async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed
         ConsumeOutcome::Reset,
     )));
     let provider = crate::codex::CodexProvider::new_for_test(
-        config.clone(),
         Some(source.clone()),
         transport.clone(),
         Arc::new(ResetCoordinator::new(journal.clone()).unwrap()),
@@ -1246,15 +1105,15 @@ async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed
         temp.dir.join("absent-codex-home"),
     )
     .with_vault_base_for_test(format!("http://{address}/backend-api"));
-    let mut registry = Registry::new(vec![Box::new(provider)]);
+    let mut registry =
+        Registry::new(vec![Box::new(provider)]).with_live_config_for_test(config.clone());
     registry.attach_vault_handle_loader(loader.clone());
 
     let (rows, _) = published(&registry).await;
     assert_eq!(persons(&rows), [Some(FIRST)]);
     config.apply_managed(Ok(QuotaConfig {
         codex: CodexConfig {
-            auto_use_resets: 60,
-            ..CodexConfig::default()
+            saved_resets: SavedResetChoice::Set(crate::saved_resets::SavedResetUse::WhenWorkStops),
         },
         ..QuotaConfig::default()
     }));
@@ -1303,6 +1162,18 @@ async fn automatic_spends_and_rows_wait_until_the_credential_confirms_the_listed
     let (rows, complete) = published(&registry).await;
     assert!(complete);
     assert_eq!(persons(&rows), [Some(SECOND)]);
+    let answer = Arc::new(registry)
+        .request_saved_reset(
+            crate::saved_resets::Question::from_params(
+                &serde_json::json!({"provider":"codex","credential_refs":[ORIGINAL]}),
+            )
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(answer, crate::saved_resets::Answer::Used { .. }),
+        "{answer:?}"
+    );
     assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
     assert_eq!(
         journal.records().unwrap()[0].person_id.as_deref(),
@@ -1321,7 +1192,6 @@ async fn a_cached_reading_waits_for_a_fetch_after_the_listing_changes_person() {
     let server = spawn_walled_usage_server(listener, 1);
     let loader = listed(vec![seat_row(ORIGINAL, Some(FIRST), "active")]);
     let provider = crate::codex::CodexProvider::new_for_test(
-        crate::config::CodexConfig::default(),
         Some(Arc::new(SeatVaultSource::new(&[(ORIGINAL, Some(FIRST))]))),
         Arc::new(MockResetTransport::new(MockConsumeBehavior::Outcome(
             ConsumeOutcome::Reset,

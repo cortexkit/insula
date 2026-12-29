@@ -1305,12 +1305,9 @@ async fn only_when_work_stops_answers_a_question() {
             // The accounts aren't even polled for it.
             assert_eq!(fixture.stand.poll_count.load(Ordering::SeqCst), 1);
         }
-        // Without the new setting, and with settings that can't be read.
+        // Without a choice, and with settings that can't be read.
         let fixture = Fixture::new(provider, "when_work_stops", &accounts).await;
-        let older = json!({provider: {"auto_use_resets": 86_400}});
-        fixture
-            .config
-            .apply_managed(Ok(serde_json::from_value(older).unwrap()));
+        fixture.config.apply_managed(Ok(Default::default()));
         assert_eq!(fixture.word().await, "switched_off");
         fixture.choose("when_work_stops");
         fixture.config.apply_managed(Err("test refusal".into()));
@@ -1428,9 +1425,7 @@ fn switched_to_by_hand_while_a_use_waits_for_the_journal_nothing_is_sent() {
     let config = fixture.config.clone();
     let gate: Gate = {
         let inner = config.clone();
-        Arc::new(move || {
-            inner.saved_reset_policy("codex").rule().choice == SavedResetUse::WhenWorkStops
-        })
+        Arc::new(move || inner.saved_reset_use("codex") == SavedResetUse::WhenWorkStops)
     };
     let holding = journal.hold_journal();
     let reached = journal.reservations_reached();
@@ -1730,10 +1725,10 @@ async fn repeats_become_rarer() {
     }
 }
 
-/// A ChatGPT press that named no credit, because the list couldn't be read, can't
-/// be repeated by insula. It holds back for its half hour and then no longer.
+/// A ChatGPT press that named no credit must be finished by hand. A new
+/// automatic use could otherwise spend a second credit.
 #[tokio::test(start_paused = true)]
-async fn an_unanswered_manual_press_does_not_block_the_account_for_good() {
+async fn an_unanswered_nameless_press_holds_automatic_use_until_finished_by_hand() {
     let accounts = [(A, at_limit("codex", "ra"))];
     let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
     fixture.reply(Reply::Lost);
@@ -1747,8 +1742,42 @@ async fn an_unanswered_manual_press_does_not_block_the_account_for_good() {
     fixture.pass(1);
     fixture.next_turn().await;
     assert_eq!(fixture.sent().len(), 1, "insula doesn't repeat it");
+    assert_eq!(fixture.word().await, "in_doubt");
+    let press = shared.use_saved_reset(&handle, A, None, "press-0002", None);
+    assert!(press.await.result.is_ok());
+    assert_eq!(fixture.resets_sent(), ["", ""]);
+    fixture.pass(31);
+    fixture.next_turn().await;
     assert_eq!(fixture.word().await, "used");
-    assert_eq!(fixture.resets_sent(), ["", "ra"]);
+    assert_eq!(fixture.resets_sent(), ["", "", "ra"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_codex_hold_does_not_remove_that_account_from_the_headroom_check() {
+    for (held, expected) in [
+        (at_limit("codex", "ra"), "used"),
+        (with_room(), "account_has_room"),
+    ] {
+        let accounts = [(A, held), (B, at_limit("codex", "rb"))];
+        let fixture = Fixture::new("codex", "when_work_stops", &accounts).await;
+        std::fs::write(
+            &fixture.file,
+            json!([{
+                "account_id": A,
+                "redeem_request_id": "legacy-auto-0001",
+                "created_at": (Utc::now() - chrono::Duration::days(30)).to_rfc3339(),
+                "status": "pending"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fixture.word().await, expected);
+        if expected == "used" {
+            assert_eq!(fixture.resets_sent(), ["rb"]);
+        } else {
+            assert!(fixture.sent().is_empty());
+        }
+    }
 }
 
 /// The current version of insula reads what this one writes: it knows every
@@ -1938,9 +1967,8 @@ async fn resets_that_end_soon_are_used_one_at_a_time() {
     }
 }
 
-/// While `saved_resets` is absent the shared rule does nothing at all.
 #[tokio::test(start_paused = true)]
-async fn the_older_settings_never_start_the_shared_rule() {
+async fn old_numbers_use_the_shared_rule() {
     for provider in PROVIDERS {
         let mut account = at_limit(provider, "ra");
         account.resets = vec![held(provider, "soon", 1)];
@@ -1949,11 +1977,8 @@ async fn the_older_settings_never_start_the_shared_rule() {
         fixture
             .config
             .apply_managed(Ok(serde_json::from_value(older).unwrap()));
-        for _ in 0..6 {
-            fixture.next_turn().await;
-        }
-        assert!(fixture.sent().is_empty(), "{provider}");
-        assert!(fixture.use_lines().is_empty(), "it isn't even tried");
+        fixture.next_turn().await;
+        assert_eq!(fixture.resets_sent(), ["soon"], "{provider}");
     }
 }
 

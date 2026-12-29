@@ -101,10 +101,6 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     let credential = "chatgpt:openai:synthetic";
     loader.install_rows_for_test(&[(credential, "oauth")]);
     let provider = CodexProvider::new_for_test(
-        CodexConfig {
-            auto_use_resets: 1,
-            ..CodexConfig::default()
-        },
         Some(Arc::new(Source(Arc::clone(&reports)))),
         transport.clone(),
         Arc::clone(&coordinator),
@@ -113,18 +109,12 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
     )
     .with_vault_base_for_test(format!("http://{address}/backend-api"));
     let mut registry = crate::Registry::new(vec![Box::new(provider)]);
-    registry.live_config = Some(crate::config::LiveQuotaConfig::from(CodexConfig {
-        auto_use_resets: 1,
-        ..CodexConfig::default()
-    }));
+    registry.live_config = Some(crate::config::LiveQuotaConfig::new(
+        serde_json::from_value(serde_json::json!({"codex":{"saved_resets":"when_work_stops"}}))
+            .unwrap(),
+    ));
     registry.refresh_tick(&CancellationToken::new()).await;
     assert_eq!(polls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        coordinator
-            .sibling_with_headroom("another-account", Instant::now())
-            .as_deref(),
-        Some("synthetic-account")
-    );
     let before = registry.usage_snapshot(None).await.to_envelope();
     let mut half = super::call_window_tests::captured_frame();
     half["rate_limits"]["primary"]["used_percent"] = serde_json::json!(50);
@@ -133,11 +123,13 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
         "frame":half})]);
     assert_eq!(result.accepted, 1);
     let halfway = registry.usage_snapshot(None).await.to_envelope();
-    assert_eq!(halfway["result"][0]["usage"]["primary"]["usedPercent"], 0.0);
     assert_eq!(
-        halfway["result"][0]["usage"]["primary"]["rawUsedPercent"],
+        halfway["result"][0]["usage"]["primary"]["usedPercent"],
         50.0
     );
+    assert!(halfway["result"][0]["usage"]["primary"]
+        .get("rawUsedPercent")
+        .is_none());
     let result = registry.observe_calls(ObservationWriter::Broca, vec![serde_json::json!({
         "provider":"codex","credentialId":credential,"observedAtMs":Utc::now().timestamp_millis()+2000,
         "frame":super::call_window_tests::captured_frame()})]);
@@ -154,12 +146,6 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
         assert_eq!(before["result"][0][field], after["result"][0][field]);
     }
     assert_eq!(before["completeProviders"], after["completeProviders"]);
-    assert_eq!(
-        coordinator
-            .sibling_with_headroom("another-account", Instant::now())
-            .as_deref(),
-        Some("synthetic-account")
-    );
     assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
     {
         let mut store = registry.store.lock().unwrap();
@@ -177,12 +163,6 @@ async fn reported_codex_wall_never_reaches_armed_coordinator_or_consume() {
         transport.posts.load(Ordering::SeqCst),
         0,
         "a report must never spend a saved reset"
-    );
-    assert_eq!(
-        coordinator
-            .sibling_with_headroom("another-account", Instant::now())
-            .as_deref(),
-        Some("synthetic-account")
     );
     assert_eq!(reports.load(Ordering::SeqCst), 0);
 }
@@ -241,7 +221,6 @@ async fn a_poll_that_waits_for_credits_does_not_undo_a_newer_reply() {
     let credential = "chatgpt:openai:synthetic";
     loader.install_rows_for_test(&[(credential, "oauth")]);
     let provider = CodexProvider::new_for_test(
-        CodexConfig::default(),
         Some(Arc::new(Source(Arc::default()))),
         transport.clone(),
         Arc::new(coordinator.unwrap()),

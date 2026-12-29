@@ -865,12 +865,14 @@ fn journal_records_are_scoped_by_provider_and_old_journals_still_read() {
             .unwrap(),
         crate::codex_resets::ManualReservation::RecentlySpent(_)
     ));
-    let state = journal.inspect_account("other", now()).unwrap();
-    assert!(state
-        .recent_elsewhere
-        .iter()
-        .all(|redemption| redemption.at != now()));
-    assert_eq!(state.recent_elsewhere.len(), 1, "only the Codex record");
+    let coordinator = crate::codex_resets::ResetCoordinator::new(journal).unwrap();
+    let bounds = coordinator
+        .automatic_bounds("codex", ["other"].into_iter(), now())
+        .unwrap();
+    assert!(
+        bounds.refusal("other", now()).is_none(),
+        "the Claude request does not hold Codex back"
+    );
     // A Codex record keeps its old bytes: no provider key is written for it.
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(written.matches("\"provider\"").count(), 1, "{written}");

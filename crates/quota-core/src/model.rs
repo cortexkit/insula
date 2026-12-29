@@ -4,10 +4,7 @@
 //! `usage.get` payload shape.
 //!
 //! The wire contract these types implement (camelCase keys, error-skipping,
-//! optional `resetsAt`, the banked-reset relaxation fields) is documented on the
-//! shared crate. Read-time transform behavior — the relaxation that zeroes
-//! `used_percent` and populates `raw_used_percent` — lives in this crate's
-//! registry (`lib.rs`), NOT in the types: the shared crate is shape, not policy.
+//! optional `resetsAt`) is documented on the shared crate.
 //!
 //! Prepaid balances travel as `Pool`s on `ProviderUsage::spend`, beside `usage`
 //! rather than inside it. A window is a share of a period; a pool is an amount
@@ -90,7 +87,7 @@ pub fn whole_count(value: f64) -> Option<f64> {
 /// published.
 ///
 /// `usedPercent` is 0 to 100 on the wire, and several providers state overage
-/// as more than 100. `rawUsedPercent` keeps the figure it was given.
+/// as more than 100.
 pub fn cap_overage(entries: &mut [ProviderUsage]) {
     for usage in entries.iter_mut().filter_map(|entry| entry.usage.as_mut()) {
         for window in windows_mut(usage) {
@@ -167,13 +164,9 @@ pub fn drop_uncomputable_windows(entries: &mut [ProviderUsage]) {
             }
         }
 
-        // `raw_used_percent` is optional on the wire, so a non-finite one
-        // serializes as null in a field that already admits absence -- it costs
-        // the annotation, not the response.
+        // The shared type also serves other producers. Insula sends one percent.
         for window in windows_mut(usage) {
-            if window.raw_used_percent.is_some_and(|raw| !raw.is_finite()) {
-                window.raw_used_percent = None;
-            }
+            window.raw_used_percent = None;
         }
     }
 }
@@ -383,19 +376,14 @@ mod tests {
         }
     }
 
-    /// Overage is published as a full window. Where a saved reset already makes
-    /// the published figure 0, `rawUsedPercent` keeps what the provider reported.
     #[test]
-    fn overage_is_capped_and_the_raw_figure_is_kept() {
-        let mut relaxed = window(0.0);
-        relaxed.raw_used_percent = Some(110.0);
+    fn overage_is_capped_at_one_hundred_percent() {
         let mut entries = vec![ProviderUsage::healthy(
             "codex",
             None,
             "oauth",
             Usage {
                 primary: Some(window(110.0)),
-                secondary: Some(relaxed),
                 tertiary: Some(window(99.5)),
                 ..Usage::default()
             },
@@ -404,9 +392,9 @@ mod tests {
         cap_overage(&mut entries);
 
         let read: Vec<_> = windows(entries[0].usage.as_ref().unwrap())
-            .map(|window| (window.used_percent, window.raw_used_percent))
+            .map(|window| window.used_percent)
             .collect();
-        assert_eq!(read, [(100.0, None), (0.0, Some(110.0)), (99.5, None)]);
+        assert_eq!(read, [100.0, 99.5]);
     }
 
     /// `accountInfo`'s emitted key set is CLOSED, in both directions.
@@ -574,14 +562,10 @@ mod tests {
         }
     }
 
-    /// An unusable relaxed annotation costs the annotation, not the window.
-    ///
-    /// `rawUsedPercent` is optional on the wire, so its absence is a state
-    /// consumers already handle -- unlike `usedPercent`, dropping it is cheap.
     #[test]
-    fn an_unusable_raw_percent_costs_the_annotation_not_the_window() {
+    fn insula_never_publishes_raw_used_percent() {
         let mut bad_raw = window(30.0);
-        bad_raw.raw_used_percent = Some(f64::NAN);
+        bad_raw.raw_used_percent = Some(40.0);
         let mut entries = vec![ProviderUsage::healthy(
             "codex",
             None,

@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Deserializer};
 
-use crate::config::MAX_AUTO_USE_RESETS_SECS;
+/// No saved reset lasts longer than 30 days.
+const MAX_RESET_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// When insula uses saved resets by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,35 +40,15 @@ impl SavedResetUse {
     }
 }
 
-/// `codex.saved_resets` or `claude.saved_resets` as written.
+/// A provider's choice, including where it came from for settings diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SavedResetChoice {
-    /// Not set: the provider's older settings apply unchanged.
     #[default]
-    Absent,
+    Default,
     Set(SavedResetUse),
-    /// Set to something this version doesn't know. Nothing is used by itself,
-    /// and the older settings stay out of it.
+    FromOldNumber(SavedResetUse),
+    /// Set to something this version doesn't know. Nothing is used by itself.
     Unknown,
-}
-
-impl SavedResetChoice {
-    pub(crate) fn is_absent(self) -> bool {
-        self == Self::Absent
-    }
-
-    pub(crate) fn uses_resets_by_itself(self) -> bool {
-        matches!(self, Self::Set(choice) if choice.before_expiry())
-    }
-
-    /// The choice as log lines show it.
-    pub(crate) fn word(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::Set(choice) => choice.as_str(),
-            Self::Unknown => "unknown (off)",
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for SavedResetChoice {
@@ -118,7 +99,7 @@ impl<'de> Deserialize<'de> for SavedResetTimes {
             None => None,
             // No saved reset lasts longer than 30 days, so more changes
             // nothing, and the arithmetic with dates stays in range.
-            Some(secs) => secs.as_u64().map(|secs| secs.min(MAX_AUTO_USE_RESETS_SECS)),
+            Some(secs) => secs.as_u64().map(|secs| secs.min(MAX_RESET_WINDOW_SECS)),
         };
         Ok(Self {
             before_expiry_secs: read("before_expiry_secs", BEFORE_EXPIRY_SECS),
@@ -129,14 +110,6 @@ impl<'de> Deserialize<'de> for SavedResetTimes {
             min_wait_secs: read("min_wait_secs", MIN_WAIT_SECS),
         })
     }
-}
-
-/// What applies to one provider at the moment of asking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SavedResetPolicy {
-    /// `saved_resets` is absent, so the provider's older settings decide.
-    OlderSettings,
-    Rule(Rule),
 }
 
 /// The shared rule with its times.
@@ -155,38 +128,24 @@ impl Rule {
         at_limit_before_expiry: chrono::Duration::zero(),
         min_wait: chrono::Duration::zero(),
     };
-}
-
-impl SavedResetPolicy {
     pub(crate) fn new(choice: SavedResetChoice, times: SavedResetTimes) -> Self {
         let choice = match choice {
-            SavedResetChoice::Absent => return Self::OlderSettings,
-            SavedResetChoice::Unknown => return Self::Rule(Rule::OFF),
-            SavedResetChoice::Set(choice) => choice,
+            SavedResetChoice::Default | SavedResetChoice::Unknown => return Self::OFF,
+            SavedResetChoice::Set(choice) | SavedResetChoice::FromOldNumber(choice) => choice,
         };
         let secs = |secs: u64| chrono::Duration::seconds(secs as i64);
-        Self::Rule(
-            match (
-                times.before_expiry_secs,
-                times.at_limit_before_expiry_secs,
-                times.min_wait_secs,
-            ) {
-                (Some(before), Some(at_limit), Some(wait)) => Rule {
-                    choice,
-                    before_expiry: secs(before),
-                    at_limit_before_expiry: secs(at_limit),
-                    min_wait: secs(wait),
-                },
-                _ => Rule::OFF,
+        match (
+            times.before_expiry_secs,
+            times.at_limit_before_expiry_secs,
+            times.min_wait_secs,
+        ) {
+            (Some(before), Some(at_limit), Some(wait)) => Self {
+                choice,
+                before_expiry: secs(before),
+                at_limit_before_expiry: secs(at_limit),
+                min_wait: secs(wait),
             },
-        )
-    }
-
-    /// The rule in force; off while the older settings decide.
-    pub(crate) fn rule(self) -> Rule {
-        match self {
-            Self::OlderSettings => Rule::OFF,
-            Self::Rule(rule) => rule,
+            _ => Self::OFF,
         }
     }
 }
