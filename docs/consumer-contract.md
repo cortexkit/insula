@@ -3360,16 +3360,22 @@ as any other. A cold start names nobody. A provider that can read from the vault
 cannot claim completeness on a short vault list, even if it has no vault rows.
 Local readings may still be shown.
 
-For 20 seconds from the first list or access refusal after a start, insula waits
-for all the categories it declares. After that, one declared category is enough:
-a person may have removed the others. Insula checks each list, including after
-the service reconnects. A list with none of the declared categories is short.
+For 20 seconds from the first list or access refusal at startup, insula waits
+for all the categories it declares. When a recognised connection is replaced,
+the first list or refusal begins a new 20-second wait for the categories the
+last recognised list carried. A connection opened to retry recognition does
+not restart the wait. After it, one declared category is enough: a person may
+have removed the others. A list below the applicable requirement is short.
 After the wait, a build with only permissions added by hand can read the rows
 those permissions cover. If insula already has a recognised list, it keeps that
 list instead, and the retained readings can go stale. In either case, the short
 list withholds completeness for all vault-aware providers until the next
 recognised list. Health reports `degraded` with cause `vault_no_access` as for
 an access refusal, except while awaiting the first list during startup.
+If a credential in the last recognised list cannot be found on a route that
+has not supplied a recognised list, the refusal is treated as temporary: the
+route might not be allowed to see the credential. The next recognised list can
+confirm that the credential is gone.
 
 <a id="computer-without-a-vault"></a>
 On a computer without a vault the local sign-ins are the whole set, so these
@@ -3405,6 +3411,8 @@ only the claim differs.
 `a_degraded_account_is_named_and_keeps_the_provider_complete`,
 `vault_recognition_short_rows_serve_without_a_complete_vault_provider_or_healthy_vault`,
 `vault_recognition_retains_accounts_and_repolls_after_a_short_list_without_waiting_for_backoff`,
+`a_poll_before_the_first_list_on_a_new_connection_keeps_the_account_stale`,
+`a_late_reconnect_waits_for_the_previous_categories_without_losing_accounts`,
 `without_a_vault_the_local_sign_ins_are_all_there_are`,
 `any_other_answer_says_that_there_may_be_a_vault`; CI also runs the
 `completeness-envelopes` example.

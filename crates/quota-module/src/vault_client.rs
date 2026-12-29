@@ -231,8 +231,8 @@ struct LiveConnection {
     /// stuck read or write doesn't end by itself.
     given_up: CancellationToken,
     rejudging: AtomicBool,
-    /// The records in the last good list, if this route was judged unrecognised.
-    incomplete_access: Mutex<Option<(u64, Arc<HashSet<String>>)>>,
+    /// The recognised route generation, or zero when no route is recognised.
+    recognised_route: AtomicU64,
 }
 
 impl LiveConnection {
@@ -242,16 +242,6 @@ impl LiveConnection {
         } else {
             ClientFailure::Transport
         }
-    }
-
-    fn may_hide(&self, route: RouteLease, credential_id: &str) -> bool {
-        self.incomplete_access
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|(generation, ids)| {
-                *generation == route.route_generation && ids.contains(credential_id)
-            })
     }
 }
 
@@ -286,6 +276,13 @@ struct RoutedReply {
     response: Result<Frame, ClientFailure>,
     connection: Arc<LiveConnection>,
     route: RouteLease,
+    recognised_at_reply: bool,
+}
+
+struct ReceivedFrame {
+    frame: Frame,
+    /// Take the route's recognition at dispatch, before a later list can change it.
+    recognised_route: u64,
 }
 
 enum RouteState {
@@ -300,7 +297,7 @@ enum RouteState {
 
 struct Pending {
     connection_generation: u64,
-    sender: oneshot::Sender<Result<Frame, ClientFailure>>,
+    sender: oneshot::Sender<Result<ReceivedFrame, ClientFailure>>,
 }
 
 struct ClientState {
@@ -503,7 +500,7 @@ impl ClientState {
             writer: writer_tx,
             given_up: CancellationToken::new(),
             rejudging: AtomicBool::new(false),
-            incomplete_access: Mutex::new(None),
+            recognised_route: AtomicU64::new(0),
         });
 
         // Only the waits below end early. Giving up a connection is never cut
@@ -529,6 +526,7 @@ impl ClientState {
         });
 
         let reader_state = Arc::clone(self);
+        let reader_connection = Arc::clone(&connection);
         let pong_writer = connection.writer.clone();
         let given_up = connection.given_up.clone();
         tokio::spawn(async move {
@@ -583,7 +581,11 @@ impl ClientState {
                                 | FrameType::StreamEnd
                         ) =>
                     {
-                        reader_state.dispatch(generation, frame);
+                        reader_state.dispatch(
+                            generation,
+                            frame,
+                            reader_connection.recognised_route.load(Ordering::Acquire),
+                        );
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => {
@@ -614,7 +616,7 @@ impl ClientState {
     /// The counters are cumulative for the process and deliberately not reset by
     /// a reconnect, since a reconnect is exactly when a burst is expected and
     /// clearing them would erase the evidence of the event that caused it.
-    fn dispatch(&self, generation: u64, frame: Frame) {
+    fn dispatch(&self, generation: u64, frame: Frame, recognised_route: u64) {
         let key = (frame.header.epoch, frame.header.corr);
         {
             let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -648,7 +650,10 @@ impl ClientState {
             }
         };
         if let Some(pending) = pending {
-            let _ = pending.sender.send(Ok(frame));
+            let _ = pending.sender.send(Ok(ReceivedFrame {
+                frame,
+                recognised_route,
+            }));
             return;
         }
         if stale_generation {
@@ -926,7 +931,8 @@ impl ClientState {
         .map_err(|_| ClientFailure::RouteSetup)?;
         let response = tokio::time::timeout(self.request_timeout, self.request(connection, frame))
             .await
-            .map_err(|_| ClientFailure::Transport)??;
+            .map_err(|_| ClientFailure::Transport)??
+            .frame;
         if response.header.ty == FrameType::Error {
             return Err(self.classify_error_frame(&response.body));
         }
@@ -979,7 +985,7 @@ impl ClientState {
         self: &Arc<Self>,
         connection: &Arc<LiveConnection>,
         frame: Frame,
-    ) -> Result<Frame, ClientFailure> {
+    ) -> Result<ReceivedFrame, ClientFailure> {
         let key = (frame.header.epoch, frame.header.corr);
         let (sender, receiver) = oneshot::channel();
         self.pending
@@ -1037,7 +1043,10 @@ impl ClientState {
             body,
         )
         .map_err(|_| ClientFailure::Protocol)?;
-        let response = self.request(&connection, frame).await?;
+        let ReceivedFrame {
+            frame: response,
+            recognised_route,
+        } = self.request(&connection, frame).await?;
         let response = if response.header.ty == FrameType::Error {
             if copilot_usage && copilot::unknown_method(&response.body) {
                 // A late refusal from an old route must not disable usage reads on the current route.
@@ -1069,6 +1078,7 @@ impl ClientState {
             response,
             connection,
             route,
+            recognised_at_reply: recognised_route == route.route_generation,
         })
     }
 
@@ -1186,19 +1196,21 @@ pub struct VaultClient {
     state: Arc<ClientState>,
     watch: AsyncMutex<watch::InventoryWatch>,
     require_declared_permissions: bool,
+    good_ids: Mutex<HashSet<String>>,
 }
 
 /// The categories insula's manifest asks the vault for.
 pub const DECLARED_CATEGORIES: [&str; 3] = ["llm-provider", "browser-session", "media-provider"];
 
-/// How long after the first list a list without the declared categories is
-/// refused. Longer than the second or two the daemon needs to recognise a
-/// module after its start.
+/// How long to wait for expected categories after the first list at startup or
+/// after replacing a recognised connection.
 const RECOGNITION_GRACE: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct Recognition {
     first_list: Option<Instant>,
+    last_connection: Option<u64>,
+    last_categories: Option<u8>,
 }
 
 /// How soon a list is asked for again while the module isn't recognised yet.
@@ -1211,22 +1223,41 @@ impl Recognition {
             .is_some_and(|first| now.saturating_duration_since(first) < RECOGNITION_GRACE)
     }
 
-    fn admits(&mut self, tuples: &[ScopedGrant], now: Instant) -> bool {
+    fn admits(
+        &mut self,
+        tuples: &[ScopedGrant],
+        now: Instant,
+        connection: u64,
+        retrying: bool,
+    ) -> bool {
+        // A reconnect starts a grace; sockets opened to retry recognition share it.
+        if !retrying && self.last_connection.is_some_and(|last| last != connection) {
+            self.first_list = None;
+        }
         self.first_list.get_or_insert(now);
-        let declared = DECLARED_CATEGORIES
+        let categories = DECLARED_CATEGORIES
             .iter()
-            .filter(|category| {
+            .enumerate()
+            .filter(|(_, category)| {
                 tuples.iter().any(|tuple| {
                     tuple.selector_kind.as_deref() == Some("category")
                         && tuple.selector.as_deref() == Some(**category)
                 })
             })
-            .count();
-        if self.in_grace(now) {
-            declared == DECLARED_CATEGORIES.len()
+            .fold(0, |mask, (index, _)| mask | (1 << index));
+        let recognised = if self.in_grace(now) {
+            let required = self
+                .last_categories
+                .unwrap_or((1 << DECLARED_CATEGORIES.len()) - 1);
+            categories & required == required
         } else {
-            declared > 0
+            categories != 0
+        };
+        if recognised {
+            self.last_connection = Some(connection);
+            self.last_categories = Some(categories);
         }
+        recognised
     }
 }
 
@@ -1367,6 +1398,7 @@ impl VaultClient {
             state: Arc::new(state),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
             require_declared_permissions: false,
+            good_ids: Mutex::default(),
         }
     }
 
@@ -1386,6 +1418,7 @@ impl VaultClient {
             )),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
             require_declared_permissions: false,
+            good_ids: Mutex::default(),
         }
     }
 }
@@ -2327,6 +2360,15 @@ impl VaultClient {
             .map_err(ClientFailure::vault_error)
     }
 
+    fn may_hide(&self, recognised_at_reply: bool, credential_id: &str) -> bool {
+        !recognised_at_reply
+            && self
+                .good_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(credential_id)
+    }
+
     /// Fetch a scoped credential using only the caller's principal.
     pub async fn get_scoped(
         &self,
@@ -2351,7 +2393,7 @@ impl VaultClient {
             .map_err(ClientFailure::credential_read_error)
             .and_then(|frame| decode_get_response(&frame.body));
         if matches!(credential, Err(VaultGetError::NotFound))
-            && reply.connection.may_hide(reply.route, credential_id)
+            && self.may_hide(reply.recognised_at_reply, credential_id)
         {
             Err(VaultGetError::Unreachable)
         } else {
@@ -2537,19 +2579,19 @@ mod tests {
         let just_before = start + RECOGNITION_GRACE - Duration::from_millis(1);
 
         let mut recognised = Recognition::default();
-        assert!(!recognised.admits(&by_hand(), start));
-        assert!(!recognised.admits(&half(), just_before));
+        assert!(!recognised.admits(&by_hand(), start, 1, false));
+        assert!(!recognised.admits(&half(), just_before, 1, false));
         assert!(
-            !recognised.admits(&without_media(), just_before),
+            !recognised.admits(&without_media(), just_before, 1, false),
             "a list without media-provider must not publish vault lanes before recognition"
         );
-        assert!(recognised.admits(&all(), just_before));
+        assert!(recognised.admits(&all(), just_before, 1, false));
         // A later short list may have come from a newly judged connection.
-        assert!(!recognised.admits(&by_hand(), just_before));
+        assert!(!recognised.admits(&by_hand(), just_before, 1, false));
 
         let after_grace = start + RECOGNITION_GRACE;
-        assert!(!recognised.admits(&by_hand(), after_grace));
-        assert!(recognised.admits(&half(), after_grace));
+        assert!(!recognised.admits(&by_hand(), after_grace, 1, false));
+        assert!(recognised.admits(&half(), after_grace, 1, false));
     }
 
     /// A refused identity claim is its own outcome, not an unknown route code.
@@ -4324,11 +4366,11 @@ mod tests {
                 corr.to_string().into_bytes(),
             )
             .unwrap();
-            state.dispatch(5, frame);
+            state.dispatch(5, frame, 0);
         }
 
         for (corr, receiver) in receivers {
-            let frame = receiver.await.unwrap().unwrap();
+            let frame = receiver.await.unwrap().unwrap().frame;
             assert_eq!(frame.header.corr, corr);
             assert_eq!(frame.body, corr.to_string().as_bytes());
         }
@@ -4367,7 +4409,7 @@ mod tests {
             writer,
             given_up: CancellationToken::new(),
             rejudging: AtomicBool::new(false),
-            incomplete_access: Mutex::new(None),
+            recognised_route: AtomicU64::new(0),
         });
         *state.connection.lock().await = ConnectionState::Ready(Arc::clone(&connection));
         let old_lease = RouteLease {
@@ -4397,7 +4439,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            responder_state.dispatch(3, response);
+            responder_state.dispatch(3, response, 0);
         });
 
         let replacement = state.route(&connection).await.unwrap();
@@ -4438,7 +4480,7 @@ mod tests {
             writer,
             given_up: CancellationToken::new(),
             rejudging: AtomicBool::new(false),
-            incomplete_access: Mutex::new(None),
+            recognised_route: AtomicU64::new(0),
         }));
         state.invalidate_connection(1).await;
         assert!(matches!(
@@ -4620,7 +4662,7 @@ mod drop_counter_tests {
         let state = state();
         assert_eq!(state.unmatched_terminal_drops(), 0);
 
-        state.dispatch(1, frame(7, 42));
+        state.dispatch(1, frame(7, 42), 0);
 
         assert_eq!(
             state.unmatched_terminal_drops(),
@@ -4654,7 +4696,7 @@ mod drop_counter_tests {
         );
 
         // Same key, but the reader loop is now on a newer connection.
-        state.dispatch(2, frame(7, 42));
+        state.dispatch(2, frame(7, 42), 0);
 
         assert_eq!(state.stale_generation_drops(), 1);
         assert_eq!(state.unmatched_terminal_drops(), 0);
@@ -4680,7 +4722,7 @@ mod drop_counter_tests {
             },
         );
 
-        state.dispatch(1, frame(7, 42));
+        state.dispatch(1, frame(7, 42), 0);
 
         assert!(receiver.blocking_recv().is_ok(), "caller must receive it");
         assert_eq!(state.unmatched_terminal_drops(), 0);

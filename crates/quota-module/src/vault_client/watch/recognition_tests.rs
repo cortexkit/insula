@@ -1,5 +1,12 @@
 use super::*;
 use crate::vault_client::tests::{accept_authenticated, loopback_listener, LoopbackDir};
+use quota_core::credential_source::get_vault_credential;
+use quota_core::model::{RateWindow, Usage};
+use quota_core::provider::{
+    AccountObservation, CredentialHandle, FetchAttempt, HandlesError, UsageProvider,
+};
+use quota_core::vault_handles::VaultHandleLoader;
+use quota_core::Registry;
 use serde_json::json;
 
 const FIRST: &str = "apikey:openrouter:first";
@@ -15,21 +22,27 @@ enum Access {
     None,
     Manual,
     Declared(usize),
+    DeclaredWithoutFirst(usize),
 }
 
 impl Access {
     fn list(self) -> Value {
-        let row = |id, kind| json!({"id":id,"type":kind,"record_version":1,"state":"active"});
+        let row = |id, kind, account| json!({"id":id,"type":kind,"record_version":1,"state":"active","account_id":account});
         let manual = json!({"selector_kind":"exact","selector":FIRST,"operation":"read"});
         let (grants, rows) = match self {
             Self::None => return not_found(),
-            Self::Manual => (vec![manual], vec![row(FIRST, "apikey:openrouter")]),
-            Self::Declared(n) => (
-                DECLARED_CATEGORIES[..n].iter().map(|category| {
+            Self::Manual => (vec![manual], vec![row(FIRST, "apikey:openrouter", "first")]),
+            Self::Declared(n) | Self::DeclaredWithoutFirst(n) => {
+                let grants = DECLARED_CATEGORIES[..n].iter().map(|category| {
                     json!({"selector_kind":"category","selector":category,"operation":"read"})
-                }).collect(),
-                vec![row(FIRST, "apikey:openrouter"), row(SECOND, "copilot:github")],
-            ),
+                }).collect();
+                let mut rows = Vec::new();
+                if matches!(self, Self::Declared(_)) {
+                    rows.push(row(FIRST, "apikey:openrouter", "first"));
+                }
+                rows.push(row(SECOND, "copilot:github", "second"));
+                (grants, rows)
+            }
         };
         json!({"result":{"view":"visible","grants":grants.len(),"grant_tuples":grants,"credentials":rows}})
     }
@@ -48,6 +61,10 @@ struct Stub {
 
 impl Stub {
     async fn new(policy: Vec<Access>) -> Self {
+        Self::with_readable_first(policy, &[]).await
+    }
+
+    async fn with_readable_first(policy: Vec<Access>, readable: &'static [usize]) -> Self {
         let (listener, path, key, daemon, dir) = loopback_listener("vault-judgement").await;
         let routes = Arc::new(Mutex::new(Vec::new()));
         let watches = Arc::new(Mutex::new(Vec::new()));
@@ -101,7 +118,14 @@ impl Stub {
                                 saw_pending.notify_one();
                                 continue;
                             }
-                            (FrameType::Response, not_found())
+                            let result = if body["params"]["credential_id"] == FIRST
+                                && readable.contains(&connection)
+                            {
+                                json!({"result":{"payload":[116],"record_version":1,"account_id":"first"}})
+                            } else {
+                                not_found()
+                            };
+                            (FrameType::Response, result)
                         }
                         "credential.report_auth_failure" => {
                             seen_reports.fetch_add(1, Ordering::Relaxed);
@@ -241,10 +265,7 @@ async fn a_full_list_does_not_make_later_route_judgements_sticky() {
     assert_full(stub.turn().await);
     elapse(Duration::from_secs(21)).await;
     stub.client.state.invalidate_current_connection().await;
-    let Some(ScopedInventory::Unrecognised(Some(snapshot))) = stub.turn().await else {
-        panic!("a new connection with only manual access must be short after the grace");
-    };
-    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(stub.turn().await, Some(ScopedInventory::Unrecognised(None)));
     assert_eq!(
         stub.client.get_scoped(SECOND, 0).await,
         Err(VaultGetError::Unreachable)
@@ -259,9 +280,9 @@ async fn a_full_list_does_not_make_later_route_judgements_sticky() {
             .await,
         Err(VaultGetError::NotFound)
     );
-    elapse(Duration::from_secs(9)).await;
-    assert_eq!(stub.turn().await, None);
     elapse(Duration::from_secs(1)).await;
+    assert_eq!(stub.turn().await, None);
+    elapse(RECOGNITION_GRACE).await;
 
     // Taking away one declared category after the grace is not a recognition gap.
     assert_full(stub.turn().await);
@@ -275,6 +296,246 @@ async fn a_full_list_does_not_make_later_route_judgements_sticky() {
     );
     assert_eq!(stub.routes(), [0, 1, 2]);
     assert_eq!(stub.reports.load(Ordering::Relaxed), 0);
+}
+
+struct PollSource {
+    client: Arc<VaultClient>,
+    skip_list: AtomicBool,
+}
+
+#[async_trait]
+impl CredentialSource for PollSource {
+    async fn get_scoped(&self, id: &str, ttl: u64) -> Result<VaultCredential, VaultGetError> {
+        self.client.get_scoped(id, ttl).await
+    }
+
+    async fn refresh_inventory(
+        &self,
+        slept: bool,
+    ) -> Option<Result<ScopedInventory, VaultGetError>> {
+        if self.skip_list.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.client.refresh_inventory(slept).await
+    }
+}
+
+struct PollProvider {
+    loader: Arc<VaultHandleLoader>,
+    source: Arc<dyn CredentialSource>,
+}
+
+#[async_trait]
+impl UsageProvider for PollProvider {
+    fn name(&self) -> &str {
+        "openrouter"
+    }
+
+    fn handles(&self) -> Result<Vec<CredentialHandle>, HandlesError> {
+        self.loader.openrouter_handles()
+    }
+
+    async fn fetch_handle(&self, handle: &CredentialHandle) -> FetchAttempt {
+        let credential = match get_vault_credential(&self.source, handle, 0).await {
+            Ok(credential) => credential,
+            Err(error) => return FetchAttempt::unverified_vault_failure(error),
+        };
+        FetchAttempt::success(
+            Some(AccountObservation::new(
+                credential.account_id.clone(),
+                Some(credential.record_version),
+            )),
+            "vault",
+            Usage {
+                primary: Some(RateWindow {
+                    window_kind: None,
+                    used_percent: 42.0,
+                    raw_used_percent: None,
+                    resets_at: None,
+                    window_minutes: Some(300),
+                    used_count: None,
+                    total_count: None,
+                    regeneration: None,
+                    breakdown: None,
+                    model_scope: None,
+                }),
+                ..Usage::default()
+            },
+        )
+    }
+}
+
+fn registry(stub: &Stub) -> (Registry, Arc<PollSource>) {
+    let source = Arc::new(PollSource {
+        client: stub.client.clone(),
+        skip_list: AtomicBool::new(false),
+    });
+    let loader = Arc::new(VaultHandleLoader::default());
+    let mut registry = Registry::new(vec![Box::new(PollProvider {
+        loader: loader.clone(),
+        source: source.clone(),
+    })]);
+    registry.attach_vault_for_test(loader, source.clone());
+    (registry, source)
+}
+
+async fn tick(registry: &Registry) {
+    registry.refresh_tick(&CancellationToken::new()).await;
+}
+
+#[tokio::test]
+async fn a_poll_before_the_first_list_on_a_new_connection_keeps_the_account_stale() {
+    for (next, removes_first) in [
+        (Access::Declared(3), false),
+        (Access::DeclaredWithoutFirst(3), true),
+    ] {
+        let stub = Stub::with_readable_first(vec![Access::Declared(3), next], &[0]).await;
+        let (registry, source) = registry(&stub);
+        tick(&registry).await;
+        let before = registry.usage_snapshot(None).await;
+        assert_eq!(before.entries.len(), 1);
+        assert_eq!(before.complete_providers, ["openrouter"]);
+        assert_eq!(stub.client.vault_list_reads(), 1);
+
+        elapse(Duration::from_secs(3600)).await;
+        stub.client.state.invalidate_current_connection().await;
+        source.skip_list.store(true, Ordering::Relaxed);
+        tick(&registry).await;
+        assert_eq!(stub.routes(), [0, 1]);
+        assert_eq!(
+            stub.client.vault_list_reads(),
+            1,
+            "the poll reached the new route before any list"
+        );
+        let held = registry.usage_snapshot(None).await;
+        assert_eq!(held.entries.len(), 1);
+        let (old, stale) = (&before.entries[0], &held.entries[0]);
+        assert_eq!(stale.account.as_deref(), Some("first"));
+        assert_eq!(stale.fetched_at, old.fetched_at);
+        assert_eq!(
+            stale
+                .usage
+                .as_ref()
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            42.0
+        );
+        assert!(stale.stale.is_some());
+        assert_eq!(registry.slot_store().lock().unwrap().snapshot().len(), 1);
+        assert_eq!(
+            stub.client.copilot_usage(SECOND).await,
+            Err(CopilotUsageError::Vault(VaultGetError::Unreachable))
+        );
+
+        source.skip_list.store(false, Ordering::Relaxed);
+        tick(&registry).await;
+        assert_eq!(stub.client.vault_list_reads(), 2);
+        if removes_first {
+            let after = registry.usage_snapshot(None).await;
+            assert!(after.entries.is_empty());
+            assert_eq!(after.complete_providers, ["openrouter"]);
+        } else {
+            assert_eq!(
+                stub.client.get_scoped(FIRST, 0).await,
+                Err(VaultGetError::NotFound)
+            );
+            assert_eq!(
+                stub.client.copilot_usage(SECOND).await,
+                Err(CopilotUsageError::Vault(VaultGetError::NotFound))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_reconnect_waits_for_the_previous_categories_without_losing_accounts() {
+    let stub = Stub::with_readable_first(
+        vec![
+            Access::Declared(3),
+            Access::DeclaredWithoutFirst(1),
+            Access::Declared(3),
+        ],
+        &[0, 2],
+    )
+    .await;
+    let (registry, _) = registry(&stub);
+    tick(&registry).await;
+    assert_eq!(
+        registry.usage_snapshot(None).await.complete_providers,
+        ["openrouter"]
+    );
+    elapse(Duration::from_secs(3600)).await;
+    stub.client.state.invalidate_current_connection().await;
+
+    tick(&registry).await;
+    let held = registry.usage_snapshot(None).await;
+    assert_eq!(held.entries[0].account.as_deref(), Some("first"));
+    assert!(held.complete_providers.is_empty());
+    assert!(held.entries[0].stale.is_some());
+    elapse(RECOGNITION_RETRY).await;
+    tick(&registry).await;
+    let recovered = registry.usage_snapshot(None).await;
+    assert_eq!(recovered.complete_providers, ["openrouter"]);
+    assert_eq!(recovered.entries[0].account.as_deref(), Some("first"));
+    assert!(recovered.entries[0].stale.is_none());
+    assert_eq!(stub.routes(), [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn reconnect_grace_expires_even_when_the_vault_only_restores_one_category() {
+    let stub = Stub::new(vec![Access::Declared(3), Access::Declared(1)]).await;
+    assert_full(stub.turn().await);
+    elapse(Duration::from_secs(3600)).await;
+    stub.client.state.invalidate_current_connection().await;
+    assert_eq!(stub.turn().await, Some(ScopedInventory::Unrecognised(None)));
+
+    // A replacement during a recognition retry is still part of the same grace.
+    for _ in 1..10 {
+        elapse(RECOGNITION_RETRY).await;
+        assert_eq!(stub.turn().await, Some(ScopedInventory::Unrecognised(None)));
+    }
+    elapse(RECOGNITION_RETRY).await;
+    assert_full(stub.turn().await);
+    assert_eq!(stub.routes(), (0..12).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_previously_removed_category_is_not_required_on_reconnect() {
+    let stub = Stub::new(vec![Access::Declared(2)]).await;
+    assert_eq!(stub.turn().await, Some(ScopedInventory::Unrecognised(None)));
+    elapse(RECOGNITION_GRACE).await;
+    assert_full(stub.turn().await);
+    elapse(Duration::from_secs(3600)).await;
+    stub.client.state.invalidate_current_connection().await;
+    assert_full(stub.turn().await);
+    assert_eq!(stub.routes(), [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn reopening_only_the_route_does_not_inherit_recognition_from_the_old_route() {
+    let stub = Stub::new(vec![Access::Declared(3)]).await;
+    assert_full(stub.turn().await);
+    assert_eq!(
+        stub.client.copilot_usage(SECOND).await,
+        Err(CopilotUsageError::Vault(VaultGetError::NotFound)),
+    );
+
+    let connection = stub.client.state.connection().await.unwrap();
+    let route = stub.client.state.route(&connection).await.unwrap();
+    stub.client.state.invalidate_route(route).await;
+    assert_eq!(
+        stub.client.copilot_usage(SECOND).await,
+        Err(CopilotUsageError::Vault(VaultGetError::Unreachable)),
+    );
+    assert_eq!(stub.routes(), [0, 0]);
+    assert_full(stub.turn().await);
+    assert_eq!(
+        stub.client.copilot_usage(SECOND).await,
+        Err(CopilotUsageError::Vault(VaultGetError::NotFound)),
+    );
 }
 
 #[tokio::test]

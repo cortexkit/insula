@@ -1039,6 +1039,19 @@ impl Registry {
         self.vault_handle_loader = Some(loader);
     }
 
+    /// Wire a test's own providers to the inventory refresher and its credential source.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn attach_vault_for_test(
+        &mut self,
+        loader: Arc<VaultHandleLoader>,
+        source: Arc<dyn CredentialSource>,
+    ) {
+        loader.await_first_answer();
+        self.vault_handle_loader = Some(loader);
+        self.credential_source = Some(source);
+    }
+
     /// Stage a vault that answered its first list with a lock verdict.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]

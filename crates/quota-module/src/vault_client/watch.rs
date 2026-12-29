@@ -81,7 +81,6 @@ pub(super) struct InventoryWatch {
     read_once: bool,
     recognition: Recognition,
     recognition_retry: Option<RecognitionRetry>,
-    good_ids: Arc<HashSet<String>>,
 }
 
 struct RecognitionRetry {
@@ -288,13 +287,16 @@ impl InventoryWatch {
                 Err(error) => return Err(*error),
             };
             let now = Instant::now();
-            if !self.recognition.admits(tuples, now) {
-                *reply
+            if !self.recognition.admits(
+                tuples,
+                now,
+                reply.connection.generation,
+                self.recognition_retry.is_some(),
+            ) {
+                reply
                     .connection
-                    .incomplete_access
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) =
-                    Some((reply.route.route_generation, Arc::clone(&self.good_ids)));
+                    .recognised_route
+                    .store(0, Ordering::Release);
                 if self.recognition_retry.is_none() {
                     client.state.warn(format!(
                         "{LOG_TAG} warning: vault list lacks declared access; retrying on fresh connections"
@@ -315,13 +317,16 @@ impl InventoryWatch {
         }
         let list = result?;
         if client.require_declared_permissions {
-            self.good_ids = Arc::new(
-                list.credentials
-                    .iter()
-                    .filter(|row| row.state != "retired")
-                    .map(|row| row.id.clone())
-                    .collect(),
-            );
+            *client.good_ids.lock().unwrap_or_else(|p| p.into_inner()) = list
+                .credentials
+                .iter()
+                .filter(|row| row.state != "retired")
+                .map(|row| row.id.clone())
+                .collect();
+            reply
+                .connection
+                .recognised_route
+                .store(reply.route.route_generation, Ordering::Release);
         }
         self.tracker.inventory_read(list.view.clone());
         Ok(ScopedInventory::Recognised(snapshot_from_wire(list)))

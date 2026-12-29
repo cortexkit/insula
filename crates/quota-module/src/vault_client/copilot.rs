@@ -41,7 +41,7 @@ impl VaultClient {
         if matches!(
             usage,
             Err(CopilotUsageError::Vault(VaultGetError::NotFound))
-        ) && reply.connection.may_hide(reply.route, credential_id)
+        ) && self.may_hide(reply.recognised_at_reply, credential_id)
         {
             Err(CopilotUsageError::Vault(VaultGetError::Unreachable))
         } else {
