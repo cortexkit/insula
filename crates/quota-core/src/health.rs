@@ -396,7 +396,7 @@ impl HealthSnapshot {
         self.vault_enumeration_failure.as_deref() == Some(crate::vault_handles::VAULT_LOCKED)
     }
 
-    /// The vault answers, but gives this module no permission to read sign-ins.
+    /// The vault answers, but doesn't give this module its declared access.
     /// Not said while the first answer is awaited: every start begins refused.
     pub fn vault_denies_access(&self) -> bool {
         use crate::vault_handles::{VaultHandleState, NOT_GRANTED};

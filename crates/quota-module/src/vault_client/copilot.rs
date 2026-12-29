@@ -23,9 +23,9 @@ impl VaultClient {
             "params": {"credential_id": credential_id},
         }))
         .map_err(|_| fail_closed())?;
-        let frame = self
+        let reply = self
             .state
-            .call_with_retry(body, true)
+            .call_routed(body, true, true)
             .await
             .map_err(|error| {
                 if error == ClientFailure::CopilotUsageUnsupported {
@@ -34,7 +34,19 @@ impl VaultClient {
                     CopilotUsageError::Vault(error.credential_read_error())
                 }
             })?;
-        decode_response(&frame.body)
+        let usage = reply
+            .response
+            .map_err(|error| CopilotUsageError::Vault(error.credential_read_error()))
+            .and_then(|frame| decode_response(&frame.body));
+        if matches!(
+            usage,
+            Err(CopilotUsageError::Vault(VaultGetError::NotFound))
+        ) && self.may_hide(reply.recognised_at_reply, credential_id)
+        {
+            Err(CopilotUsageError::Vault(VaultGetError::Unreachable))
+        } else {
+            usage
+        }
     }
 }
 

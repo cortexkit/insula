@@ -117,6 +117,22 @@ a missed change. Key-only changes do not enumerate accounts: insula holds no
 vault signing/KEM keys. Each read installs through the same `VaultHandleLoader`
 path, preserving its `no_vault`, `awaiting`, and `answered` states.
 
+If a list lacks declared access, the client ends the watch and replaces the vault
+connection before the next list. Opening another route on the same connection
+does not present a fresh claim. It retries every two seconds during the 20-second
+grace, then after 10 seconds, 30 seconds, and every minute until the vault returns
+a recognised list. The grace starts at the first list or access refusal on
+startup or after a recognised connection is replaced, not at each probe. After
+replacement, the last recognised list determines which categories are expected
+during the grace. Once recognition returns, that connection gets a fresh watch.
+A short list never replaces a recognised one; after the grace it can supply
+readable rows if none has been recognised yet, without certifying completeness.
+
+A read of a retained credential can race the first list on a new route. A
+`not_found` from a route that has not returned a recognised list is transient
+for such a credential. The reply is checked against recognition of the route
+that returned it, not against a later route's access.
+
 While watching, there is no per-minute list read. A disconnected, refused, or
 unsupported watch falls back to 60 s enumeration. Unknown-method refusals disable
 watch attempts until the connection changes. Other endings retry no sooner than
@@ -156,7 +172,9 @@ JetBrains, where the look reads large logs), or an exponential backoff capped at
 `MAX_TRANSIENT_BACKOFF` (300 s) for a transient one. After a fetch that couldn't
 read the vault at all, the first retries come after 5, 10, 20, 40 and 60 s. A vault
 row that comes back at a higher `record_version`, or is reactivated, makes its slot
-due immediately; a row in `needs_reauth` is not fetched at all.
+due immediately. Restoration of declared access also makes vault reads that
+couldn't reach their credentials due, without waiting for that backoff. A row in
+`needs_reauth` is not fetched at all.
 
 These times count on a clock that can stand still while the computer sleeps. So
 each turn compares both clocks with the turn before. When the wall clock moved at

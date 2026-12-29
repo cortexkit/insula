@@ -20,6 +20,8 @@ pub(super) struct StreamSender {
 }
 
 #[cfg(test)]
+mod recognition_tests;
+#[cfg(test)]
 mod tests;
 
 /// The vault answered `unknown_method` to `auth.watch_scoped`.
@@ -77,6 +79,13 @@ pub(super) struct InventoryWatch {
     /// When the first list was asked for, until one has been read.
     waiting_since: Option<Instant>,
     read_once: bool,
+    recognition: Recognition,
+    recognition_retry: Option<RecognitionRetry>,
+}
+
+struct RecognitionRetry {
+    at: Instant,
+    after_grace: usize,
 }
 
 /// How long the first list is asked for at a quick pace. After that the
@@ -108,7 +117,7 @@ impl InventoryWatch {
     /// transient refusal until it has loaded everything.
     fn first_list_pending(
         &mut self,
-        result: &Result<CompleteScopedListResult, VaultGetError>,
+        result: &Result<ScopedInventory, VaultGetError>,
         now: Instant,
     ) -> bool {
         let since = *self.waiting_since.get_or_insert(now);
@@ -261,16 +270,107 @@ impl InventoryWatch {
         }
     }
 
+    async fn read_inventory(
+        &mut self,
+        client: &VaultClient,
+        retry_transport: bool,
+    ) -> Result<ScopedInventory, VaultGetError> {
+        let reply = client.request_scoped_list(retry_transport).await?;
+        let result = reply
+            .response
+            .map_err(ClientFailure::vault_error)
+            .and_then(|frame| decode_list_scoped_response(&frame.body));
+        if client.require_declared_permissions {
+            let tuples = match &result {
+                Ok(list) => list.grant_tuples.as_slice(),
+                Err(VaultGetError::NotFound) => &[],
+                Err(error) => return Err(*error),
+            };
+            let now = Instant::now();
+            if !self.recognition.admits(
+                tuples,
+                now,
+                reply.connection.generation,
+                self.recognition_retry.is_some(),
+            ) {
+                reply
+                    .connection
+                    .recognised_route
+                    .store(0, Ordering::Release);
+                if self.recognition_retry.is_none() {
+                    client.state.warn(format!(
+                        "{LOG_TAG} warning: vault list lacks declared access; retrying on fresh connections"
+                    ));
+                }
+                // A watch on this route can only see the same short inventory.
+                self.subscription = None;
+                self.confirming_refusal = false;
+                self.health(client, 0);
+                return Ok(ScopedInventory::Unrecognised(
+                    if self.recognition.in_grace(now) {
+                        None
+                    } else {
+                        result.ok().map(snapshot_from_wire)
+                    },
+                ));
+            }
+        }
+        let list = result?;
+        if client.require_declared_permissions {
+            *client.good_ids.lock().unwrap_or_else(|p| p.into_inner()) = list
+                .credentials
+                .iter()
+                .filter(|row| row.state != "retired")
+                .map(|row| row.id.clone())
+                .collect();
+            reply
+                .connection
+                .recognised_route
+                .store(reply.route.route_generation, Ordering::Release);
+        }
+        self.tracker.inventory_read(list.view.clone());
+        Ok(ScopedInventory::Recognised(snapshot_from_wire(list)))
+    }
+
+    fn schedule_recognition_retry(&mut self, client: &VaultClient) {
+        let now = Instant::now();
+        let after_grace = self
+            .recognition_retry
+            .as_ref()
+            .map_or(0, |retry| retry.after_grace);
+        let (delay, after_grace) = if self.recognition.in_grace(now) {
+            (RECOGNITION_RETRY, after_grace)
+        } else {
+            (
+                Duration::from_secs(match after_grace {
+                    0 => 10,
+                    1 => 30,
+                    _ => 60,
+                }),
+                (after_grace + 1).min(2),
+            )
+        };
+        let at = now + delay;
+        self.recognition_retry = Some(RecognitionRetry { at, after_grace });
+        let state = Arc::clone(&client.state);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            state.watch_changed.notify_one();
+        });
+    }
+
     /// Read the list although no notice asked for it. The first question may only
     /// find out that the connection died in the sleep, and the client then drops
     /// it. So one that got no answer is asked once more, over a new connection.
     pub(super) async fn refresh_after_sleep(
         &mut self,
         client: &VaultClient,
-    ) -> Option<Result<CompleteScopedListResult, VaultGetError>> {
+    ) -> Option<Result<ScopedInventory, VaultGetError>> {
         self.dirty = true;
         let answer = self.refresh(client).await;
-        if !matches!(answer, Some(Err(VaultGetError::Transient))) {
+        if self.recognition_retry.is_some()
+            || !matches!(answer, Some(Err(VaultGetError::Transient)))
+        {
             return answer;
         }
         self.dirty = true;
@@ -280,8 +380,33 @@ impl InventoryWatch {
     pub(super) async fn refresh(
         &mut self,
         client: &VaultClient,
-    ) -> Option<Result<CompleteScopedListResult, VaultGetError>> {
+    ) -> Option<Result<ScopedInventory, VaultGetError>> {
         let now = Instant::now();
+        if let Some(retry) = &self.recognition_retry {
+            if now < retry.at {
+                return None;
+            }
+            // route.open on an existing socket does not present a fresh claim.
+            // Retire that socket, including any requests waiting on it, first.
+            client
+                .state
+                .drop_current_connection(ClientFailure::Rejudging)
+                .await;
+            let result = self.read_inventory(client, false).await;
+            if matches!(result, Ok(ScopedInventory::Recognised(_))) {
+                self.recognition_retry = None;
+                self.read_once = true;
+                client
+                    .state
+                    .warn(format!("{LOG_TAG} vault list has declared access again"));
+                // Subscribe on the recognised connection. Its first notice can
+                // catch an inventory change since the list was read.
+                client.state.watch_changed.notify_one();
+            } else {
+                self.schedule_recognition_retry(client);
+            }
+            return Some(result);
+        }
         let connection = match client.state.connection().await {
             Ok(connection) => Some(connection),
             Err(_) => {
@@ -364,11 +489,14 @@ impl InventoryWatch {
         }
         self.dirty = false;
         self.last_read = Some(now);
-        let result = client.list_scoped().await;
+        let result = self.read_inventory(client, true).await;
         let first_list_pending = self.first_list_pending(&result, now);
-        if let Ok(snapshot) = &result {
+        if matches!(result, Ok(ScopedInventory::Unrecognised(_))) {
+            self.schedule_recognition_retry(client);
+            return Some(result);
+        }
+        if result.is_ok() {
             self.read_once = true;
-            self.tracker.inventory_read(snapshot.view.clone());
         } else {
             // A failed read must be retried even if the producer sends no new digest.
             self.subscription = None;
@@ -382,10 +510,8 @@ impl InventoryWatch {
                     0
                 },
             );
-            if client.recognition_pending(now) || first_list_pending {
-                // The daemon recognises a module a second or two after its start,
-                // the vault may start at the same time, and the ordinary backoff
-                // would leave this module without its accounts for a minute.
+            if first_list_pending {
+                // A vault that starts alongside the module may not answer yet.
                 self.failures = 0;
                 self.next_attempt = Some(now + RECOGNITION_RETRY);
                 self.last_read = now.checked_sub(POLL_INTERVAL - RECOGNITION_RETRY);

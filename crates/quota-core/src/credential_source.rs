@@ -211,11 +211,19 @@ pub struct ScopedRowState {
     pub person_id: Option<String>,
 }
 
-/// One complete scoped-enumeration result.
+/// Rows and grant count returned by one scoped enumeration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedSnapshot {
     pub grants: u64,
     pub rows: Vec<ScopedRowState>,
+}
+
+/// Whether a vault listing carries the module's declared access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopedInventory {
+    Recognised(ScopedSnapshot),
+    /// A refusal, or a short listing whose rows may be read but cannot establish completeness.
+    Unrecognised(Option<ScopedSnapshot>),
 }
 
 /// A GitHub reply read by the vault without releasing the sign-in token.
@@ -274,6 +282,19 @@ pub trait CredentialSource: Send + Sync {
     /// list that fails here is asked for again.
     async fn refresh_scoped_after_sleep(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
         Some(self.list_scoped().await)
+    }
+
+    /// Refresh the inventory, including whether the listing can establish completeness.
+    async fn refresh_inventory(
+        &self,
+        after_sleep: bool,
+    ) -> Option<Result<ScopedInventory, VaultGetError>> {
+        let listing = if after_sleep {
+            self.refresh_scoped_after_sleep().await
+        } else {
+            self.refresh_scoped().await
+        };
+        listing.map(|result| result.map(ScopedInventory::Recognised))
     }
 
     /// Wake the scheduler when the held inventory subscription receives a frame.

@@ -5,7 +5,7 @@
 //! Generation checks prevent late failures from evicting newer state, and every
 //! waiter owns a drop guard that removes its pending correlation on cancellation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quota_core::credential_source::{
-    CopilotUsage, CopilotUsageError, CredentialSource, CredentialStatus, ScopedRowState,
-    ScopedSnapshot, VaultCredential, VaultGetError,
+    CopilotUsage, CopilotUsageError, CredentialSource, CredentialStatus, ScopedInventory,
+    ScopedRowState, ScopedSnapshot, VaultCredential, VaultGetError,
 };
 use quota_core::LOG_TAG;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ enum ClientFailure {
     /// particular the vault has said nothing about any credential.
     RouteSetup,
     Transport,
+    /// Dropped so the vault can judge our access afresh; don't replay the old call.
+    Rejudging,
     RouteGone,
     /// The daemon has no credential module by this id: `unknown_module`, or
     /// `module_removed` from its configuration.
@@ -101,7 +103,7 @@ enum ClientFailure {
 impl ClientFailure {
     fn vault_error(self) -> VaultGetError {
         match self {
-            Self::Transport | Self::RouteGone => VaultGetError::Transient,
+            Self::Transport | Self::Rejudging | Self::RouteGone => VaultGetError::Transient,
             Self::ModuleAbsent => VaultGetError::Unavailable,
             Self::Classified(error) => error,
             // TRANSIENT, AND IT SHOULD NEVER REACH HERE. `open_route` consumes
@@ -228,6 +230,19 @@ struct LiveConnection {
     /// and close the socket. The daemon may keep a silent one open forever, and a
     /// stuck read or write doesn't end by itself.
     given_up: CancellationToken,
+    rejudging: AtomicBool,
+    /// The recognised route generation, or zero when no route is recognised.
+    recognised_route: AtomicU64,
+}
+
+impl LiveConnection {
+    fn loss(&self) -> ClientFailure {
+        if self.rejudging.load(Ordering::Acquire) {
+            ClientFailure::Rejudging
+        } else {
+            ClientFailure::Transport
+        }
+    }
 }
 
 impl std::fmt::Debug for LiveConnection {
@@ -257,6 +272,19 @@ struct RouteLease {
     route_generation: u64,
 }
 
+struct RoutedReply {
+    response: Result<Frame, ClientFailure>,
+    connection: Arc<LiveConnection>,
+    route: RouteLease,
+    recognised_at_reply: bool,
+}
+
+struct ReceivedFrame {
+    frame: Frame,
+    /// Take the route's recognition at dispatch, before a later list can change it.
+    recognised_route: u64,
+}
+
 enum RouteState {
     Empty,
     Opening {
@@ -269,7 +297,7 @@ enum RouteState {
 
 struct Pending {
     connection_generation: u64,
-    sender: oneshot::Sender<Result<Frame, ClientFailure>>,
+    sender: oneshot::Sender<Result<ReceivedFrame, ClientFailure>>,
 }
 
 struct ClientState {
@@ -471,6 +499,8 @@ impl ClientState {
             generation,
             writer: writer_tx,
             given_up: CancellationToken::new(),
+            rejudging: AtomicBool::new(false),
+            recognised_route: AtomicU64::new(0),
         });
 
         // Only the waits below end early. Giving up a connection is never cut
@@ -496,6 +526,7 @@ impl ClientState {
         });
 
         let reader_state = Arc::clone(self);
+        let reader_connection = Arc::clone(&connection);
         let pong_writer = connection.writer.clone();
         let given_up = connection.given_up.clone();
         tokio::spawn(async move {
@@ -550,7 +581,11 @@ impl ClientState {
                                 | FrameType::StreamEnd
                         ) =>
                     {
-                        reader_state.dispatch(generation, frame);
+                        reader_state.dispatch(
+                            generation,
+                            frame,
+                            reader_connection.recognised_route.load(Ordering::Acquire),
+                        );
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => {
@@ -581,7 +616,7 @@ impl ClientState {
     /// The counters are cumulative for the process and deliberately not reset by
     /// a reconnect, since a reconnect is exactly when a burst is expected and
     /// clearing them would erase the evidence of the event that caused it.
-    fn dispatch(&self, generation: u64, frame: Frame) {
+    fn dispatch(&self, generation: u64, frame: Frame, recognised_route: u64) {
         let key = (frame.header.epoch, frame.header.corr);
         {
             let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -615,7 +650,10 @@ impl ClientState {
             }
         };
         if let Some(pending) = pending {
-            let _ = pending.sender.send(Ok(frame));
+            let _ = pending.sender.send(Ok(ReceivedFrame {
+                frame,
+                recognised_route,
+            }));
             return;
         }
         if stale_generation {
@@ -673,6 +711,11 @@ impl ClientState {
     }
 
     async fn invalidate_connection(&self, failed_generation: u64) {
+        self.drop_connection(failed_generation, ClientFailure::Transport)
+            .await;
+    }
+
+    async fn drop_connection(&self, failed_generation: u64, failure: ClientFailure) {
         {
             let mut state = self.connection.lock().await;
             let belongs_to_failed_generation = match &*state {
@@ -681,6 +724,9 @@ impl ClientState {
                 {
                     // Before the calls below are failed: one that is registered
                     // later sees this and doesn't wait for an answer.
+                    if failure == ClientFailure::Rejudging {
+                        connection.rejudging.store(true, Ordering::Release);
+                    }
                     connection.given_up.cancel();
                     true
                 }
@@ -721,7 +767,7 @@ impl ClientState {
                 .collect::<Vec<_>>()
         };
         for pending in failed {
-            let _ = pending.sender.send(Err(ClientFailure::Transport));
+            let _ = pending.sender.send(Err(failure));
         }
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         streams.retain(|_, stream| {
@@ -742,6 +788,9 @@ impl ClientState {
     ) -> Result<RouteLease, ClientFailure> {
         let (attempt, opener, route_generation) = {
             let mut state = self.route.lock().await;
+            if connection.given_up.is_cancelled() {
+                return Err(connection.loss());
+            }
             match &*state {
                 RouteState::Ready(lease)
                     if lease.connection_generation == connection.generation =>
@@ -882,7 +931,8 @@ impl ClientState {
         .map_err(|_| ClientFailure::RouteSetup)?;
         let response = tokio::time::timeout(self.request_timeout, self.request(connection, frame))
             .await
-            .map_err(|_| ClientFailure::Transport)??;
+            .map_err(|_| ClientFailure::Transport)??
+            .frame;
         if response.header.ty == FrameType::Error {
             return Err(self.classify_error_frame(&response.body));
         }
@@ -935,7 +985,7 @@ impl ClientState {
         self: &Arc<Self>,
         connection: &Arc<LiveConnection>,
         frame: Frame,
-    ) -> Result<Frame, ClientFailure> {
+    ) -> Result<ReceivedFrame, ClientFailure> {
         let key = (frame.header.epoch, frame.header.corr);
         let (sender, receiver) = oneshot::channel();
         self.pending
@@ -956,24 +1006,28 @@ impl ClientState {
         };
         if connection.writer.send(frame).await.is_err() {
             self.invalidate_connection(connection.generation).await;
-            return Err(ClientFailure::Transport);
+            return Err(connection.loss());
         }
         let result = tokio::select! {
             biased;
             result = receiver => result.unwrap_or(Err(ClientFailure::Transport)),
             // Registered after the connection was given up, so nobody else fails
             // this call.
-            _ = connection.given_up.cancelled() => return Err(ClientFailure::Transport),
+            _ = connection.given_up.cancelled() => return Err(connection.loss()),
         };
         guard.active = false;
-        result
+        if connection.rejudging.load(Ordering::Acquire) {
+            Err(ClientFailure::Rejudging)
+        } else {
+            result
+        }
     }
 
     async fn call_once(
         self: &Arc<Self>,
         body: Vec<u8>,
         copilot_usage: bool,
-    ) -> Result<Frame, ClientFailure> {
+    ) -> Result<RoutedReply, ClientFailure> {
         let connection = self.connection().await?;
         let route = self.route(&connection).await?;
         if copilot_usage && self.copilot_usage_unsupported.load(Ordering::Relaxed) {
@@ -989,8 +1043,11 @@ impl ClientState {
             body,
         )
         .map_err(|_| ClientFailure::Protocol)?;
-        let response = self.request(&connection, frame).await?;
-        if response.header.ty == FrameType::Error {
+        let ReceivedFrame {
+            frame: response,
+            recognised_route,
+        } = self.request(&connection, frame).await?;
+        let response = if response.header.ty == FrameType::Error {
             if copilot_usage && copilot::unknown_method(&response.body) {
                 // A late refusal from an old route must not disable usage reads on the current route.
                 let state = self.route.lock().await;
@@ -1008,27 +1065,40 @@ impl ClientState {
             ) {
                 self.invalidate_route(route).await;
             }
-            return Err(error);
-        }
-        Ok(response)
+            if error == ClientFailure::Classified(VaultGetError::NotFound) {
+                // A credential verdict must travel with the route that gave it.
+                Err(error)
+            } else {
+                return Err(error);
+            }
+        } else {
+            Ok(response)
+        };
+        Ok(RoutedReply {
+            response,
+            connection,
+            route,
+            recognised_at_reply: recognised_route == route.route_generation,
+        })
     }
 
     async fn call(self: &Arc<Self>, body: Vec<u8>) -> Result<Frame, ClientFailure> {
-        self.call_with_retry(body, false).await
+        self.call_routed(body, false, true).await?.response
     }
 
-    async fn call_with_retry(
+    async fn call_routed(
         self: &Arc<Self>,
         body: Vec<u8>,
         copilot_usage: bool,
-    ) -> Result<Frame, ClientFailure> {
+        retry_transport: bool,
+    ) -> Result<RoutedReply, ClientFailure> {
         let outcome = tokio::time::timeout(self.request_timeout, async {
             let mut last = ClientFailure::Transport;
             for attempt in 0..2 {
                 match self.call_once(body.clone(), copilot_usage).await {
                     Ok(frame) => return Ok(frame),
                     Err(error @ (ClientFailure::Transport | ClientFailure::RouteGone))
-                        if attempt == 0 =>
+                        if attempt == 0 && retry_transport =>
                     {
                         last = error;
                     }
@@ -1068,6 +1138,10 @@ impl ClientState {
         }
     }
 
+    async fn invalidate_current_connection(self: &Arc<Self>) {
+        self.drop_current_connection(ClientFailure::Transport).await;
+    }
+
     /// Drop whichever connection is installed right now.
     ///
     /// Separate from `invalidate_connection`, which fences on a generation so a
@@ -1075,7 +1149,7 @@ impl ClientState {
     /// no generation to fence on: the timeout fires OUTSIDE the attempt, so the
     /// caller cannot know which connection was in play, and the danger is
     /// keeping a dead one rather than dropping a live one.
-    async fn invalidate_current_connection(self: &Arc<Self>) {
+    async fn drop_current_connection(self: &Arc<Self>, failure: ClientFailure) {
         let generation = {
             let state = self.connection.lock().await;
             match &*state {
@@ -1085,7 +1159,7 @@ impl ClientState {
             }
         };
         if let Some(generation) = generation {
-            self.invalidate_connection(generation).await;
+            self.drop_connection(generation, failure).await;
         }
     }
 }
@@ -1121,29 +1195,22 @@ impl Drop for PendingGuard {
 pub struct VaultClient {
     state: Arc<ClientState>,
     watch: AsyncMutex<watch::InventoryWatch>,
-    /// Holds back a partial list after a start; `None` accepts every list.
-    recognition: Option<Mutex<Recognition>>,
+    require_declared_permissions: bool,
+    good_ids: Mutex<HashSet<String>>,
 }
 
 /// The categories insula's manifest asks the vault for.
 pub const DECLARED_CATEGORIES: [&str; 3] = ["llm-provider", "browser-session", "media-provider"];
 
-/// How long after the first list a list without the declared categories is
-/// refused. Longer than the second or two the daemon needs to recognise a
-/// module after its start.
+/// How long to wait for expected categories after the first list at startup or
+/// after replacing a recognised connection.
 const RECOGNITION_GRACE: Duration = Duration::from_secs(20);
 
-/// Whether the declared permissions have been seen in force.
-///
-/// Until the daemon has recognised this module, the vault answers with only the
-/// permissions that a person gave it by hand, if any. Such a list looks complete
-/// and isn't: published, it says that every other account is gone. It is treated
-/// like the refusal that a module without any permission gets. After the grace
-/// it is accepted, because then nobody recognises this build.
 #[derive(Default)]
 struct Recognition {
     first_list: Option<Instant>,
-    in_force: bool,
+    last_connection: Option<u64>,
+    last_categories: Option<u8>,
 }
 
 /// How soon a list is asked for again while the module isn't recognised yet.
@@ -1151,23 +1218,46 @@ const RECOGNITION_RETRY: Duration = Duration::from_secs(2);
 
 impl Recognition {
     /// Whether the permissions may still come into force within the grace.
-    fn pending(&self, now: Instant) -> bool {
-        !self.in_force
-            && self
-                .first_list
-                .is_some_and(|first| now.saturating_duration_since(first) < RECOGNITION_GRACE)
+    fn in_grace(&self, now: Instant) -> bool {
+        self.first_list
+            .is_some_and(|first| now.saturating_duration_since(first) < RECOGNITION_GRACE)
     }
 
-    fn admits(&mut self, tuples: &[ScopedGrant], now: Instant) -> bool {
-        self.in_force = self.in_force
-            || DECLARED_CATEGORIES.iter().all(|category| {
+    fn admits(
+        &mut self,
+        tuples: &[ScopedGrant],
+        now: Instant,
+        connection: u64,
+        retrying: bool,
+    ) -> bool {
+        // A reconnect starts a grace; sockets opened to retry recognition share it.
+        if !retrying && self.last_connection.is_some_and(|last| last != connection) {
+            self.first_list = None;
+        }
+        self.first_list.get_or_insert(now);
+        let categories = DECLARED_CATEGORIES
+            .iter()
+            .enumerate()
+            .filter(|(_, category)| {
                 tuples.iter().any(|tuple| {
                     tuple.selector_kind.as_deref() == Some("category")
-                        && tuple.selector.as_deref() == Some(category)
+                        && tuple.selector.as_deref() == Some(**category)
                 })
-            });
-        let first = *self.first_list.get_or_insert(now);
-        self.in_force || now.saturating_duration_since(first) >= RECOGNITION_GRACE
+            })
+            .fold(0, |mask, (index, _)| mask | (1 << index));
+        let recognised = if self.in_grace(now) {
+            let required = self
+                .last_categories
+                .unwrap_or((1 << DECLARED_CATEGORIES.len()) - 1);
+            categories & required == required
+        } else {
+            categories != 0
+        };
+        if recognised {
+            self.last_connection = Some(connection);
+            self.last_categories = Some(categories);
+        }
+        recognised
     }
 }
 
@@ -1307,14 +1397,15 @@ impl VaultClient {
         Self {
             state: Arc::new(state),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
-            recognition: None,
+            require_declared_permissions: false,
+            good_ids: Mutex::default(),
         }
     }
 
     /// For the module itself, whose manifest asks for [`DECLARED_CATEGORIES`].
     #[must_use]
     pub fn waiting_for_declared_permissions(mut self) -> Self {
-        self.recognition = Some(Mutex::default());
+        self.require_declared_permissions = true;
         self
     }
 
@@ -1326,7 +1417,8 @@ impl VaultClient {
                 request_timeout,
             )),
             watch: AsyncMutex::new(watch::InventoryWatch::default()),
-            recognition: None,
+            require_declared_permissions: false,
+            good_ids: Mutex::default(),
         }
     }
 }
@@ -2248,45 +2340,33 @@ impl VaultClient {
     }
 
     async fn list_scoped(&self) -> Result<CompleteScopedListResult, VaultGetError> {
+        let reply = self.request_scoped_list(true).await?;
+        decode_list_scoped_response(&reply.response.map_err(ClientFailure::vault_error)?.body)
+    }
+
+    async fn request_scoped_list(
+        &self,
+        retry_transport: bool,
+    ) -> Result<RoutedReply, VaultGetError> {
         self.state.list_reads.fetch_add(1, Ordering::Relaxed);
         let body = serde_json::to_vec(&ListScopedRequest {
             method: "credential.list_scoped",
             params: ListScopedParams {},
         })
         .map_err(|_| VaultGetError::FailClosed)?;
-        let frame = self
-            .state
-            .call(body)
+        self.state
+            .call_routed(body, false, retry_transport)
             .await
-            .map_err(ClientFailure::vault_error)?;
-        let result = decode_list_scoped_response(&frame.body);
-        let Some(recognition) = &self.recognition else {
-            return result;
-        };
-        // A refusal has no permissions at all, and starts the grace as well.
-        let tuples = match &result {
-            Ok(list) => list.grant_tuples.as_slice(),
-            Err(VaultGetError::NotFound) => &[],
-            Err(_) => return result,
-        };
-        let admitted = recognition
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admits(tuples, Instant::now());
-        if admitted {
-            result
-        } else {
-            Err(VaultGetError::NotFound)
-        }
+            .map_err(ClientFailure::vault_error)
     }
 
-    fn recognition_pending(&self, now: Instant) -> bool {
-        self.recognition.as_ref().is_some_and(|recognition| {
-            recognition
+    fn may_hide(&self, recognised_at_reply: bool, credential_id: &str) -> bool {
+        !recognised_at_reply
+            && self
+                .good_ids
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pending(now)
-        })
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(credential_id)
     }
 
     /// Fetch a scoped credential using only the caller's principal.
@@ -2303,12 +2383,22 @@ impl VaultClient {
             },
         })
         .map_err(|_| VaultGetError::FailClosed)?;
-        let frame = self
+        let reply = self
             .state
-            .call(body)
+            .call_routed(body, false, true)
             .await
             .map_err(ClientFailure::credential_read_error)?;
-        decode_get_response(&frame.body)
+        let credential = reply
+            .response
+            .map_err(ClientFailure::credential_read_error)
+            .and_then(|frame| decode_get_response(&frame.body));
+        if matches!(credential, Err(VaultGetError::NotFound))
+            && self.may_hide(reply.recognised_at_reply, credential_id)
+        {
+            Err(VaultGetError::Unreachable)
+        } else {
+            credential
+        }
     }
 
     /// Read the scoped credential's monotonic record version so callers can detect a newer record.
@@ -2368,21 +2458,23 @@ impl CredentialSource for VaultClient {
     }
 
     async fn refresh_scoped(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
-        self.watch
-            .lock()
-            .await
-            .refresh(self)
-            .await
-            .map(|result| result.map(snapshot_from_wire))
+        self.refresh_inventory(false).await.map(rows_from_inventory)
     }
 
     async fn refresh_scoped_after_sleep(&self) -> Option<Result<ScopedSnapshot, VaultGetError>> {
-        self.watch
-            .lock()
-            .await
-            .refresh_after_sleep(self)
-            .await
-            .map(|result| result.map(snapshot_from_wire))
+        self.refresh_inventory(true).await.map(rows_from_inventory)
+    }
+
+    async fn refresh_inventory(
+        &self,
+        after_sleep: bool,
+    ) -> Option<Result<ScopedInventory, VaultGetError>> {
+        let mut watch = self.watch.lock().await;
+        if after_sleep {
+            watch.refresh_after_sleep(self).await
+        } else {
+            watch.refresh(self).await
+        }
     }
 
     async fn scoped_changed(&self) {
@@ -2424,6 +2516,15 @@ impl CredentialSource for VaultClient {
             record_version,
         )
         .await;
+    }
+}
+
+fn rows_from_inventory(
+    inventory: Result<ScopedInventory, VaultGetError>,
+) -> Result<ScopedSnapshot, VaultGetError> {
+    match inventory? {
+        ScopedInventory::Recognised(rows) | ScopedInventory::Unrecognised(Some(rows)) => Ok(rows),
+        ScopedInventory::Unrecognised(None) => Err(VaultGetError::NotFound),
     }
 }
 
@@ -2478,19 +2579,19 @@ mod tests {
         let just_before = start + RECOGNITION_GRACE - Duration::from_millis(1);
 
         let mut recognised = Recognition::default();
-        assert!(!recognised.admits(&by_hand(), start));
-        assert!(!recognised.admits(&half(), just_before));
+        assert!(!recognised.admits(&by_hand(), start, 1, false));
+        assert!(!recognised.admits(&half(), just_before, 1, false));
         assert!(
-            !recognised.admits(&without_media(), just_before),
+            !recognised.admits(&without_media(), just_before, 1, false),
             "a list without media-provider must not publish vault lanes before recognition"
         );
-        assert!(recognised.admits(&all(), just_before));
-        // Once seen in force, a later smaller list is a real change.
-        assert!(recognised.admits(&by_hand(), just_before));
+        assert!(recognised.admits(&all(), just_before, 1, false));
+        // A later short list may have come from a newly judged connection.
+        assert!(!recognised.admits(&by_hand(), just_before, 1, false));
 
-        let mut never = Recognition::default();
-        assert!(!never.admits(&by_hand(), start));
-        assert!(never.admits(&by_hand(), start + RECOGNITION_GRACE));
+        let after_grace = start + RECOGNITION_GRACE;
+        assert!(!recognised.admits(&by_hand(), after_grace, 1, false));
+        assert!(recognised.admits(&half(), after_grace, 1, false));
     }
 
     /// A refused identity claim is its own outcome, not an unknown route code.
@@ -4265,11 +4366,11 @@ mod tests {
                 corr.to_string().into_bytes(),
             )
             .unwrap();
-            state.dispatch(5, frame);
+            state.dispatch(5, frame, 0);
         }
 
         for (corr, receiver) in receivers {
-            let frame = receiver.await.unwrap().unwrap();
+            let frame = receiver.await.unwrap().unwrap().frame;
             assert_eq!(frame.header.corr, corr);
             assert_eq!(frame.body, corr.to_string().as_bytes());
         }
@@ -4307,6 +4408,8 @@ mod tests {
             generation: 3,
             writer,
             given_up: CancellationToken::new(),
+            rejudging: AtomicBool::new(false),
+            recognised_route: AtomicU64::new(0),
         });
         *state.connection.lock().await = ConnectionState::Ready(Arc::clone(&connection));
         let old_lease = RouteLease {
@@ -4336,7 +4439,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            responder_state.dispatch(3, response);
+            responder_state.dispatch(3, response, 0);
         });
 
         let replacement = state.route(&connection).await.unwrap();
@@ -4376,6 +4479,8 @@ mod tests {
             generation: 2,
             writer,
             given_up: CancellationToken::new(),
+            rejudging: AtomicBool::new(false),
+            recognised_route: AtomicU64::new(0),
         }));
         state.invalidate_connection(1).await;
         assert!(matches!(
@@ -4557,7 +4662,7 @@ mod drop_counter_tests {
         let state = state();
         assert_eq!(state.unmatched_terminal_drops(), 0);
 
-        state.dispatch(1, frame(7, 42));
+        state.dispatch(1, frame(7, 42), 0);
 
         assert_eq!(
             state.unmatched_terminal_drops(),
@@ -4591,7 +4696,7 @@ mod drop_counter_tests {
         );
 
         // Same key, but the reader loop is now on a newer connection.
-        state.dispatch(2, frame(7, 42));
+        state.dispatch(2, frame(7, 42), 0);
 
         assert_eq!(state.stale_generation_drops(), 1);
         assert_eq!(state.unmatched_terminal_drops(), 0);
@@ -4617,7 +4722,7 @@ mod drop_counter_tests {
             },
         );
 
-        state.dispatch(1, frame(7, 42));
+        state.dispatch(1, frame(7, 42), 0);
 
         assert!(receiver.blocking_recv().is_ok(), "caller must receive it");
         assert_eq!(state.unmatched_terminal_drops(), 0);

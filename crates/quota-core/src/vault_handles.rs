@@ -410,7 +410,7 @@ pub enum VaultHandleState {
     /// handle reads fail, so the scheduler treats every vault-aware provider as
     /// unfinished rather than as holding no credentials.
     Awaiting,
-    /// At least one authoritative snapshot has been installed.
+    /// At least one readable snapshot has been installed.
     Answered,
 }
 
@@ -443,6 +443,8 @@ struct LoaderState {
     /// A vault has answered since the start, even if only with a refusal. Then
     /// this computer has one, also while the service doesn't know its module.
     vault_spoke: bool,
+    unrecognised: bool,
+    has_good_snapshot: bool,
     enumeration_failure: Option<String>,
     warning: Option<String>,
 }
@@ -543,7 +545,8 @@ impl VaultHandleLoader {
     /// any listing, on a computer without a vault.
     pub(crate) fn current_listing_generation(&self) -> Option<u64> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let listed = state.snapshot.is_some() && state.enumeration_failure.is_none();
+        let listed =
+            state.snapshot.is_some() && !state.unrecognised && state.enumeration_failure.is_none();
         (listed || state.no_vault_here).then_some(state.listing_generation)
     }
 
@@ -625,7 +628,35 @@ impl VaultHandleLoader {
     /// A zero-grant result is deauthorisation, not an inventory fact, so the
     /// previous snapshot is retained. Any positive grant count, including an
     /// explicit empty row list, is authoritative.
-    pub fn install_snapshot(&self, mut snapshot: ScopedSnapshot, now: Instant) -> SnapshotInstall {
+    pub fn install_snapshot(&self, snapshot: ScopedSnapshot, now: Instant) -> SnapshotInstall {
+        self.install(snapshot, now, true)
+    }
+
+    /// Keep a recognised inventory if we have one. Otherwise, hand-granted
+    /// rows can be read, but they say nothing about accounts outside that list.
+    pub(crate) fn note_unrecognised(&self, snapshot: Option<ScopedSnapshot>, now: Instant) {
+        if let Some(snapshot) = snapshot {
+            self.install(snapshot, now, false);
+        } else {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.unrecognised = true;
+            state.refuse(now);
+        }
+    }
+
+    pub(crate) fn unrecognised(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unrecognised
+    }
+
+    fn install(
+        &self,
+        mut snapshot: ScopedSnapshot,
+        now: Instant,
+        recognised: bool,
+    ) -> SnapshotInstall {
         // A retired record is one the person removed from use; the vault keeps
         // it only as history. It is not an account to poll or to publish as
         // broken, so it leaves the snapshot here, before every reader (handle
@@ -637,7 +668,8 @@ impl VaultHandleLoader {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if snapshot.grants == 0 {
+        state.unrecognised |= !recognised;
+        if snapshot.grants == 0 || (!recognised && state.has_good_snapshot) {
             state.refuse(now);
             return SnapshotInstall {
                 authoritative: false,
@@ -686,12 +718,14 @@ impl VaultHandleLoader {
         state.snapshot = Some(snapshot);
         state.mapped = mapped;
         state.installed_at = Some(now);
+        state.has_good_snapshot |= recognised;
+        state.unrecognised = !recognised;
         state.enumeration_failure = None;
         state.refused_since = None;
         state.vault_answered();
         state.phase = VaultHandleState::Answered;
         SnapshotInstall {
-            authoritative: true,
+            authoritative: recognised,
             reactivated_ids,
         }
     }
@@ -778,11 +812,15 @@ impl VaultHandleLoader {
     }
 
     pub fn enumeration_failure(&self) -> Option<String> {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .enumeration_failure
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.unrecognised {
+            Some(NOT_GRANTED.to_string())
+        } else {
+            state.enumeration_failure.clone()
+        }
     }
 
     pub fn warning(&self) -> Option<String> {
