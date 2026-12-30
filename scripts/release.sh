@@ -123,7 +123,7 @@ asset="ck-subc-$os-$arch.zip"
 # The index contains only the latest core. Resolve the declared floor by its
 # immutable release tag instead, even when a newer core is already indexed.
 core_url="https://github.com/cortexkit/subconscious/releases/download/subc-core-v$floor/$asset"
-curl --fail --location --silent --show-error --max-time 120 "$core_url" -o "$scratch/$asset" || refuse "cannot download public core $floor ($asset)"
+curl --fail --location --silent --show-error --speed-limit 1024 --speed-time 60 --retry 2 "$core_url" -o "$scratch/$asset" || refuse "cannot download public core $floor ($asset)"
 curl --fail --location --silent --show-error --max-time 60 "$core_url.sha256" -o "$scratch/$asset.sha256" || refuse "cannot download core checksum"
 core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch") || refuse "public core checksum/executable verification failed"
 
