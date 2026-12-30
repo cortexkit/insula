@@ -3085,14 +3085,6 @@ and local mock servers, not a live account.
 | `sameKey` | the vault's opaque cross-computer equality marker for the stored key, always 32 lowercase hex characters, compared as they stand; absent when unavailable |
 | `savedResets` | banked quota-reset credits held by this account |
 
-**Until every public app keeps such lines apart, insula folds them.** If a
-provider has two or more entries without an `account` that come from stored keys
-or web sessions, the published program sends one row for them instead: without
-`credentialRef` or figures, class `credential_unusable`, asking to keep one of
-them. If none of them has figures, it sends the first one as it is. The provider
-is then not in `completeProviders`. What this document says about several such
-lines, here and in the provider sections, holds once the fold is gone.
-
 **One line per entry.** Key a verified account by `(provider, account)` and its
 `personId` when applicable. When a deposit has no `account`, key it by
 `(provider, credentialRef)` on that computer. Its failure uses the same key.
